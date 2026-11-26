@@ -90,7 +90,7 @@ impl SubagentManager {
         let (parent, brief) = self.continuation(id, message).await?;
         let receipt = self.spawn_work(super::SpawnRequest {
             brief, session: parent.session.clone(), workdir: Some(parent.workdir.clone()), scene_id: parent.scene_id.clone(),
-            budget: self.default_budget(), model: None, thinking: None,
+            work_id: parent.work_id.clone(), budget: self.default_budget(), model: None, thinking: None,
         }, Some((&parent, message)), images).await?;
         Ok(receipt.to_json())
     }
@@ -192,6 +192,12 @@ async fn resolve_dispatch(State(state): State<WorkState>, Path(launch): Path<Str
 async fn create(State(state): State<WorkState>, headers: HeaderMap, Json(body): Json<NewWork>) -> WorkResult {
     authorize(&state, &headers)?;
     let images = image_bytes(body.attachments).map_err(|error| (StatusCode::BAD_REQUEST, Json(json!({"error":error.to_string()}))))?;
+    // The desktop names the Work item in a header: older Portals reject unknown body fields, and ignore unknown headers.
+    let work_id = match headers.get("x-work-item") {
+        Some(value) => Some(value.to_str().ok().filter(|value| !value.is_empty() && value.len() <= 200)
+            .ok_or_else(|| (StatusCode::BAD_REQUEST, Json(json!({"error":"Invalid Work item"}))))?.to_string()),
+        None => None,
+    };
     let (launch, file) = match headers.get("x-work-launch") {
         Some(value) => {
             let launch = value.to_str().ok().and_then(|value| uuid::Uuid::parse_str(value).ok())
@@ -212,7 +218,7 @@ async fn create(State(state): State<WorkState>, headers: HeaderMap, Json(body): 
         }
         None => (uuid::Uuid::new_v4(), None),
     };
-    let reply = state.host.call_with_images("portal_subagent_spawn", json!({"brief":body.brief, "workdir":body.workdir, "scene_id":body.scene_id, "session":format!("work-{launch}")}), Some(&body.scene_id), images).await;
+    let reply = state.host.call_with_images("portal_subagent_spawn", json!({"brief":body.brief, "workdir":body.workdir, "scene_id":body.scene_id, "work_id":work_id, "session":format!("work-{launch}")}), Some(&body.scene_id), images).await;
     let result = match reply {
         Ok(result) if result["isError"] != true => result,
         error => {
@@ -327,12 +333,17 @@ mod tests {
         let launch = uuid::Uuid::new_v4();
         let picture = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl6b0sAAAAASUVORK5CYII=";
         for (index, brief) in ["First independent task", "Second independent task"].into_iter().enumerate() {
-            if index == 1 { headers.insert("x-work-launch", launch.to_string().parse().unwrap()); }
+            if index == 1 {
+                headers.insert("x-work-launch", launch.to_string().parse().unwrap());
+                headers.insert("x-work-item", "work_fixture".parse().unwrap());
+            }
             let attachments = if index == 0 { vec![SubmittedImage { name: "shot.png".into(), media_type: "image/png".into(), data: picture.into() }] } else { Vec::new() };
             let Json(receipt) = create(State(state.clone()), headers.clone(), Json(NewWork { brief: brief.into(), workdir: root.display().to_string(), scene_id: "desktop-main".into(), attachments })).await.unwrap();
             let ledger = state.host.subagent.ledger.lock().await;
             let task = ledger.task(receipt["task_id"].as_str().unwrap()).unwrap();
             assert_eq!(task.scene_id.as_deref(), Some("desktop-main"));
+            // Only a launch that names its Work item carries one.
+            assert_eq!(task.work_id.as_deref(), (index == 1).then_some("work_fixture"));
             assert!(task.parent_task_id.is_none());
             sessions.push(task.session.clone());
         }

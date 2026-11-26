@@ -83,6 +83,8 @@ pub struct TaskRecord {
     pub brief_head: String,
     pub workdir: String,
     pub scene_id: Option<String>,
+    /// The desktop Work item this task was launched for, as the desktop named it. Absent for every other task.
+    pub work_id: Option<String>,
     pub status: Option<LedgerTaskStatus>,
     pub callback: Option<LedgerCallbackState>,
     pub created_ms: u64,

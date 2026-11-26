@@ -299,6 +299,8 @@ pub struct SpawnRequest {
     pub model: Option<String>,
     pub thinking: Option<String>,
     pub scene_id: Option<String>,
+    /// The desktop Work item this task is launched for. Returned with the task's result; never invented here.
+    pub work_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1185,8 +1187,9 @@ impl SubagentManager {
                 &workdir.display().to_string(),
                 req.scene_id.as_deref(),
             );
+            let record = ledger.tasks.last_mut().expect("task was just inserted");
+            record.work_id = req.work_id.clone();
             if let Some((parent, message)) = continuation {
-                let record = ledger.tasks.last_mut().expect("task was just inserted");
                 record.parent_task_id = Some(parent.task_id.clone());
                 record.user_message = Some(message.to_string());
                 record.brief_head = parent.brief_head.clone();
@@ -2060,6 +2063,8 @@ impl SubagentManager {
         let full = outcome.text.clone().unwrap_or_default();
         let usage = outcome.usage;
         let brief = clamp_str(&task.brief, CALLBACK_COMMAND_MAX_BYTES);
+        // Null when the task was not launched for a Work item, or its ledger row is gone.
+        let work_id = self.ledger.lock().await.task(&task.task_id).and_then(|record| record.work_id.clone());
 
         fit_payload(|max_output| {
             let result = clamp_str_tail(&full, max_output);
@@ -2099,6 +2104,9 @@ impl SubagentManager {
                     "cost_usd": usage.cost_usd,
                     "session_file": session_file,
                     "scene_id": task.scene_id,
+                    "work_id": work_id,
+                    // Delivery versions are numbered by the desktop when it collects a result. Portal has none to report.
+                    "delivery_version": Value::Null,
                     "portal_name": portal_name,
                 }
             })
@@ -2484,6 +2492,8 @@ impl SubagentManager {
                     "turns": record.turns,
                     "tokens": { "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "total": record.tokens_total },
                     "scene_id": record.scene_id,
+                    "work_id": record.work_id,
+                    "delivery_version": Value::Null,
                     "portal_name": portal_name,
                 }
             });
@@ -2858,7 +2868,7 @@ exit /b 0
             config.prepare_workspace().unwrap();
             let manager = SubagentManager::new(&config, HeartCallback::new());
             let mut request = SpawnRequest { brief: "Check launch policy".into(), session: "policy-test".into(),
-                workdir: None, budget: manager.default_budget(), model: None, thinking: None, scene_id: None };
+                workdir: None, budget: manager.default_budget(), model: None, thinking: None, scene_id: None, work_id: None };
             // Stock RPC waits for input without sending daemon_hello. Full access
             // must detect that before sending any daemon command; restricted
             // modes already select the broker-backed per-task transport.
@@ -2964,6 +2974,7 @@ exit /b 0
             model: None,
             thinking: None,
             scene_id: None,
+            work_id: None,
         };
         let err = m.spawn(req).await.unwrap_err().to_string();
         assert_eq!(err, SETUP_GUIDANCE);
@@ -3107,6 +3118,7 @@ exit /b 0
             model: None,
             thinking: None,
             scene_id: None,
+            work_id: None,
         });
         assert_eq!(choice.model.as_deref(), Some("claude-sonnet-4-5"));
         // And the replacement daemon carries the key into its environment.
@@ -3153,7 +3165,7 @@ exit /b 0
         assert_eq!(m.model_config(), next);
         assert_eq!(m.daemon().config().api_key.as_deref(), Some("fixture-key"));
         let choice = m.model_choice(&SpawnRequest { brief: "test".into(), session: "test".into(),
-            workdir: None, budget: m.default_budget(), model: Some("ignored".into()), thinking: Some("off".into()), scene_id: None });
+            workdir: None, budget: m.default_budget(), model: Some("ignored".into()), thinking: Some("off".into()), scene_id: None, work_id: None });
         assert_eq!(choice.model.as_deref(), Some("second"));
         assert_eq!(choice.thinking.as_deref(), Some("high"));
         assert!(matches!(m.transport().await.unwrap(), Transport::Stdio));
@@ -3352,6 +3364,7 @@ exit /b 0
             model: None,
             thinking: None,
             scene_id: None,
+            work_id: None,
         };
         let err = m.spawn(base.clone()).await.unwrap_err().to_string();
         assert!(err.contains("brief is empty"), "{err}");
@@ -3523,6 +3536,57 @@ exit /b 0
         assert_eq!(r["scene_id"], "desktop-1");
         assert_eq!(r["portal_name"], "alice-laptop");
         assert_eq!(r["session_file"], "/state/pi/sessions/a.jsonl");
+        let _ = std::fs::remove_dir_all(ws);
+    }
+
+    #[tokio::test]
+    async fn callback_payload_always_has_work_id_and_delivery_version_and_never_invents_them() {
+        let ws = temp_workspace("payload-work");
+        let m = manager_for(&ws, |c| c.command = Some(test_shell_command()));
+        {
+            let mut ledger = m.ledger.lock().await;
+            ledger.start_task("sub_work", "work-1", "Build the sign-up page", "/ws/proj", Some("desktop-1"));
+            ledger.tasks.last_mut().unwrap().work_id = Some("work_42".to_string());
+            ledger.start_task("sub_plain", "default", "Build the sign-up page", "/ws/proj", None);
+        }
+        let outcome = TaskOutcome {
+            status_override: None,
+            budget_limit: None,
+            text: Some("Done.".to_string()),
+            error: None,
+            usage: Usage::default(),
+            turns: 1,
+        };
+        // Launched for a Work item; launched for nothing; gone from the ledger.
+        for (id, work_id) in [("sub_work", json!("work_42")), ("sub_plain", Value::Null), ("sub_pruned", Value::Null)] {
+            let task = Arc::new(TaskState {
+                task_id: id.to_string(),
+                session_key: "work-1".to_string(),
+                brief: "Build the sign-up page".to_string(),
+                workdir: PathBuf::from("/ws/proj"),
+                scene_id: Some("desktop-1".to_string()),
+                budget: m.default_budget(),
+                started_at: time::Instant::now(),
+                cancelled: AtomicBool::new(false),
+                inner: AsyncMutex::new(TaskInner {
+                    status: TaskStatus::Done,
+                    ended_at: None,
+                    turns: 1,
+                    last_tool: None,
+                    result_text: None,
+                    error: None,
+                    usage: Usage::default(),
+                    callback: CallbackState::Pending,
+                }),
+            });
+            let payload = m.build_payload(&task, TaskStatus::Done, &outcome, 1, 1, None, "alice-laptop").await;
+            let result = payload["result"].as_object().unwrap();
+            assert_eq!(result.get("work_id"), Some(&work_id), "{id}");
+            assert_eq!(result.get("delivery_version"), Some(&Value::Null), "{id}");
+            // The fields that were there before are still there.
+            assert_eq!(result["task_id"], id);
+            assert_eq!(result["scene_id"], "desktop-1");
+        }
         let _ = std::fs::remove_dir_all(ws);
     }
 
@@ -3891,6 +3955,44 @@ mod flow_tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_task_interrupted_by_a_restart_reports_its_work_item() {
+        let root = short_temp_root("restart-work");
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        // A ledger left behind by a Portal that died while two tasks were running.
+        let mut ledger = Ledger::empty(state_dir.join("ledger.json"));
+        ledger.upsert_session("work-1", &root.display().to_string(), None);
+        ledger.start_task("sub_work", "work-1", "Build the sign-up page", &root.display().to_string(), Some("desktop-1"));
+        ledger.tasks.last_mut().unwrap().work_id = Some("work_42".to_string());
+        ledger.start_task("sub_plain", "work-1", "Unrelated", &root.display().to_string(), Some("desktop-1"));
+        ledger.save().unwrap();
+
+        let sink = start_sink().await;
+        let callback = HeartCallback::new();
+        callback.set(sink.url.clone(), "tok_secret".into(), "alice-laptop".into());
+        let mut config = PortalConfig::default();
+        config.security.workspace_root = root.clone();
+        config.subagent.state_dir = Some(state_dir.display().to_string());
+        config.subagent.model.provider = Some("anthropic".to_string());
+        config.subagent.auto_install = false;
+        config.subagent.command = Some(vec!["/bin/sh".to_string()]);
+        let manager = SubagentManager::new(&config, callback);
+        manager.reconcile().await;
+
+        assert_eq!(wait_for_hits(&sink, 2, Duration::from_secs(20)).await, 2);
+        let hits = sink.hits.lock().unwrap().clone();
+        for (id, work_id) in [("sub_work", json!("work_42")), ("sub_plain", Value::Null)] {
+            let hit = hits.iter().find(|hit| hit["task_id"] == id).unwrap_or_else(|| panic!("no callback for {id}"));
+            let result = hit["result"].as_object().unwrap();
+            assert_eq!(result["status"], "interrupted");
+            assert_eq!(result.get("work_id"), Some(&work_id), "{id}");
+            assert_eq!(result.get("delivery_version"), Some(&Value::Null), "{id}");
+            assert_eq!(result["scene_id"], "desktop-1");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     async fn wait_for_hits(sink: &Sink, n: usize, timeout: Duration) -> usize {
         let deadline = time::Instant::now() + timeout;
         loop {
@@ -3973,6 +4075,7 @@ mod flow_tests {
                 model: None,
                 thinking: None,
                 scene_id: Some("desktop-1".to_string()),
+                work_id: None,
             }
         }
 
@@ -4650,6 +4753,7 @@ mod flow_tests {
             model: None,
             thinking: None,
             scene_id: None,
+            work_id: None,
         };
 
         manager.spawn(request("a")).await.unwrap();
@@ -4765,6 +4869,7 @@ JSON
                 model: None,
                 thinking: None,
                 scene_id: Some("desktop-1".to_string()),
+                work_id: None,
             }
         }
 
@@ -4823,6 +4928,7 @@ JSON
         assert!(h.manager.resolve_workdir(Some(project.join("outside").to_str().unwrap())).await.is_err());
         let mut request = h.request("Summarize the original findings");
         request.workdir = Some(project_path.clone());
+        request.work_id = Some("work_42".to_string());
         let first = h.manager.spawn(request).await.unwrap();
         assert_eq!(first.workdir, project);
         assert_eq!(h.wait_for_status(&first.task_id, "done", Duration::from_secs(20)).await, "done");
@@ -4843,6 +4949,8 @@ JSON
             assert_eq!(task.parent_task_id.as_deref(), Some(first.task_id.as_str()));
             assert_eq!(task.user_message.as_deref(), Some("Add concrete next steps"));
             assert_eq!(task.scene_id.as_deref(), Some("desktop-1"));
+            // A follow-up belongs to the same Work item as the task it continues.
+            assert_eq!(task.work_id.as_deref(), Some("work_42"));
             assert_eq!(task.workdir, project_path);
         }
         let input = std::fs::read_to_string(restarted.config.resolved_state_dir().join(format!("task-{next_id}.jsonl"))).unwrap();
@@ -4853,6 +4961,8 @@ JSON
         let hit = h.sink.hits.lock().unwrap()[1].clone();
         assert_eq!(hit["result"]["task_id"], next_id);
         assert_eq!(hit["result"]["scene_id"], "desktop-1");
+        assert_eq!(hit["result"]["work_id"], "work_42");
+        assert!(hit["result"].as_object().unwrap().get("delivery_version").is_some_and(Value::is_null));
         assert_eq!(hit["result"]["status"], "done");
         let executed = std::fs::read_to_string(project.join("project-cwd.txt")).unwrap();
         assert_eq!(executed.lines().collect::<Vec<_>>(), vec![project_path.as_str(), project_path.as_str()]);

@@ -238,6 +238,7 @@ async fn spawn(manager: &Arc<SubagentManager>, arguments: Value, images: Vec<cra
         model: optional_string(&arguments, "model")?,
         thinking: optional_string(&arguments, "thinking")?.map(|value| value.to_ascii_lowercase()),
         scene_id: optional_string(&arguments, "scene_id")?,
+        work_id: optional_string(&arguments, "work_id")?,
     };
 
     Ok(manager.spawn_with_images(req, images).await?.to_json())
