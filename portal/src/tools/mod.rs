@@ -134,13 +134,14 @@ impl ToolHost {
         tokio::spawn(async move { subagent.reconcile().await });
     }
 
-    pub(crate) async fn deliver_work_result(&self, id: String, mut result: Value) -> Result<()> {
+    /// `summary` is the one line Heart shows for the report; the caller knows what kind of report it is.
+    pub(crate) async fn deliver_work_result(&self, id: String, summary: String, mut result: Value) -> Result<()> {
         let config = self.callback.config().context("Heart callback is not configured")?;
         result["portal_name"] = Value::String(config.portal_name.clone());
         let payload = serde_json::json!({
             "source": "portal",
             "task_id": id,
-            "summary": format!("Work {}: {}", result["executor"].as_str().unwrap_or_default(), result["status"].as_str().unwrap_or_default()),
+            "summary": summary,
             "result": result,
         });
         anyhow::ensure!(crate::heart_callback::deliver_callback(config, id, payload).await, "Heart did not accept the Work result");
