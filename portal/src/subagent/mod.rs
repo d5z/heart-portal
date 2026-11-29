@@ -23,6 +23,8 @@ mod activity;
 pub mod pi_client;
 pub mod pi_daemon;
 pub mod protocol;
+#[cfg(unix)]
+mod reap;
 pub mod transcript;
 mod tool_bridge;
 pub mod work;
@@ -83,6 +85,9 @@ pub const DEFAULT_LOG_LIMIT: usize = 64 * 1024;
 /// How often a stdio task checks whether it has been cancelled. There is no
 /// socket to abort over: cancelling means killing the process.
 const STDIO_CANCEL_POLL: Duration = Duration::from_millis(250);
+/// How long shutdown waits for the tasks that run a pi of their own to have stopped it: the four seconds a process
+/// group is given to go (`reap`), and room to read that it went.
+const STDIO_STOP_WAIT: Duration = Duration::from_secs(7);
 /// Synthetic `active_session_id` for a stdio session. Nothing is loaded in a
 /// daemon behind it, but the rest of the manager — status, busy tracking,
 /// unload — is written against one.
@@ -442,6 +447,8 @@ struct TaskOutcome {
     error: Option<String>,
     usage: Usage,
     turns: u32,
+    /// Whether something the task started may still be running after Portal stopped it. `None` when it ended by itself.
+    side_effects_may_remain: Option<bool>,
 }
 
 // ── manager ─────────────────────────────────────────────────────────
@@ -875,6 +882,12 @@ impl SubagentManager {
 
     // ── daemon / client ─────────────────────────────────────────────
 
+    /// Whether a task that runs a pi of its own gets its tools through the tool bridge. Such a pi has no tools: what
+    /// they start are Portal's children, outside pi's process group.
+    fn uses_tool_bridge(&self) -> bool {
+        self.config.inherit_model || self.portal_config.security.permission_mode != crate::config::PermissionMode::FullAccess
+    }
+
     /// The transport for the next task: a connected daemon client, or the
     /// per-task stdio fallback when this pi has no daemon mode. Also
     /// (re)starts the event pump when the client generation changes.
@@ -886,7 +899,7 @@ impl SubagentManager {
         }
         // Restricted runs use a task-private broker; never adopt an older daemon
         // that may still have unmediated built-in tools or third-party extensions.
-        if self.config.inherit_model || self.portal_config.security.permission_mode != crate::config::PermissionMode::FullAccess {
+        if self.uses_tool_bridge() {
             return Ok(Transport::Stdio);
         }
         // `ensure_transport` would start a fresh pi daemon; during shutdown
@@ -1189,6 +1202,9 @@ impl SubagentManager {
             );
             let record = ledger.tasks.last_mut().expect("task was just inserted");
             record.work_id = req.work_id.clone();
+            let own_process = matches!(&transport, Transport::Stdio);
+            record.exclusive_process = Some(own_process);
+            record.tools_outside_group = (own_process && self.uses_tool_bridge()).then_some(true);
             if let Some((parent, message)) = continuation {
                 record.parent_task_id = Some(parent.task_id.clone());
                 record.user_message = Some(message.to_string());
@@ -1587,6 +1603,8 @@ impl SubagentManager {
             }
         });
 
+        let (group_tx, mut group_rx) = mpsc::unbounded_channel::<(i32, String)>();
+        let stop = Arc::new(tokio::sync::Notify::new());
         let spec = StdioTask {
             max_turns: task.budget.max_turns,
             max_tokens: task.budget.max_tokens,
@@ -1601,6 +1619,8 @@ impl SubagentManager {
             timeout: Duration::from_secs(task.budget.timeout_secs),
             transcript: Some(lines_tx),
             activity_file: Some(self.config.resolved_state_dir().join(format!("task-{}.jsonl", task.task_id))),
+            group: Some(group_tx),
+            stop: Some(Arc::clone(&stop)),
         };
 
         let daemon = self.daemon();
@@ -1609,8 +1629,9 @@ impl SubagentManager {
         config.security.workspace_root = task.workdir.clone();
         let handler = self.approval_handler.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let scene = task.scene_id.clone();
+        let bridged = self.uses_tool_bridge();
         let mut handle = tokio::spawn(async move {
-            if !config.subagent.inherit_model && config.security.permission_mode == crate::config::PermissionMode::FullAccess {
+            if !bridged {
                 return daemon.run_stdio_task_with_bridge(spec, None, &image_paths).await;
             }
             let bridge = tool_bridge::ToolBridge::start(config, handler, scene, daemon.agent_dir().join("portal-tools")).await?;
@@ -1618,7 +1639,9 @@ impl SubagentManager {
         });
 
         // There is no socket to abort over: cancelling a stdio task means
-        // dropping the run, which kills pi (`kill_on_drop`).
+        // telling the run to stop, which stops pi's process group and says
+        // whether anything of it may be left.
+        let mut told_to_stop = false;
         let run = loop {
             tokio::select! {
                 joined = &mut handle => {
@@ -1626,11 +1649,19 @@ impl SubagentManager {
                         .map_err(|e| anyhow::anyhow!("the pi task panicked: {e}"))
                         .and_then(|inner| inner);
                 }
-                _ = time::sleep(STDIO_CANCEL_POLL) => {
+                // pi is up: its group goes on record, so a Portal that restarts under the task can still stop it.
+                Some((group, started)) = group_rx.recv() => {
+                    let mut ledger = self.ledger.lock().await;
+                    if let Some(record) = ledger.tasks.iter_mut().find(|record| record.task_id == task.task_id) {
+                        record.process_group = Some(group);
+                        record.process_started = Some(started);
+                    }
+                    ledger.save_lossy();
+                }
+                _ = time::sleep(STDIO_CANCEL_POLL), if !told_to_stop => {
                     if task.is_cancelled() || self.shutting_down.load(Ordering::SeqCst) {
-                        handle.abort();
-                        let _ = handle.await;
-                        break Err(anyhow::anyhow!("the pi task was stopped before it finished"));
+                        stop.notify_one();
+                        told_to_stop = true;
                     }
                 }
             }
@@ -1639,6 +1670,10 @@ impl SubagentManager {
         let _ = time::timeout(SHUTDOWN_GRACE, pump).await;
 
         let (status, outcome) = match run {
+            Ok(run) if run.stopped => (
+                if task.is_cancelled() { TaskStatus::Cancelled } else { TaskStatus::Interrupted },
+                TaskOutcome { side_effects_may_remain: run.side_effects_may_remain, ..Default::default() },
+            ),
             Ok(run) => self.stdio_outcome(&task, run).await,
             Err(e) => {
                 let cancelled = task.is_cancelled();
@@ -1678,6 +1713,7 @@ impl SubagentManager {
             error,
             usage: run.result.usage,
             turns: run.result.turns,
+            side_effects_may_remain: run.side_effects_may_remain,
         };
         if run.timed_out {
             // Whatever it managed to say before the wall clock is still worth
@@ -1798,6 +1834,7 @@ impl SubagentManager {
                 error: complete.error_message,
                 usage: complete.usage,
                 turns: complete.turns,
+                side_effects_may_remain: None,
             }, None);
         }
 
@@ -1858,6 +1895,7 @@ impl SubagentManager {
                 ..usage
             },
             turns: auto.turns_used,
+            side_effects_may_remain: None,
         }, usage_after)
     }
 
@@ -1981,6 +2019,9 @@ impl SubagentManager {
                 usage.total,
                 outcome.error.as_deref(),
             );
+            if let Some(record) = ledger.tasks.iter_mut().find(|record| record.task_id == task.task_id) {
+                record.side_effects_may_remain = outcome.side_effects_may_remain;
+            }
             if cancelled {
                 ledger.set_callback_state(&task.task_id, LedgerCallbackState::Suppressed);
             }
@@ -2069,7 +2110,7 @@ impl SubagentManager {
         fit_payload(|max_output| {
             let result = clamp_str_tail(&full, max_output);
             let truncated = result.len() < full.len();
-            json!({
+            let mut payload = json!({
                 "source": "portal",
                 "task_id": task.task_id,
                 "summary": format!(
@@ -2109,7 +2150,12 @@ impl SubagentManager {
                     "delivery_version": Value::Null,
                     "portal_name": portal_name,
                 }
-            })
+            });
+            // Only a task Portal stopped says this. One that ended by itself has nothing to say about it.
+            if let Some(remain) = outcome.side_effects_may_remain {
+                payload["result"]["side_effects_may_remain"] = json!(remain);
+            }
+            payload
         })
     }
 
@@ -2287,6 +2333,7 @@ impl SubagentManager {
                 "tokens": { "total": record.tokens_total },
                 "callback": record.callback,
                 "error": record.error,
+                "side_effects_may_remain": record.side_effects_may_remain,
             }));
         }
 
@@ -2380,6 +2427,7 @@ impl SubagentManager {
     }
 
     async fn task_detail(&self, task: &Arc<TaskState>, session: &Arc<SessionState>) -> Value {
+        let side_effects_may_remain = self.ledger.lock().await.task(&task.task_id).and_then(|record| record.side_effects_may_remain);
         let inner = task.inner.lock().await;
         let elapsed = match inner.ended_at {
             Some(end) => end.saturating_duration_since(task.started_at).as_secs(),
@@ -2408,6 +2456,7 @@ impl SubagentManager {
             "cost_usd": inner.usage.cost_usd,
             "callback": inner.callback.as_str(),
             "error": inner.error,
+            "side_effects_may_remain": side_effects_may_remain,
             "result_head": inner
                 .result_text
                 .as_deref()
@@ -2446,9 +2495,11 @@ impl SubagentManager {
             return;
         }
 
+        // A task this Portal started itself is running, not left behind.
         let open: Vec<TaskRecord> = {
+            let running = self.tasks.lock().await;
             let ledger = self.ledger.lock().await;
-            ledger.open_tasks()
+            ledger.open_tasks().into_iter().filter(|record| !running.contains_key(&record.task_id)).collect()
         };
         if open.is_empty() {
             return;
@@ -2458,10 +2509,14 @@ impl SubagentManager {
             "reconciling {} sub-agent task(s) that were running before this Portal started",
             open.len()
         );
-        let changed = {
+        // First what the tasks left running is stopped, as far as it is known to be theirs. Only then are they
+        // written down as interrupted, and only then is the being told.
+        let remain = futures_util::future::join_all(open.iter().map(Self::stop_left_behind)).await;
+        let changed: Vec<TaskRecord> = {
             let mut ledger = self.ledger.lock().await;
-            let changed =
-                ledger.interrupt_open_tasks("Portal restarted while the task was running");
+            let changed = open.iter().zip(remain)
+                .filter_map(|(record, remain)| ledger.interrupt_task(&record.task_id, "Portal restarted while the task was running", remain))
+                .collect();
             ledger.prune();
             ledger.save_lossy();
             changed
@@ -2495,6 +2550,7 @@ impl SubagentManager {
                     "work_id": record.work_id,
                     "delivery_version": Value::Null,
                     "portal_name": portal_name,
+                    "side_effects_may_remain": record.side_effects_may_remain,
                 }
             });
             {
@@ -2505,6 +2561,20 @@ impl SubagentManager {
             self.callback
                 .deliver_detached(record.task_id.clone(), payload);
         }
+    }
+
+    /// Stops what a task of an earlier Portal left running, and answers whether something of it may still be running
+    /// (D8). Only the process group recorded for the task is the task's alone. Without one nothing is signalled and
+    /// nothing is known: the row is older than the record, the task ran in the shared pi daemon, or Portal went
+    /// before pi was up. The same holds where groups are not read (Windows).
+    async fn stop_left_behind(record: &TaskRecord) -> bool {
+        #[cfg(unix)]
+        if let (Some(group), Some(started)) = (record.process_group, record.process_started.as_deref()) {
+            let remain = reap::reap_recorded(group, started).await;
+            // What the tool bridge ran was not in the group, and went on without Portal.
+            return remain || record.tools_outside_group == Some(true);
+        }
+        true
     }
 
     /// Drop finished tasks past retention and unload sessions idle past
@@ -2611,7 +2681,7 @@ impl SubagentManager {
 
         let tasks: Vec<Arc<TaskState>> = self.tasks.lock().await.values().cloned().collect();
         let client = self.daemon().client().await;
-        for task in tasks {
+        for task in &tasks {
             if task.status().await.is_finished() {
                 continue;
             }
@@ -2628,6 +2698,19 @@ impl SubagentManager {
                 }
             }
         }
+
+        // A task that runs a pi of its own stops it itself, and needs Portal alive until its group has gone.
+        let own_process: Vec<&Arc<TaskState>> = {
+            let ledger = self.ledger.lock().await;
+            tasks.iter().filter(|task| ledger.task(&task.task_id).is_some_and(|record| record.process_group.is_some())).collect()
+        };
+        let _ = time::timeout(STDIO_STOP_WAIT, async {
+            for task in own_process {
+                while !task.status().await.is_finished() {
+                    time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        }).await;
 
         {
             let mut ledger = self.ledger.lock().await;
@@ -3499,6 +3582,7 @@ exit /b 0
                 cost_usd: Some(0.42),
             },
             turns: 14,
+            side_effects_may_remain: None,
         };
 
         let payload = m
@@ -3536,6 +3620,13 @@ exit /b 0
         assert_eq!(r["scene_id"], "desktop-1");
         assert_eq!(r["portal_name"], "alice-laptop");
         assert_eq!(r["session_file"], "/state/pi/sessions/a.jsonl");
+        // A task that ended by itself says nothing about what it left running. One Portal stopped says which it is.
+        assert!(r.get("side_effects_may_remain").is_none());
+        for remain in [true, false] {
+            let stopped = TaskOutcome { side_effects_may_remain: Some(remain), ..outcome.clone() };
+            let payload = m.build_payload(&task, TaskStatus::Timeout, &stopped, 312, 14, None, "alice-laptop").await;
+            assert_eq!(payload["result"]["side_effects_may_remain"], remain);
+        }
         let _ = std::fs::remove_dir_all(ws);
     }
 
@@ -3556,6 +3647,7 @@ exit /b 0
             error: None,
             usage: Usage::default(),
             turns: 1,
+            side_effects_may_remain: None,
         };
         // Launched for a Work item; launched for nothing; gone from the ledger.
         for (id, work_id) in [("sub_work", json!("work_42")), ("sub_plain", Value::Null), ("sub_pruned", Value::Null)] {
@@ -4825,6 +4917,10 @@ JSON
     /// Like [`harness`], but with nothing listening on the socket: the
     /// manager tries daemon mode, is rebuffed, and latches stdio.
     async fn stdio_harness(tag: &str, linger: u32) -> StdioHarness {
+        stdio_harness_with(tag, linger, |_| {}).await
+    }
+
+    async fn stdio_harness_with(tag: &str, linger: u32, tweak: impl FnOnce(&mut PortalConfig)) -> StdioHarness {
         let workspace = short_temp_root(tag);
         std::fs::create_dir_all(workspace.join("proj")).unwrap();
         let state_dir = workspace.join("state");
@@ -4845,6 +4941,7 @@ JSON
         config.subagent.model.provider = Some("openrouter".to_string());
         config.subagent.model.model = Some("deepseek/deepseek-chat-v4-0324".to_string());
         config.subagent.model.api_key = Some("sk-or-v1-test".to_string());
+        tweak(&mut config);
 
         StdioHarness {
             manager: SubagentManager::new(&config, callback),
@@ -5047,6 +5144,11 @@ JSON
             0,
             "a deliberate cancel never wakes the being"
         );
+        // It is stopped as a group and what that left is on record, which is all a cancel says.
+        let record = h.manager.ledger.lock().await.task(&receipt.task_id).cloned().unwrap();
+        assert_eq!(record.side_effects_may_remain, Some(false));
+        assert!(!group_running(record.process_group.unwrap()));
+        assert_eq!(h.manager.status(Some(&receipt.task_id), None).await.unwrap()["side_effects_may_remain"], false);
 
         // The fake pi only leaves this behind if it was allowed to finish, so
         // its absence past its own runtime is proof the child was killed and
@@ -5057,6 +5159,348 @@ JSON
             "cancel must kill the pi process, not just stop reading it"
         );
 
+        h.cleanup();
+    }
+
+    // ── what a stopped task left running (D8) ───────────────────────
+
+    /// The state `ps` gives a process, or nothing when there is no such process.
+    fn process_state(pid: i32) -> String {
+        let output = std::process::Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().unwrap();
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    /// Whether the process is there and has not exited. One that only waits for its parent to read its status has.
+    fn process_running(pid: i32) -> bool {
+        let state = process_state(pid);
+        !state.is_empty() && !state.starts_with('Z')
+    }
+
+    /// Whether anything in the process group has not exited.
+    fn group_running(pgid: i32) -> bool {
+        let output = std::process::Command::new("ps").args(["-axo", "pgid=,stat="]).output().unwrap();
+        String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+            let mut fields = line.split_whitespace();
+            fields.next() == Some(pgid.to_string().as_str()) && fields.next().is_some_and(|state| !state.starts_with('Z'))
+        })
+    }
+
+    /// Real processes for a task to have left behind, each started by this test and killed when it ends.
+    ///
+    /// `watch.sh` only sits there. It writes its PID to `<name>.pid`, and every signal it can catch to
+    /// `<name>.signals`, so a file that is not there says no signal came. `tree.sh` is a task's process: the leader
+    /// of a group with one child in it that catches SIGTERM and goes on. With `grandchild` that child first starts
+    /// a `watch.sh` in a group of its own, which is how a process leaves the group.
+    struct Left {
+        root: PathBuf,
+        children: Vec<std::process::Child>,
+    }
+
+    impl Left {
+        fn new(root: &Path) -> Self {
+            std::fs::create_dir_all(root).unwrap();
+            std::fs::write(root.join("watch.sh"), r#"for signal in HUP INT QUIT TERM USR1 USR2; do trap "echo $signal >> '$1/$2.signals'" $signal; done
+echo $$ > "$1/$2.pid"
+while :; do sleep 0.2; done
+"#).unwrap();
+            std::fs::write(root.join("child.sh"), r#"trap "echo TERM >> '$1/child.signals'" TERM
+if [ "$2" = grandchild ]; then
+  set -m
+  /bin/sh "$1/watch.sh" "$1" grandchild &
+  set +m
+fi
+echo $$ > "$1/child.pid"
+while :; do sleep 0.2; done
+"#).unwrap();
+            std::fs::write(root.join("tree.sh"), r#"/bin/sh "$1/child.sh" "$1" "$2" &
+wait
+"#).unwrap();
+            Self { root: root.to_path_buf(), children: Vec::new() }
+        }
+
+        /// Starts a script as the leader of a new process group and answers the group's number.
+        fn start(&mut self, script: &str, argument: &str) -> i32 {
+            use std::os::unix::process::CommandExt;
+            let child = std::process::Command::new("/bin/sh").arg(self.root.join(script)).arg(&self.root).arg(argument)
+                .stdin(std::process::Stdio::null()).process_group(0).spawn().unwrap();
+            let group = child.id() as i32;
+            self.children.push(child);
+            group
+        }
+
+        /// The PID a script wrote down, once it has.
+        async fn pid(&self, name: &str) -> i32 {
+            let file = self.root.join(format!("{name}.pid"));
+            for _ in 0..200 {
+                if let Some(pid) = std::fs::read_to_string(&file).ok().and_then(|text| text.trim().parse().ok()) {
+                    return pid;
+                }
+                time::sleep(Duration::from_millis(25)).await;
+            }
+            panic!("{name} did not start");
+        }
+
+        /// The signals a script caught, one a line.
+        fn signals(&self, name: &str) -> String {
+            std::fs::read_to_string(self.root.join(format!("{name}.signals"))).unwrap_or_default()
+        }
+
+        /// A ledger as a Portal that died left it: one task running, with the group and start time on record.
+        fn ledger(&self, group: i32, started: Option<String>) -> PathBuf {
+            let state_dir = self.root.join("state");
+            std::fs::create_dir_all(&state_dir).unwrap();
+            let mut ledger = Ledger::empty(state_dir.join("ledger.json"));
+            ledger.upsert_session("scene-42", &self.root.display().to_string(), None);
+            ledger.start_task("sub_left", "scene-42", "Refactor auth", &self.root.display().to_string(), Some("desktop-1"));
+            let record = ledger.tasks.last_mut().unwrap();
+            record.exclusive_process = Some(true);
+            record.process_group = Some(group);
+            record.process_started = started;
+            ledger.save().unwrap();
+            state_dir
+        }
+    }
+
+    impl Drop for Left {
+        fn drop(&mut self) {
+            for name in ["grandchild", "bystander", "child", "detached"] {
+                if let Some(pid) = std::fs::read_to_string(self.root.join(format!("{name}.pid"))).ok().and_then(|text| text.trim().parse::<i32>().ok()) {
+                    unsafe { libc::kill(pid, libc::SIGKILL) };
+                }
+            }
+            for child in &mut self.children {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// A Portal that starts over the ledger another left, with a fake Heart to tell.
+    async fn restarted_over(state_dir: &Path, root: &Path) -> (Arc<SubagentManager>, Sink) {
+        let sink = start_sink().await;
+        let callback = HeartCallback::new();
+        callback.set(sink.url.clone(), "tok_secret".into(), "alice-laptop".into());
+        let mut config = PortalConfig::default();
+        config.security.workspace_root = root.to_path_buf();
+        config.subagent.state_dir = Some(state_dir.display().to_string());
+        config.subagent.model.provider = Some("anthropic".to_string());
+        config.subagent.auto_install = false;
+        config.subagent.command = Some(vec!["/bin/sh".to_string()]);
+        (SubagentManager::new(&config, callback), sink)
+    }
+
+    /// The one callback the restart made, after waiting long enough for a second one to have shown.
+    async fn the_only_hit(sink: &Sink) -> Value {
+        assert_eq!(wait_for_hits(sink, 1, Duration::from_secs(20)).await, 1);
+        time::sleep(Duration::from_millis(500)).await;
+        let hits = sink.hits.lock().unwrap().clone();
+        assert_eq!(hits.len(), 1, "the being is told once: {hits:?}");
+        hits[0].clone()
+    }
+
+    /// A Portal died under a task whose group is on record and restarts: the group is stopped, nothing else is
+    /// touched, and the being is told once whether something may be left. `grandchild` is a process that left the
+    /// group; `bridged` says the task's tools ran outside it.
+    async fn restart_over_a_recorded_group(tag: &str, grandchild: bool, bridged: bool) {
+        let root = short_temp_root(tag);
+        let mut left = Left::new(&root);
+        left.start("watch.sh", "bystander");
+        let group = left.start("tree.sh", if grandchild { "grandchild" } else { "" });
+        let (child, bystander) = (left.pid("child").await, left.pid("bystander").await);
+        let grandchild = if grandchild { Some(left.pid("grandchild").await) } else { None };
+        let state_dir = left.ledger(group, reap::started(group));
+        if bridged {
+            let mut ledger = Ledger::load(state_dir.join("ledger.json"));
+            ledger.tasks[0].tools_outside_group = Some(true);
+            ledger.save().unwrap();
+        }
+        assert!(group_running(group) && process_running(child));
+
+        let (manager, sink) = restarted_over(&state_dir, &root).await;
+        let began = time::Instant::now();
+        manager.reconcile().await;
+
+        // The whole group is gone. Its child caught SIGTERM and went on, so it took SIGKILL after the three seconds.
+        assert!(!group_running(group), "the group is stopped");
+        assert!(!process_running(group) && !process_running(child));
+        assert_eq!(left.signals("child"), "TERM\n");
+        assert!(began.elapsed() >= Duration::from_secs(3), "SIGKILL waits for the grace: {:?}", began.elapsed());
+        // By then the row says interrupted, and only after that is the being told. Once.
+        let record = Ledger::load(state_dir.join("ledger.json")).task("sub_left").cloned().unwrap();
+        assert_eq!(record.status(), LedgerTaskStatus::Interrupted);
+        let expected = grandchild.is_some() || bridged;
+        assert_eq!(record.side_effects_may_remain, Some(expected));
+        let hit = the_only_hit(&sink).await;
+        assert_eq!(hit["task_id"], "sub_left");
+        assert_eq!(hit["result"]["status"], "interrupted");
+        assert_eq!(hit["result"]["side_effects_may_remain"], expected);
+        assert_eq!(manager.status(Some("sub_left"), None).await.unwrap()["side_effects_may_remain"], expected);
+        manager.reconcile().await;
+        time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(sink.hits.lock().unwrap().len(), 1);
+        // What left the group and what never was in it are running, and no signal came to either.
+        for (name, pid) in [("grandchild", grandchild), ("bystander", Some(bystander))] {
+            let Some(pid) = pid else { continue };
+            assert!(process_running(pid), "{name} is left running");
+            assert_eq!(left.signals(name), "", "{name} got no signal");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_restart_stops_the_recorded_group_and_says_a_process_that_left_it_may_remain() {
+        restart_over_a_recorded_group("left-grandchild", true, false).await;
+    }
+
+    #[tokio::test]
+    async fn a_restart_that_stopped_the_whole_recorded_group_says_nothing_remains() {
+        restart_over_a_recorded_group("left-clean", false, false).await;
+    }
+
+    #[tokio::test]
+    async fn a_restart_cannot_vouch_for_tools_that_ran_outside_the_recorded_group() {
+        restart_over_a_recorded_group("left-bridged", false, true).await;
+    }
+
+    #[tokio::test]
+    async fn a_restart_sends_no_signal_to_a_group_whose_leader_is_another_process() {
+        // The recorded number is in use, by a process that started at another time: the number was handed out again.
+        // The same goes for a number nobody has.
+        let root = short_temp_root("left-reused");
+        let mut left = Left::new(&root);
+        let group = left.start("watch.sh", "bystander");
+        left.pid("bystander").await;
+        let mut gone = std::process::Command::new("/bin/sh").args(["-c", "exit 0"]).spawn().unwrap();
+        gone.wait().unwrap();
+        for (group, started) in [(group, "1.000000".to_string()), (gone.id() as i32, reap::started(group).unwrap())] {
+            let state_dir = left.ledger(group, Some(started));
+            let (manager, sink) = restarted_over(&state_dir, &root).await;
+            manager.reconcile().await;
+            let hit = the_only_hit(&sink).await;
+            assert_eq!(hit["result"]["status"], "interrupted");
+            assert_eq!(hit["result"]["side_effects_may_remain"], true);
+            let record = Ledger::load(state_dir.join("ledger.json")).task("sub_left").cloned().unwrap();
+            assert_eq!((record.status(), record.side_effects_may_remain), (LedgerTaskStatus::Interrupted, Some(true)));
+        }
+        assert!(process_running(group));
+        assert_eq!(left.signals("bystander"), "", "the process that has the number now got no signal");
+    }
+
+    #[tokio::test]
+    async fn a_restart_over_an_older_ledger_loads_it_and_says_something_may_remain() {
+        let root = short_temp_root("left-older");
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        // Written by a Portal that knew no process groups, and by one whose task ran in the shared pi daemon.
+        std::fs::write(state_dir.join("ledger.json"), r#"{"version":1,
+  "sessions":{"scene-42":{"session_file":null,"cwd":"/ws","created_ms":1764400000000,"last_used_ms":1764400000000,"tasks_total":2}},
+  "tasks":[
+    {"task_id":"sub_older","parent_task_id":null,"user_message":null,"session":"scene-42","brief_head":"Refactor auth","workdir":"/ws","scene_id":"desktop-1","work_id":"work_42",
+     "status":"running","callback":"pending","created_ms":1764400000000,"ended_ms":null,"turns":0,"tokens_total":0,"error":null},
+    {"task_id":"sub_daemon","session":"scene-42","brief_head":"Write the notes","workdir":"/ws","scene_id":"desktop-1","status":"running","callback":"pending","created_ms":1764400000000,
+     "exclusive_process":false}
+  ]}"#).unwrap();
+        let loaded = Ledger::load(state_dir.join("ledger.json"));
+        assert_eq!(loaded.open_tasks().len(), 2);
+        let older = loaded.task("sub_older").unwrap();
+        assert_eq!((older.exclusive_process, older.process_group, older.process_started.clone(), older.side_effects_may_remain), (None, None, None, None));
+        assert_eq!(older.work_id.as_deref(), Some("work_42"));
+
+        let (manager, sink) = restarted_over(&state_dir, &root).await;
+        manager.reconcile().await;
+        assert_eq!(wait_for_hits(&sink, 2, Duration::from_secs(20)).await, 2);
+        let hits = sink.hits.lock().unwrap().clone();
+        for id in ["sub_older", "sub_daemon"] {
+            let hit = hits.iter().find(|hit| hit["task_id"] == id).unwrap_or_else(|| panic!("no callback for {id}"));
+            assert_eq!(hit["result"]["status"], "interrupted");
+            assert_eq!(hit["result"]["side_effects_may_remain"], true, "{id}");
+            assert_eq!(manager.status(Some(id), None).await.unwrap()["side_effects_may_remain"], true, "{id}");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A stdio task that runs into its wall clock: the being is told `timeout`, with whether something may be left.
+    async fn a_task_that_times_out(tag: &str, detached: bool, bridged: bool) {
+        let h = stdio_harness_with(tag, 30, |config| {
+            if bridged {
+                config.security.permission_mode = crate::config::PermissionMode::Supervised;
+            }
+        }).await;
+        let mut left = Left::new(&h.workspace.join("left"));
+        if detached {
+            // The fake pi starts a process in a group of its own before it settles down.
+            let pi = h.workspace.join("fake-pi");
+            let start = format!("set -m\n/bin/sh '{0}/watch.sh' '{0}' detached &\nset +m\nsleep 30", left.root.display());
+            std::fs::write(&pi, std::fs::read_to_string(&pi).unwrap().replace("sleep 30", &start)).unwrap();
+        }
+        left.start("watch.sh", "bystander");
+        let bystander = left.pid("bystander").await;
+        let mut request = h.request("Task that never finishes");
+        request.budget.timeout_secs = 1;
+        let receipt = h.manager.spawn(request).await.unwrap();
+
+        assert_eq!(wait_for_hits(&h.sink, 1, Duration::from_secs(20)).await, 1);
+        let hit = h.sink.hits.lock().unwrap()[0].clone();
+        assert_eq!(hit["result"]["status"], "timeout");
+        assert_eq!(hit["result"]["side_effects_may_remain"], detached);
+        let record = h.manager.ledger.lock().await.task(&receipt.task_id).cloned().unwrap();
+        assert_eq!(record.status(), LedgerTaskStatus::Timeout);
+        assert_eq!(record.side_effects_may_remain, Some(detached));
+        assert_eq!((record.exclusive_process, record.tools_outside_group), (Some(true), bridged.then_some(true)));
+        assert!(!group_running(record.process_group.unwrap()), "pi's group is stopped");
+        assert_eq!(h.manager.status(Some(&receipt.task_id), None).await.unwrap()["side_effects_may_remain"], detached);
+        assert!(!h.workspace.join("finished.marker").exists());
+        time::sleep(Duration::from_millis(500)).await;
+        if detached {
+            assert!(process_running(left.pid("detached").await), "what left the group is left running");
+            assert_eq!(left.signals("detached"), "");
+        }
+        assert!(process_running(bystander));
+        assert_eq!(left.signals("bystander"), "");
+        drop(left);
+        h.cleanup();
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_stdio_task_whose_group_is_stopped_says_nothing_remains() {
+        a_task_that_times_out("stdio-timeout", false, false).await;
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_stdio_task_says_a_process_that_left_its_group_may_remain() {
+        a_task_that_times_out("stdio-timeout-left", true, false).await;
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_stdio_task_with_bridged_tools_and_none_running_says_nothing_remains() {
+        a_task_that_times_out("stdio-timeout-bridge", false, true).await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_stops_a_running_stdio_task_and_records_what_it_left() {
+        let h = stdio_harness("stdio-shutdown", 30).await;
+        let receipt = h.manager.spawn(h.request("Take your time")).await.unwrap();
+        // Once pi is up its group is on record, with the time its leader started.
+        let record = loop {
+            let record = h.manager.ledger.lock().await.task(&receipt.task_id).cloned().unwrap();
+            if record.process_group.is_some() {
+                break record;
+            }
+            time::sleep(Duration::from_millis(25)).await;
+        };
+        let group = record.process_group.unwrap();
+        assert!(group_running(group));
+        assert_eq!(record.process_started, reap::started(group));
+        assert_eq!((record.exclusive_process, record.tools_outside_group, record.side_effects_may_remain), (Some(true), None, None));
+        let on_disk = Ledger::load(h.manager.config.resolved_state_dir().join("ledger.json"));
+        assert_eq!(on_disk.task(&receipt.task_id).unwrap().process_group, Some(group));
+
+        // Shutdown comes back only after the group has gone and the row says so. It wakes nobody.
+        h.manager.shutdown().await;
+        assert!(!group_running(group));
+        let record = Ledger::load(h.manager.config.resolved_state_dir().join("ledger.json")).task(&receipt.task_id).cloned().unwrap();
+        assert_eq!((record.status(), record.side_effects_may_remain), (LedgerTaskStatus::Cancelled, Some(false)));
+        assert_eq!(wait_for_hits(&h.sink, 1, Duration::from_millis(500)).await, 0);
         h.cleanup();
     }
 }

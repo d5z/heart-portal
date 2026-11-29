@@ -8,7 +8,7 @@ use crate::{config::PortalConfig, tools::{ToolHost, client::ClientHandler, secur
 use subtle::ConstantTimeEq;
 
 const ALLOWED: &[&str] = &["portal_exec", "portal_process", "portal_file_read", "portal_file_copy", "portal_file_write", "portal_file_edit", "portal_file_list", "portal_search", "portal_web_fetch", "portal_screenshot"];
-pub struct ToolBridge { pub port: u16, pub token: String, pub extension: PathBuf, task: JoinHandle<()>, host: ToolHost }
+pub struct ToolBridge { pub port: u16, pub token: String, pub extension: PathBuf, task: JoinHandle<()>, host: ToolHost, calls: Arc<()> }
 impl ToolBridge {
     pub fn start(mut config: PortalConfig, handler: Arc<dyn ClientHandler>, scene: Option<String>, directory: PathBuf)
         -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Self>> + Send>> {
@@ -38,6 +38,9 @@ impl ToolBridge {
         let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
         let expected = token.clone();
         let cleanup_host = host.clone();
+        // Held by every tool call for as long as it runs.
+        let calls = Arc::new(());
+        let running = Arc::clone(&calls);
         let task = tokio::spawn(async move {
             let mut calls = JoinSet::new();
             loop {
@@ -45,8 +48,9 @@ impl ToolBridge {
                     connection = listener.accept() => {
                         let Ok((stream, _)) = connection else { break; };
                         if calls.len() >= 4 { drop(stream); continue; }
-                        let host = host.clone(); let token = expected.clone(); let scene = scene.clone();
+                        let host = host.clone(); let token = expected.clone(); let scene = scene.clone(); let running = Arc::clone(&running);
                         calls.spawn(async move {
+                            let _running = running;
                             let (read, mut write) = stream.into_split();
                             let mut reader = BufReader::new(read);
                             let mut line = String::new();
@@ -71,8 +75,16 @@ impl ToolBridge {
                 }
             }
         });
-        Ok(Self { port, token, extension, task, host: cleanup_host })
+        Ok(Self { port, token, extension, task, host: cleanup_host, calls })
       })
+    }
+
+    /// Whether a tool call is running or a background process the task started has not exited. What they start runs
+    /// as Portal's children in process groups of their own, outside the group pi runs in.
+    #[cfg(unix)]
+    pub async fn busy(&self) -> bool {
+        Arc::strong_count(&self.calls) > 2
+            || self.host.process_manager.list().await.iter().any(|session| matches!(session.status, crate::process_manager::ProcessStatus::Running))
     }
 }
 impl Drop for ToolBridge {
@@ -131,5 +143,38 @@ mod tests {
         drop(bridge);
         tokio::task::yield_now().await;
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_bridge_is_busy_while_a_call_runs_and_while_a_background_process_lives() {
+        async fn busy_becomes(bridge: &ToolBridge, expected: bool) -> bool {
+            for _ in 0..100 {
+                if bridge.busy().await == expected { return true; }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            false
+        }
+        let root = std::env::temp_dir().join(format!("portal-bridge-busy-{}", uuid::Uuid::new_v4()));
+        let mut config = PortalConfig::default();
+        config.security.workspace_root = root.join("workspace");
+        config.prepare_workspace().unwrap();
+        config.security.permission_mode = PermissionMode::FullAccess;
+        let bridge = Arc::new(ToolBridge::start(config, Arc::new(NoClientHandler), None, root.join("bridge")).await.unwrap());
+        assert!(!bridge.busy().await, "nothing has been called");
+
+        let calling = Arc::clone(&bridge);
+        let call = tokio::spawn(async move { request(&calling, &calling.token, "portal_exec", json!({"command":"sleep 1"})).await });
+        assert!(busy_becomes(&bridge, true).await, "a call is running");
+        assert_ne!(call.await.unwrap().unwrap()["isError"], true);
+        assert!(busy_becomes(&bridge, false).await, "the call has returned");
+
+        let started = request(&bridge, &bridge.token, "portal_exec", json!({"command":"sleep 2", "background":true})).await.unwrap();
+        assert_ne!(started["isError"], true, "{started}");
+        assert!(bridge.busy().await, "the call has returned and its process lives on");
+        assert!(busy_becomes(&bridge, false).await, "the process has exited");
+        drop(bridge);
+        tokio::task::yield_now().await;
+        let _ = std::fs::remove_dir_all(root);
     }
 }

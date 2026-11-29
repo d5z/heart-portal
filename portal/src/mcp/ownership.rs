@@ -37,6 +37,12 @@ impl ProcessOwner {
         }
     }
 
+    /// The process group this owner started. The number is the child's own until the child is reaped.
+    #[cfg(unix)]
+    pub(crate) fn group(&self) -> i32 {
+        self.group
+    }
+
     #[cfg(unix)]
     pub async fn wait_unreaped(&self) -> std::io::Result<()> {
         while !self.exit_observed()? {

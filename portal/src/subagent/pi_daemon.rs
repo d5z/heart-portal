@@ -702,6 +702,11 @@ impl PiDaemon {
             child.id(),
             task.workdir.display()
         );
+        // A group whose leader's start time cannot be read could not be told from a later one with its number.
+        #[cfg(unix)]
+        if let (Some(tx), Some(started)) = (task.group.as_ref(), super::reap::started(owner.group())) {
+            let _ = tx.send((owner.group(), started));
+        }
 
         let (max_turns, max_tokens) = (task.max_turns, task.max_tokens);
         let count_cache_read = task.count_cache_read;
@@ -746,22 +751,47 @@ impl PiDaemon {
             { owner.wait_unreaped().await?; owner.terminate(); }
             child.wait().await
         });
-        let (exit_code, timed_out, budget_exhausted) = tokio::select! {
-            Ok(()) = budget_rx => (None, false, true),
+        let stop = task.stop.clone();
+        let told_to_stop = async {
+            match stop.as_ref() {
+                Some(stop) => stop.notified().await,
+                None => std::future::pending().await,
+            }
+        };
+        let (exit_code, timed_out, budget_exhausted, stopped) = tokio::select! {
+            Ok(()) = budget_rx => (None, false, true, false),
+            _ = told_to_stop => (None, false, false, true),
             status = wait => match status {
-            Ok(Ok(status)) => (status.code(), false, false),
+            Ok(Ok(status)) => (status.code(), false, false, false),
             Ok(Err(e)) => {
                 warn!("waiting for the pi task failed: {e}");
-                (None, false, false)
+                (None, false, false, false)
             }
             Err(_) => {
                 warn!("pi task exceeded {:?}; terminating", task.timeout);
-                (None, true, false)
+                (None, true, false, false)
             }
             },
         };
+        let cut_short = timed_out || budget_exhausted || stopped;
+        // pi did not end by itself: its group is stopped the way a lost run's is (D8). The child is not reaped yet,
+        // so the group's number is still its own. What the tool bridge was running sits outside the group and is
+        // killed when the calls and the bridge are dropped, which nothing here waits for or reads back.
+        #[cfg(unix)]
+        let side_effects_may_remain = match cut_short {
+            true => {
+                let tools_running = match bridge {
+                    Some(bridge) => bridge.busy().await,
+                    None => false,
+                };
+                Some(super::reap::reap(owner.group()).await || tools_running)
+            }
+            false => None,
+        };
+        #[cfg(not(unix))]
+        let side_effects_may_remain = None;
         owner.terminate();
-        if timed_out || budget_exhausted {
+        if cut_short {
             let _ = time::timeout(STDIO_KILL_GRACE, child.wait()).await;
         }
         // The readers end at EOF, which the exit above guarantees — but a
@@ -804,6 +834,8 @@ impl PiDaemon {
             budget_exhausted,
             budget_limit,
             stderr_tail,
+            stopped,
+            side_effects_may_remain,
         })
     }
 
@@ -1212,6 +1244,10 @@ pub struct StdioTask {
     /// the sender is the reader's signal that the task is over.
     pub transcript: Option<mpsc::UnboundedSender<String>>,
     pub activity_file: Option<PathBuf>,
+    /// Told the process group pi was started in and when its leader started, once pi is up (Unix).
+    pub group: Option<mpsc::UnboundedSender<(i32, String)>>,
+    /// Notified to end the run before pi ends by itself: the task was cancelled, or Portal is shutting down.
+    pub stop: Option<Arc<tokio::sync::Notify>>,
 }
 
 /// What one `pi --print --mode json` run produced.
@@ -1225,6 +1261,11 @@ pub struct StdioRun {
     pub budget_limit: Option<&'static str>,
     /// Tail of pi's stderr, for explaining a failure in the callback.
     pub stderr_tail: String,
+    /// The run was told to stop ([`StdioTask::stop`]).
+    pub stopped: bool,
+    /// Whether something pi started may still be running. `None` when pi ended by itself, and where process groups
+    /// are not read (Windows).
+    pub side_effects_may_remain: Option<bool>,
 }
 
 impl StdioRun {
@@ -1523,7 +1564,7 @@ mod tests {
             let run = daemon.run_stdio_task(StdioTask {
                 max_turns, max_tokens, count_cache_read, prompt: "test".into(), append_system_prompt: None, workdir: root.clone(),
                 provider: None, model: None, thinking: None, api_key: None,
-                timeout: Duration::from_secs(15), transcript: None, activity_file: Some(activity.clone()),
+                timeout: Duration::from_secs(15), transcript: None, activity_file: Some(activity.clone()), group: None, stop: None,
             }).await.unwrap();
             assert_eq!(run.budget_exhausted, budget_limit.is_some(), "{run:?}");
             assert_eq!(run.budget_limit, budget_limit);
@@ -1547,6 +1588,7 @@ mod tests {
         let run = StdioRun {
             result: StdioResult { error_message: Some("provider refused request".into()), ..Default::default() },
             exit_code: None, timed_out: false, budget_exhausted: true, budget_limit: Some("max_tokens"), stderr_tail: String::new(),
+            stopped: false, side_effects_may_remain: None,
         };
         assert_eq!(run.error().as_deref(), Some("provider refused request"));
     }
@@ -2003,7 +2045,7 @@ JSON
                 api_key: Some("sk-or-test".to_string()),
                 thinking: None,
                 timeout: Duration::from_secs(30),
-                transcript: Some(tx), activity_file: Some(root.join("task-activity.jsonl")),
+                transcript: Some(tx), activity_file: Some(root.join("task-activity.jsonl")), group: None, stop: None,
             })
             .await
             .unwrap();
@@ -2069,7 +2111,7 @@ JSON
                 api_key: None,
                 thinking: None,
                 timeout: Duration::from_millis(300),
-                transcript: None, activity_file: None,
+                transcript: None, activity_file: None, group: None, stop: None,
             })
             .await
             .unwrap();
@@ -2112,7 +2154,7 @@ JSON
                 api_key: None,
                 thinking: None,
                 timeout: Duration::from_secs(10),
-                transcript: None, activity_file: None,
+                transcript: None, activity_file: None, group: None, stop: None,
             })
             .await
             .unwrap();

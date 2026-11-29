@@ -92,6 +92,19 @@ pub struct TaskRecord {
     pub turns: u32,
     pub tokens_total: u64,
     pub error: Option<String>,
+    /// Whether pi ran as a process started for this task alone. False when the task ran in the shared pi daemon.
+    /// Absent, like the four below, in a row written before these existed.
+    pub exclusive_process: Option<bool>,
+    /// The process group pi was started in for this task, and when its leader started (`reap::started`). The two
+    /// name the group after a restart. Absent until pi is up, and for a task with no process of its own.
+    pub process_group: Option<i32>,
+    pub process_started: Option<String>,
+    /// True when the task's tools ran through the tool bridge: as Portal's children in groups of their own, which
+    /// are not recorded here.
+    pub tools_outside_group: Option<bool>,
+    /// Whether something the task started may still be running after Portal stopped it (D8). Absent when the task
+    /// ended by itself.
+    pub side_effects_may_remain: Option<bool>,
 }
 
 impl TaskRecord {
@@ -317,17 +330,15 @@ impl Ledger {
             .collect()
     }
 
-    /// Mark every open task interrupted — the honest outcome when the daemon
-    /// is gone and the work cannot be recovered.
-    pub fn interrupt_open_tasks(&mut self, error: &str) -> Vec<TaskRecord> {
-        let mut changed = Vec::new();
-        for t in self.tasks.iter_mut().filter(|t| t.status().is_open()) {
-            t.status = Some(LedgerTaskStatus::Interrupted);
-            t.ended_ms = Some(now_ms());
-            t.error = Some(error.to_string());
-            changed.push(t.clone());
-        }
-        changed
+    /// Mark an open task interrupted — the honest outcome when Portal restarted under it and the work cannot be
+    /// recovered — with whether something it started may still be running. A row that is not open is left alone.
+    pub fn interrupt_task(&mut self, task_id: &str, error: &str, side_effects_may_remain: bool) -> Option<TaskRecord> {
+        let t = self.tasks.iter_mut().find(|t| t.task_id == task_id && t.status().is_open())?;
+        t.status = Some(LedgerTaskStatus::Interrupted);
+        t.ended_ms = Some(now_ms());
+        t.error = Some(error.to_string());
+        t.side_effects_may_remain = Some(side_effects_may_remain);
+        Some(t.clone())
     }
 
     /// Keep the newest [`MAX_FINISHED_TASKS`] finished rows; open tasks always stay.
@@ -501,8 +512,10 @@ mod tests {
         assert_eq!(open.len(), 1);
         assert_eq!(open[0].task_id, "sub_open");
 
-        let changed = ledger.interrupt_open_tasks("Portal restarted while the task was running");
-        assert_eq!(changed.len(), 1);
+        let changed = ledger.interrupt_task("sub_open", "Portal restarted while the task was running", true);
+        assert_eq!(changed.unwrap().side_effects_may_remain, Some(true));
+        assert!(ledger.interrupt_task("sub_done", "Portal restarted while the task was running", true).is_none());
+        assert_eq!(ledger.task("sub_done").unwrap().status(), LedgerTaskStatus::Done);
         assert_eq!(
             ledger.task("sub_open").unwrap().status(),
             LedgerTaskStatus::Interrupted
