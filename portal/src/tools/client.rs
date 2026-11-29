@@ -7,7 +7,7 @@ use std::{future::Future, path::PathBuf, pin::Pin};
 pub fn parse_command(command: &str) -> Option<(&str, &str)> {
     let command = command.trim_start().strip_prefix('@')?;
     let (verb, args) = command.split_once(char::is_whitespace).unwrap_or((command, ""));
-    matches!(verb, "context" | "scenes" | "work" | "plugins" | "security-approve").then_some((verb, args.trim()))
+    matches!(verb, "context" | "scenes" | "work" | "task" | "plugins" | "security-approve").then_some((verb, args.trim()))
 }
 
 pub trait ClientHandler: Send + Sync {
@@ -126,6 +126,30 @@ mod tests {
                 assert!(result["content"][0]["text"].as_str().unwrap().contains("1"));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn task_is_a_client_command_and_a_longer_word_is_not() {
+        assert_eq!(parse_command("@task help"), Some(("task", "help")));
+        assert_eq!(parse_command("@task"), Some(("task", "")));
+        assert_eq!(parse_command(r#"@task note {"title":"做报名页","checks":["能打开"]}"#), Some(("task", r#"note {"title":"做报名页","checks":["能打开"]}"#)));
+        for command in ["@taskx", "@taskx help", "@tasks", "@task-help", "@Task help"] {
+            assert!(parse_command(command).is_none(), "{command}");
+        }
+        // Through the tool the Being calls: `@task` reaches the desktop, `@taskx` goes to the shell.
+        let config = PortalConfig::default();
+        let host = ToolHost::new(&config).with_client_handler(Arc::new(Echo));
+        let request = serde_json::from_value(json!({"jsonrpc":"2.0", "id":1, "method":"tools/call",
+            "params":{"name":"portal_exec", "arguments":{"command":"@task help"}, "_meta":{"scene_id":"scene-a"}}})).unwrap();
+        let response = crate::handle_request(&request, &host, "test").await;
+        assert_eq!(response.result.unwrap()["content"][0]["text"], "task|help|scene-a");
+        let mut config = PortalConfig::default();
+        config.security.workspace_root = std::env::temp_dir();
+        let host = ToolHost::new(&config).with_client_handler(Arc::new(Echo));
+        let command = if cfg!(windows) { "@taskx help 2>nul || echo shell-marker" } else { "@taskx help 2>/dev/null || printf shell-marker" };
+        let result = host.call("portal_exec", json!({"command":command})).await.unwrap();
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("shell-marker") && !text.contains("taskx|"), "{text}");
     }
 
     #[tokio::test]
