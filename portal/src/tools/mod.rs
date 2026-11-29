@@ -96,7 +96,7 @@ impl ToolHost {
             client_handler: Arc::new(client::NoClientHandler),
             custom: CustomToolHost::new(),
             kits: KitManager::new(loaded_kits),
-            process_manager: Arc::new(ProcessManager::new(callback.clone())),
+            process_manager: Arc::new(ProcessManager::recording_shutdowns(callback.clone(), config.subagent.resolved_state_dir().join(crate::shutdown_sessions::FILE_NAME))),
             subagent: SubagentManager::new(config, callback.clone()),
             callback,
             tools_changed: tokio::sync::watch::channel(0).0,
@@ -131,11 +131,13 @@ impl ToolHost {
     ///
     /// Reconciliation of sub-agent tasks orphaned by a restart is kicked off
     /// here rather than at construction: before this point there is nowhere to
-    /// deliver the `interrupted` results to.
+    /// deliver the `interrupted` results to. The same goes for the background
+    /// sessions the last shutdown stopped.
     pub fn set_callback_config(&self, url: String, token: String, portal_name: String) {
         self.callback.set(url, token, portal_name);
         let subagent = Arc::clone(&self.subagent);
         tokio::spawn(async move { subagent.reconcile().await });
+        tokio::spawn(self.process_manager.tell_stopped_by_shutdown());
     }
 
     /// `summary` is the one line Heart shows for the report; the caller knows what kind of report it is.
@@ -774,7 +776,7 @@ impl ToolHost {
                         .await?;
                     return Ok(serde_json::json!({"content": [{"type": "text", "text": text}]}));
                 }
-                exec::execute(&invocation_config, &self.process_manager, arguments, self.task.as_ref()).await
+                exec::execute(&invocation_config, &self.process_manager, arguments, self.task.as_ref(), scene_id).await
             }
             "portal_process" => {
                 if !self.config.tools.exec {

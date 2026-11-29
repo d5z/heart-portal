@@ -84,14 +84,44 @@ pub async fn reap(pgid: i32) -> bool {
     !left.is_empty() && running().await.is_none_or(|rows| rows.iter().any(|row| left.contains(&row.pid)))
 }
 
-/// Stops a group read back from the ledger after a restart, when nothing is held that proves the number is still the
-/// task's. It is the task's only while its leader is the process that was recorded: one that started at the recorded
-/// time. A leader that is gone or started at another time gets no signal, and what the task left is unknown.
-pub async fn reap_recorded(pgid: i32, recorded: &str) -> bool {
-    if started(pgid).as_deref() != Some(recorded) {
-        return true;
+/// What became of a group read back from the ledger after a restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recorded {
+    /// Its leader was the recorded process, so the group was still the task's and was stopped (`reap`). `true` when
+    /// something it started may still be running.
+    Stopped(bool),
+    /// Its leader is gone and no process runs under its number: nothing of the group is left. No signal was sent.
+    /// What its members started outside the group cannot be looked for: with the members gone nothing leads to
+    /// it. The caller knows whether the group could have started anything (`stop_left_behind`).
+    Gone,
+    /// Nothing can be said of it, and no signal was sent: processes run under the number but its leader is not the
+    /// recorded process, so the number no longer proves they are the task's; or the group was never named; or the
+    /// process table could not be read.
+    Unknown,
+}
+
+/// Looks at a group read back from the ledger after a restart, when nothing is held that proves the number is still
+/// the task's, and stops it when it is. It is the task's only while its leader is the process that was recorded: one
+/// that started at the recorded time. Without that leader no signal is sent, and the group is only looked for.
+pub async fn reap_recorded(pgid: i32, recorded: &str) -> Recorded {
+    // A group whose leader's start time was never read, and the mark of a tool call that had not started its
+    // process yet (`TaskTools::starting`), name nothing.
+    if pgid <= 1 || recorded.is_empty() {
+        return Recorded::Unknown;
     }
-    reap(pgid).await
+    if started(pgid).as_deref() == Some(recorded) {
+        return Recorded::Stopped(reap(pgid).await);
+    }
+    without_its_leader(pgid, running().await.as_deref())
+}
+
+/// What the process table says of a group whose leader is not the recorded process any more. `None`: the table
+/// could not be read.
+fn without_its_leader(pgid: i32, rows: Option<&[Row]>) -> Recorded {
+    match rows {
+        Some(rows) if !rows.iter().any(|row| row.pgid == pgid) => Recorded::Gone,
+        _ => Recorded::Unknown,
+    }
 }
 
 /// When the process started, in a form that is only compared for equality. A process ID is handed out again after its
@@ -163,5 +193,116 @@ mod tests {
         assert!(reap(1).await);
         assert!(reap(-7).await);
         assert!(reap(unsafe { libc::getpgrp() }).await);
+    }
+
+    // The five ways a recorded group is found after a restart (S4d). Three are told here on real processes: the
+    // leader gone and nothing under its number, the leader gone and a member left, the leader still the recorded
+    // process. The fourth, a group the row does not name, is a matter of the task's row and is told in `mod.rs`
+    // (`a_restart_cannot_vouch_...`), on real processes too. The fifth, a process table that cannot be read, is
+    // told on a table that is handed in: the real one can be read in a test, and nothing in a test may take `ps`
+    // away from the tests that run beside it.
+
+    /// A real process that leads a group of its own, and the number and start time a ledger would hold for it.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn leader(script: &str) -> (std::process::Child, i32, String) {
+        use std::os::unix::process::CommandExt;
+        let child = std::process::Command::new("/bin/sh").args(["-c", script]).stdin(std::process::Stdio::null()).process_group(0).spawn().unwrap();
+        let pgid = child.id() as i32;
+        let started = started(pgid).unwrap();
+        (child, pgid, started)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn a_recorded_group_whose_leader_is_gone_and_that_holds_nothing_is_gone_and_gets_no_signal() {
+        // Real process: a leader that has ended and been reaped. Nothing runs under its number.
+        let (mut child, pgid, recorded) = leader("exit 0");
+        child.wait().unwrap();
+        assert_eq!(reap_recorded(pgid, &recorded).await, Recorded::Gone);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn a_recorded_group_whose_leader_is_gone_but_that_still_holds_a_process_is_unknown_and_gets_no_signal() {
+        // Real processes: the leader starts a member in its own group that writes down every signal it gets, waits
+        // until it is told to go, and ends. The member stays under the leader's number.
+        let root = std::env::temp_dir().join(format!("portal-reap-member-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let script = format!(r#"(for signal in HUP INT QUIT TERM USR1 USR2; do trap "echo $signal >> '{0}/signals'" $signal; done; echo up > '{0}/up'; while :; do sleep 0.1; done) &
+while [ ! -e '{0}/go' ]; do sleep 0.05; done"#, root.display());
+        let (mut child, pgid, recorded) = leader(&script);
+        for _ in 0..200 {
+            if root.join("up").exists() { break; }
+            time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(root.join("up").exists(), "the member is up");
+        std::fs::write(root.join("go"), "").unwrap();
+        child.wait().unwrap();
+        let members = || running_in(pgid);
+        assert_eq!(started(pgid), None, "the leader is gone");
+        assert!(!members().is_empty(), "the member is left under its number");
+
+        assert_eq!(reap_recorded(pgid, &recorded).await, Recorded::Unknown);
+        time::sleep(Duration::from_millis(300)).await;
+        assert!(!members().is_empty(), "the member is left running");
+        assert!(!root.join("signals").exists(), "no signal came to it");
+
+        for pid in members() {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn a_recorded_group_whose_leader_is_the_recorded_process_is_stopped() {
+        // Real process: a leader that is still there, started when the record says.
+        let (mut child, pgid, recorded) = leader("while :; do sleep 0.1; done");
+        assert_eq!(reap_recorded(pgid, &recorded).await, Recorded::Stopped(false));
+        assert!(child.wait().unwrap().code().is_none(), "it was ended by a signal");
+        assert!(running_in(pgid).is_empty());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn a_recorded_number_another_process_leads_now_is_unknown_and_gets_no_signal() {
+        // Real process, with a record that is not its own: the number is in use, by a process that started at
+        // another time.
+        let (mut child, pgid, recorded) = leader("while :; do sleep 0.1; done");
+        assert_eq!(reap_recorded(pgid, &format!("{recorded}0")).await, Recorded::Unknown);
+        time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(started(pgid), Some(recorded), "it is left running");
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_group_that_was_never_named_is_unknown() {
+        // No process at all: the mark of a tool call that had not started its process, and a start time that could
+        // not be read when the group was written down.
+        assert_eq!(reap_recorded(0, "").await, Recorded::Unknown);
+        assert_eq!(reap_recorded(std::process::id() as i32, "").await, Recorded::Unknown);
+    }
+
+    #[test]
+    fn without_its_leader_a_group_is_gone_only_when_the_table_was_read_and_holds_none_of_it() {
+        // A stand-in for the process table: rows that are handed in, and no table at all.
+        let rows = [Row { pid: 11, ppid: 1, pgid: 10 }, Row { pid: 21, ppid: 1, pgid: 20 }];
+        assert_eq!(without_its_leader(30, Some(&rows)), Recorded::Gone);
+        assert_eq!(without_its_leader(10, Some(&rows)), Recorded::Unknown);
+        assert_eq!(without_its_leader(30, Some(&[])), Recorded::Gone);
+        // The table could not be read: nothing is called gone.
+        assert_eq!(without_its_leader(30, None), Recorded::Unknown);
+    }
+
+    /// The processes that run under a group number, as `ps` lists them.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn running_in(pgid: i32) -> Vec<i32> {
+        let output = std::process::Command::new("ps").args(["-axo", "pid=,pgid=,stat="]).output().unwrap();
+        String::from_utf8_lossy(&output.stdout).lines().filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let (pid, group, stat) = (fields.next()?, fields.next()?, fields.next()?);
+            (group == pgid.to_string() && !stat.starts_with('Z')).then(|| pid.parse().ok())?
+        }).collect()
     }
 }

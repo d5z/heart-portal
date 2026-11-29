@@ -2612,17 +2612,40 @@ impl SubagentManager {
     /// its tool calls started. Without pi's nothing is signalled and nothing is known: the row is older than the
     /// record, the task ran in the shared pi daemon, or Portal went before pi was up. The same holds where groups
     /// are not read (Windows).
+    ///
+    /// A group whose leader is still the recorded process is stopped, and what it started outside itself is looked
+    /// for. One whose leader is gone gets no signal: with nothing running under its number it is gone, with
+    /// something there nothing can be said (`reap::Recorded`). It is better to say something may remain when
+    /// nothing does than the other way round, so whatever cannot be confirmed counts as remaining.
     async fn stop_left_behind(record: &TaskRecord) -> bool {
         #[cfg(unix)]
         if let (Some(group), Some(started)) = (record.process_group, record.process_started.as_deref()) {
-            let remain = reap::reap_recorded(group, started).await;
-            // pi is gone and starts nothing more. What its tool calls started ran outside its group, and went on
-            // without Portal. A row that names those groups has them stopped; an older one only says there were tools.
-            let Some(tools) = record.tool_groups.as_ref() else {
-                return remain || record.tools_outside_group == Some(true);
+            use reap::Recorded;
+            let pi = reap::reap_recorded(group, started).await;
+            // pi is gone and starts nothing more. Where its tools ran decides what its group says of them.
+            return match record.tool_groups.as_ref() {
+                // pi had no tools of its own: they ran through the tool bridge, as Portal's children in groups of
+                // their own, and the row names the ones that were running. pi started nothing itself, so its group
+                // being gone is all there is to know of it: a real pi ends by itself soon after its Portal died.
+                //
+                // A tool's group is another matter. One that is still led by the recorded process is stopped and
+                // what it started outside itself is looked for. One that is gone ended by itself after Portal
+                // died, and what it started outside itself before it went is on no record and under no parent:
+                // it may be there. So may the process of a call that was about to start it when Portal went and
+                // left only its mark (`TaskTools::starting`), a group with no number.
+                Some(tools) => {
+                    let tools = futures_util::future::join_all(tools.iter().map(|tool| reap::reap_recorded(tool.pgid, &tool.started))).await;
+                    !matches!(pi, Recorded::Stopped(false) | Recorded::Gone) || tools.iter().any(|tool| *tool != Recorded::Stopped(false))
+                }
+                // The tools ran through the bridge of a Portal that did not write their groups down: there were
+                // tools, and what they left is on no record.
+                None if record.tools_outside_group == Some(true) => true,
+                // pi had its own tools. Each command they ran was pi's child in a group of its own, outside pi's,
+                // and only pi's children lead to them. While pi is there they are looked for (`reap`). A pi that
+                // went before this Portal came leaves none of them findable, so its empty group does not say
+                // they are gone.
+                None => pi != Recorded::Stopped(false),
             };
-            let tools = futures_util::future::join_all(tools.iter().map(|tool| reap::reap_recorded(tool.pgid, &tool.started))).await;
-            return remain || tools.contains(&true);
         }
         true
     }
@@ -5289,6 +5312,29 @@ while :; do sleep 0.2; done
             group
         }
 
+        /// A process group whose leader has ended and been reaped, as a ledger would name it: the group's number and
+        /// when its leader started. With `member` the leader first starts a `watch.sh` of that name in its own
+        /// group, which stays under the number.
+        async fn ended(&mut self, member: &str) -> (i32, String) {
+            use std::os::unix::process::CommandExt;
+            // The leader waits for its input to close, so its start time can be read while it is there.
+            let script = match member {
+                "" => "read line".to_string(),
+                member => format!(r#"/bin/sh "$0/watch.sh" "$0" {member} & read line"#),
+            };
+            let mut child = std::process::Command::new("/bin/sh").args(["-c", &script]).arg(&self.root)
+                .stdin(std::process::Stdio::piped()).process_group(0).spawn().unwrap();
+            let group = child.id() as i32;
+            let started = reap::started(group).unwrap();
+            if !member.is_empty() {
+                self.pid(member).await;
+            }
+            drop(child.stdin.take());
+            child.wait().unwrap();
+            assert_eq!(reap::started(group), None, "the leader is gone");
+            (group, started)
+        }
+
         /// The PID a script wrote down, once it has.
         async fn pid(&self, name: &str) -> i32 {
             let file = self.root.join(format!("{name}.pid"));
@@ -5324,7 +5370,7 @@ while :; do sleep 0.2; done
 
     impl Drop for Left {
         fn drop(&mut self) {
-            for name in ["grandchild", "bystander", "child", "detached"] {
+            for name in ["grandchild", "bystander", "child", "detached", "member", "unrecorded"] {
                 if let Some(pid) = std::fs::read_to_string(self.root.join(format!("{name}.pid"))).ok().and_then(|text| text.trim().parse::<i32>().ok()) {
                     unsafe { libc::kill(pid, libc::SIGKILL) };
                 }
@@ -5431,7 +5477,8 @@ while :; do sleep 0.2; done
     #[tokio::test]
     async fn a_restart_sends_no_signal_to_a_group_whose_leader_is_another_process() {
         // The recorded number is in use, by a process that started at another time: the number was handed out again.
-        // The same goes for a number nobody has.
+        // The same goes for a number nobody has, on the row of a pi that had its own tools: its commands ran in
+        // groups of their own, and nothing on the row leads to them once pi is gone.
         let root = short_temp_root("left-reused");
         let mut left = Left::new(&root);
         let group = left.start("watch.sh", "bystander");
@@ -5769,6 +5816,153 @@ while :; do sleep 0.2; done
         assert_eq!(record.side_effects_may_remain, Some(true));
         assert!(process_running(other), "the process that has the number now is left running");
         assert_eq!(left.signals("bystander"), "", "the process that has the number now got no signal");
+    }
+
+    // ── S4d: what a restart says of groups whose leader is gone ─────
+    //
+    // Every process in these is a real one, started by the test (`Left`): a leader that has ended, a member it left
+    // under its number, a bystander. Nothing stands in for the process table. The row is written the way a Portal
+    // that died would have left it.
+
+    /// A Portal restarts over the one running task of `left`, whose row `change` has finished first, and answers
+    /// what the row and the one callback both say may remain.
+    async fn a_restart_says(left: &Left, pi: &(i32, String), change: impl FnOnce(&mut TaskRecord)) -> bool {
+        let state_dir = left.ledger(pi.0, Some(pi.1.clone()));
+        {
+            let mut ledger = Ledger::load(state_dir.join("ledger.json"));
+            change(&mut ledger.tasks[0]);
+            ledger.save().unwrap();
+        }
+        let (manager, sink) = restarted_over(&state_dir, &left.root).await;
+        manager.reconcile().await;
+        let hit = the_only_hit(&sink).await;
+        let record = Ledger::load(state_dir.join("ledger.json")).task("sub_left").cloned().unwrap();
+        assert_eq!((record.status(), &hit["result"]["status"]), (LedgerTaskStatus::Interrupted, &json!("interrupted")));
+        let remain = record.side_effects_may_remain.unwrap();
+        assert_eq!(hit["result"]["side_effects_may_remain"], remain);
+        remain
+    }
+
+    fn tool(group: &(i32, String)) -> ledger::ToolGroup {
+        ledger::ToolGroup { pgid: group.0, started: group.1.clone() }
+    }
+
+    #[tokio::test]
+    async fn a_restart_says_nothing_remains_when_pi_is_gone_and_no_tool_of_its_was_running() {
+        // pi went by itself after Portal died, which is what a real pi does within seconds. Its tools ran through
+        // the bridge, and none of them was running: pi was waiting for the model.
+        let root = short_temp_root("gone-clean");
+        let mut left = Left::new(&root);
+        left.start("watch.sh", "bystander");
+        let bystander = left.pid("bystander").await;
+        let pi = left.ended("").await;
+        assert!(!a_restart_says(&left, &pi, |record| {
+            record.tools_outside_group = Some(true);
+            record.tool_groups = Some(vec![]);
+        }).await);
+        assert!(process_running(bystander));
+        assert_eq!(left.signals("bystander"), "", "nothing was signalled");
+    }
+
+    #[tokio::test]
+    async fn a_restart_says_nothing_remains_when_pi_is_gone_and_the_tool_that_was_running_is_stopped_whole() {
+        // pi went by itself. The tool it was waiting for is still there, led by the process on record: it is
+        // stopped, and nothing it started is outside its group.
+        let root = short_temp_root("gone-tool-stopped");
+        let mut left = Left::new(&root);
+        let pi = left.ended("").await;
+        let tool = left.start("plain.sh", "plain");
+        left.pid("plain").await;
+        let recorded = (tool, reap::started(tool).unwrap());
+        assert!(!a_restart_says(&left, &pi, |record| {
+            record.tools_outside_group = Some(true);
+            record.tool_groups = Some(vec![self::tool(&recorded)]);
+        }).await);
+        assert!(!group_running(tool), "the tool is stopped");
+    }
+
+    #[tokio::test]
+    async fn a_restart_cannot_vouch_for_a_tool_that_ended_by_itself_after_portal_died() {
+        // The tool on record ended between the death of its Portal and this restart, and its group is empty. What
+        // it started outside its group before it went is on no record and has no parent left to be found by:
+        // here, a real process in a group of its own that nothing leads to.
+        let root = short_temp_root("gone-tool-ended");
+        let mut left = Left::new(&root);
+        let (pi, gone) = (left.ended("").await, left.ended("").await);
+        left.start("watch.sh", "unrecorded");
+        let unrecorded = left.pid("unrecorded").await;
+        assert!(a_restart_says(&left, &pi, |record| {
+            record.tools_outside_group = Some(true);
+            record.tool_groups = Some(vec![tool(&gone)]);
+        }).await);
+        assert!(process_running(unrecorded), "what is on no record is left running");
+        assert_eq!(left.signals("unrecorded"), "", "no signal came to it");
+    }
+
+    #[tokio::test]
+    async fn a_restart_cannot_vouch_for_a_group_that_lost_its_leader_and_not_its_members() {
+        let root = short_temp_root("gone-member");
+        let mut left = Left::new(&root);
+        let pi = left.ended("").await;
+        // The tool's leader has ended. What it started in its own group is still there, under a number that no
+        // longer proves it is the task's.
+        let orphaned = left.ended("member").await;
+        let member = left.pid("member").await;
+        assert!(group_running(orphaned.0));
+        assert!(a_restart_says(&left, &pi, |record| {
+            record.tools_outside_group = Some(true);
+            record.tool_groups = Some(vec![tool(&orphaned)]);
+        }).await);
+        // The same when it is pi's own group that still holds something.
+        assert!(a_restart_says(&left, &orphaned, |record| {
+            record.tools_outside_group = Some(true);
+            record.tool_groups = Some(vec![]);
+        }).await);
+        assert!(process_running(member), "the member is left running");
+        assert_eq!(left.signals("member"), "", "no signal came to it");
+    }
+
+    #[tokio::test]
+    async fn a_restart_cannot_vouch_for_a_tool_call_that_was_starting_its_process_when_portal_died() {
+        // Portal died between starting the tool's process and writing its group down. The process is there, in a
+        // group of its own that is on no record. What the row has is the mark the call left before it started it.
+        let root = short_temp_root("gone-starting");
+        let mut left = Left::new(&root);
+        let pi = left.ended("").await;
+        left.start("watch.sh", "unrecorded");
+        let unrecorded = left.pid("unrecorded").await;
+        assert!(a_restart_says(&left, &pi, |record| {
+            record.tools_outside_group = Some(true);
+            record.tool_groups = Some(vec![ledger::ToolGroup { pgid: 0, started: String::new() }]);
+        }).await);
+        // The same with another tool on record that is stopped whole: the mark alone keeps it from being clean.
+        let stopped = left.start("plain.sh", "plain");
+        left.pid("plain").await;
+        let stopped = (stopped, reap::started(stopped).unwrap());
+        assert!(a_restart_says(&left, &pi, |record| {
+            record.tools_outside_group = Some(true);
+            record.tool_groups = Some(vec![tool(&stopped), ledger::ToolGroup { pgid: 0, started: String::new() }]);
+        }).await);
+        assert!(!group_running(stopped.0), "the tool on record is stopped all the same");
+        // And a row of a Portal that wrote no tool groups down says there were tools and names none.
+        assert!(a_restart_says(&left, &pi, |record| record.tools_outside_group = Some(true)).await);
+        assert!(process_running(unrecorded), "what is on no record is left running");
+        assert_eq!(left.signals("unrecorded"), "", "no signal came to it");
+    }
+
+    #[tokio::test]
+    async fn a_restart_cannot_vouch_for_the_tools_of_a_pi_that_had_its_own_and_is_gone() {
+        // A pi with tools of its own runs each command as its child in a group of its own (the real pi's bash
+        // does). pi has gone, as it does when it writes to a Portal that is not there. The command goes on, and
+        // nothing on the row leads to it: pi's empty group must not be read as nothing left.
+        let root = short_temp_root("gone-own-tools");
+        let mut left = Left::new(&root);
+        let pi = left.ended("").await;
+        left.start("watch.sh", "unrecorded");
+        let command = left.pid("unrecorded").await;
+        assert!(a_restart_says(&left, &pi, |_| {}).await);
+        assert!(process_running(command), "pi's command is left running");
+        assert_eq!(left.signals("unrecorded"), "", "no signal came to it");
     }
 
     /// A task whose pi has its tools through the bridge starts a process with them that catches SIGTERM and goes on,

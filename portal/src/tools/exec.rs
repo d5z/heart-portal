@@ -21,6 +21,7 @@ pub async fn execute(
     process_manager: &Arc<ProcessManager>,
     arguments: Value,
     task: Option<&TaskTools>,
+    scene_id: Option<&str>,
 ) -> Result<Value> {
     let command = arguments
         .get("command")
@@ -63,7 +64,7 @@ pub async fn execute(
 
     if background {
         let info = process_manager
-            .spawn_with_shell(config, command, &workdir, &[], shell, output_encoding, task)
+            .spawn_with_shell(config, command, &workdir, &[], shell, output_encoding, task, scene_id)
             .await?;
         return Ok(serde_json::json!({
             "content": [{
@@ -92,19 +93,24 @@ pub async fn execute(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let (mut child, owner) = crate::mcp::ProcessOwner::spawn_exec(&mut cmd)
-        .map_err(|e| anyhow::anyhow!("Failed to execute: {}", e))?;
-    let stdout_pipe = child.stdout.take().expect("piped stdout");
-    let stderr_pipe = child.stderr.take().expect("piped stderr");
-    // On the task's record from here until the group is killed, which every way out below does before it reaps the
-    // leader. A call that is dropped is killed by `owner`, and the record goes with it.
+    // The task's record says a process is being started before it is, so a Portal that dies in between leaves a
+    // mark of it. The group is on the record from the start until it is killed, which every way out below does
+    // before it reaps the leader. A call that is dropped is killed by `owner`, and the record goes with it.
     #[cfg(unix)]
     let mut recorded = match task {
-        Some(task) => Some(task.record(owner.group()).await),
+        Some(task) => Some(task.starting().await),
         None => None,
     };
     #[cfg(not(unix))]
     let _ = task;
+    let (mut child, owner) = crate::mcp::ProcessOwner::spawn_exec(&mut cmd)
+        .map_err(|e| anyhow::anyhow!("Failed to execute: {}", e))?;
+    #[cfg(unix)]
+    if let Some(recorded) = recorded.as_mut() {
+        recorded.started(owner.group()).await;
+    }
+    let stdout_pipe = child.stdout.take().expect("piped stdout");
+    let stderr_pipe = child.stderr.take().expect("piped stderr");
     let wait = async {
         let status = tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), async {
             #[cfg(unix)]
@@ -306,7 +312,7 @@ mod tests {
             crate::heart_callback::HeartCallback::new(),
         ));
         let task = tokio::spawn(async move {
-            execute(&config, &manager, serde_json::json!({"command":"echo ready > ready.txt; (sleep 2; echo leaked > leaked.txt) & wait"}), None).await
+            execute(&config, &manager, serde_json::json!({"command":"echo ready > ready.txt; (sleep 2; echo leaked > leaked.txt) & wait"}), None, None).await
         });
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
             while !workspace.join("ready.txt").exists() {
@@ -329,7 +335,7 @@ mod tests {
         ));
         let mut config = PortalConfig::default();
         config.security.workspace_root = std::env::temp_dir();
-        let result = execute(&config, &manager, serde_json::json!({"command":"printf 'START'; i=0; while [ $i -lt 1000 ]; do printf 'noise'; i=$((i+1)); done; printf 'FINAL ERROR' >&2; exit 7", "max_output_bytes":200}), None).await.unwrap();
+        let result = execute(&config, &manager, serde_json::json!({"command":"printf 'START'; i=0; while [ $i -lt 1000 ]; do printf 'noise'; i=$((i+1)); done; printf 'FINAL ERROR' >&2; exit 7", "max_output_bytes":200}), None, None).await.unwrap();
         let output = result["content"][0]["text"].as_str().unwrap();
         assert!(output.starts_with("START"));
         assert!(output.contains("FINAL ERROR"));
@@ -349,7 +355,7 @@ mod tests {
         let manager = Arc::new(ProcessManager::new(
             crate::heart_callback::HeartCallback::new(),
         ));
-        let result = execute(&config, &manager, serde_json::json!({"command":"echo started; echo waiting >&2; (sleep 2; echo leaked > leaked.txt) & wait", "timeout_secs":1}), None).await;
+        let result = execute(&config, &manager, serde_json::json!({"command":"echo started; echo waiting >&2; (sleep 2; echo leaked > leaked.txt) & wait", "timeout_secs":1}), None, None).await;
         let result = result.unwrap();
         assert_eq!(result["isError"], true);
         assert_eq!(result["failure_code"], "command_timeout");

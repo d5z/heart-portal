@@ -14,6 +14,7 @@ mod exec_policy;
 mod sandbox;
 mod task_environment;
 mod sensitive_paths;
+mod shutdown_sessions;
 #[cfg(target_os = "macos")]
 mod macos_sandbox;
 #[cfg(windows)]
