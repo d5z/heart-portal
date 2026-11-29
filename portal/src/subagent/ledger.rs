@@ -99,12 +99,27 @@ pub struct TaskRecord {
     /// name the group after a restart. Absent until pi is up, and for a task with no process of its own.
     pub process_group: Option<i32>,
     pub process_started: Option<String>,
-    /// True when the task's tools ran through the tool bridge: as Portal's children in groups of their own, which
-    /// are not recorded here.
+    /// True when the task's tools ran through the tool bridge: as Portal's children in groups of their own, outside
+    /// pi's. A row with `tool_groups` names those groups. One without was written before they were recorded, and
+    /// nothing is known of what its tools left.
     pub tools_outside_group: Option<bool>,
+    /// The process groups the task's tool calls started that have not ended. Present, possibly empty, exactly when
+    /// the task's tools ran through the tool bridge of a Portal that records them.
+    pub tool_groups: Option<Vec<ToolGroup>>,
     /// Whether something the task started may still be running after Portal stopped it (D8). Absent when the task
-    /// ended by itself.
+    /// ended by itself and left no tool running.
     pub side_effects_may_remain: Option<bool>,
+    /// True while the being has not been told that the task was interrupted: Portal went away under it, by a crash
+    /// or a shutdown. With the task's ID and its `interrupted` status this is what the callback is sent once on.
+    pub callback_pending: Option<bool>,
+}
+
+/// One process group a tool call started, named the way pi's is: the group's number and when its leader started
+/// (`reap::started`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolGroup {
+    pub pgid: i32,
+    pub started: String,
 }
 
 impl TaskRecord {
@@ -331,14 +346,29 @@ impl Ledger {
     }
 
     /// Mark an open task interrupted — the honest outcome when Portal restarted under it and the work cannot be
-    /// recovered — with whether something it started may still be running. A row that is not open is left alone.
+    /// recovered — with whether something it started may still be running. The being has not heard of it yet. A row
+    /// that is not open is left alone.
     pub fn interrupt_task(&mut self, task_id: &str, error: &str, side_effects_may_remain: bool) -> Option<TaskRecord> {
         let t = self.tasks.iter_mut().find(|t| t.task_id == task_id && t.status().is_open())?;
         t.status = Some(LedgerTaskStatus::Interrupted);
         t.ended_ms = Some(now_ms());
         t.error = Some(error.to_string());
         t.side_effects_may_remain = Some(side_effects_may_remain);
+        t.callback_pending = Some(true);
         Some(t.clone())
+    }
+
+    /// The interrupted tasks the being has not been told of (`callback_pending`).
+    pub fn untold_interruptions(&self) -> Vec<TaskRecord> {
+        self.tasks.iter().filter(|t| t.callback_pending == Some(true) && t.status() == LedgerTaskStatus::Interrupted).cloned().collect()
+    }
+
+    /// The being heard of the task's interruption, from Portal (`Sent`) or from the desktop (`Suppressed`).
+    pub fn interruption_told(&mut self, task_id: &str, state: LedgerCallbackState) {
+        if let Some(t) = self.tasks.iter_mut().find(|t| t.task_id == task_id) {
+            t.callback = Some(state);
+            t.callback_pending = None;
+        }
     }
 
     /// Keep the newest [`MAX_FINISHED_TASKS`] finished rows; open tasks always stay.

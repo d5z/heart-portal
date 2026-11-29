@@ -62,6 +62,9 @@ pub struct ToolHost {
     restart_notify: Arc<tokio::sync::Notify>,
     restart_supported: bool,
     runtime: Arc<status::RuntimeStatus>,
+    /// The sub-agent task this host runs tools for. Only the host of a task's tool bridge has one; the host Heart
+    /// calls has none, so nothing Heart starts is put on a task's record.
+    pub(crate) task: Option<crate::subagent::task_tools::TaskTools>,
 }
 
 impl ToolHost {
@@ -87,6 +90,7 @@ impl ToolHost {
         let callback = HeartCallback::new();
 
         Self {
+            task: None,
             runtime: Arc::new(runtime),
             config: config.clone(),
             client_handler: Arc::new(client::NoClientHandler),
@@ -770,7 +774,7 @@ impl ToolHost {
                         .await?;
                     return Ok(serde_json::json!({"content": [{"type": "text", "text": text}]}));
                 }
-                exec::execute(&invocation_config, &self.process_manager, arguments).await
+                exec::execute(&invocation_config, &self.process_manager, arguments, self.task.as_ref()).await
             }
             "portal_process" => {
                 if !self.config.tools.exec {

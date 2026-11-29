@@ -5,6 +5,7 @@ use crate::exec_policy::{
     validate_exec_allowlist, validate_shell_command, ExecShell,
 };
 use crate::process_manager::ProcessManager;
+use crate::subagent::task_tools::TaskTools;
 use crate::tools::text::{OutputDecoder, OutputEncoding};
 use anyhow::Result;
 use serde_json::Value;
@@ -13,10 +14,13 @@ use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tracing::debug;
 
+/// `task` is the sub-agent task the call is made for, when its executor made it through the tool bridge. The
+/// process started for it is then on the task's record for as long as it runs. A call from Heart has none.
 pub async fn execute(
     config: &PortalConfig,
     process_manager: &Arc<ProcessManager>,
     arguments: Value,
+    task: Option<&TaskTools>,
 ) -> Result<Value> {
     let command = arguments
         .get("command")
@@ -59,7 +63,7 @@ pub async fn execute(
 
     if background {
         let info = process_manager
-            .spawn_with_shell(config, command, &workdir, &[], shell, output_encoding)
+            .spawn_with_shell(config, command, &workdir, &[], shell, output_encoding, task)
             .await?;
         return Ok(serde_json::json!({
             "content": [{
@@ -92,12 +96,24 @@ pub async fn execute(
         .map_err(|e| anyhow::anyhow!("Failed to execute: {}", e))?;
     let stdout_pipe = child.stdout.take().expect("piped stdout");
     let stderr_pipe = child.stderr.take().expect("piped stderr");
+    // On the task's record from here until the group is killed, which every way out below does before it reaps the
+    // leader. A call that is dropped is killed by `owner`, and the record goes with it.
+    #[cfg(unix)]
+    let mut recorded = match task {
+        Some(task) => Some(task.record(owner.group()).await),
+        None => None,
+    };
+    #[cfg(not(unix))]
+    let _ = task;
     let wait = async {
         let status = tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), async {
             #[cfg(unix)]
             {
                 owner.wait_unreaped().await?;
                 owner.terminate();
+                if let Some(recorded) = recorded.take() {
+                    recorded.remove().await;
+                }
             }
             let status = child.wait().await?;
             #[cfg(windows)]
@@ -112,6 +128,10 @@ pub async fn execute(
                     if let Some(pid) = child.id() { crate::windows_sandbox::cancel(pid).await; }
                 }
                 owner.terminate();
+                #[cfg(unix)]
+                if let Some(recorded) = recorded.take() {
+                    recorded.remove().await;
+                }
                 child.kill().await?;
                 Ok(None)
             }
@@ -286,7 +306,7 @@ mod tests {
             crate::heart_callback::HeartCallback::new(),
         ));
         let task = tokio::spawn(async move {
-            execute(&config, &manager, serde_json::json!({"command":"echo ready > ready.txt; (sleep 2; echo leaked > leaked.txt) & wait"})).await
+            execute(&config, &manager, serde_json::json!({"command":"echo ready > ready.txt; (sleep 2; echo leaked > leaked.txt) & wait"}), None).await
         });
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
             while !workspace.join("ready.txt").exists() {
@@ -309,7 +329,7 @@ mod tests {
         ));
         let mut config = PortalConfig::default();
         config.security.workspace_root = std::env::temp_dir();
-        let result = execute(&config, &manager, serde_json::json!({"command":"printf 'START'; i=0; while [ $i -lt 1000 ]; do printf 'noise'; i=$((i+1)); done; printf 'FINAL ERROR' >&2; exit 7", "max_output_bytes":200})).await.unwrap();
+        let result = execute(&config, &manager, serde_json::json!({"command":"printf 'START'; i=0; while [ $i -lt 1000 ]; do printf 'noise'; i=$((i+1)); done; printf 'FINAL ERROR' >&2; exit 7", "max_output_bytes":200}), None).await.unwrap();
         let output = result["content"][0]["text"].as_str().unwrap();
         assert!(output.starts_with("START"));
         assert!(output.contains("FINAL ERROR"));
@@ -329,7 +349,7 @@ mod tests {
         let manager = Arc::new(ProcessManager::new(
             crate::heart_callback::HeartCallback::new(),
         ));
-        let result = execute(&config, &manager, serde_json::json!({"command":"echo started; echo waiting >&2; (sleep 2; echo leaked > leaked.txt) & wait", "timeout_secs":1})).await;
+        let result = execute(&config, &manager, serde_json::json!({"command":"echo started; echo waiting >&2; (sleep 2; echo leaked > leaked.txt) & wait", "timeout_secs":1}), None).await;
         let result = result.unwrap();
         assert_eq!(result["isError"], true);
         assert_eq!(result["failure_code"], "command_timeout");

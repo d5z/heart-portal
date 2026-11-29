@@ -310,10 +310,14 @@ impl ProcessManager {
             extra_env,
             ExecShell::Default,
             OutputEncoding::Auto.for_shell(ExecShell::Default),
+            None,
         )
         .await
     }
 
+    /// `task` is the sub-agent task whose executor asked for the session through the tool bridge. The session's
+    /// process group is then on the task's record until the session ends. A session Heart starts has none.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn spawn_with_shell(
         &self,
         config: &PortalConfig,
@@ -322,6 +326,7 @@ impl ProcessManager {
         extra_env: &[(String, String)],
         shell: ExecShell,
         output_encoding: OutputEncoding,
+        task: Option<&crate::subagent::task_tools::TaskTools>,
     ) -> Result<SessionInfo> {
         validate_exec_allowlist(command, &config.security.exec_allowlist)?;
 
@@ -358,6 +363,13 @@ impl ProcessManager {
 
         let (mut child, process_owner) = crate::mcp::ProcessOwner::spawn_exec(&mut cmd)?;
         let process_owner = Arc::new(process_owner);
+        #[cfg(unix)]
+        let recorded = match task {
+            Some(task) => Some(task.record(process_owner.group()).await),
+            None => None,
+        };
+        #[cfg(not(unix))]
+        let _ = task;
         let pid = child.id().unwrap_or_else(|| {
             tracing::warn!("Failed to get child process ID");
             0
@@ -421,6 +433,10 @@ impl ProcessManager {
             {
                 let _ = process_owner.wait_unreaped().await;
                 process_owner.terminate();
+                // The session ended, by itself or killed: its group is off the task's record before the leader is reaped.
+                if let Some(recorded) = recorded {
+                    recorded.remove().await;
+                }
             }
             let wait_status = child.wait().await.ok();
             #[cfg(windows)]

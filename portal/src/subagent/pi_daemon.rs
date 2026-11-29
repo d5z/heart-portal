@@ -774,19 +774,26 @@ impl PiDaemon {
             },
         };
         let cut_short = timed_out || budget_exhausted || stopped;
-        // pi did not end by itself: its group is stopped the way a lost run's is (D8). The child is not reaped yet,
-        // so the group's number is still its own. What the tool bridge was running sits outside the group and is
-        // killed when the calls and the bridge are dropped, which nothing here waits for or reads back.
+        // The task is over, and nothing it started goes on after it (D8). What its tool calls started sits outside
+        // pi's group and is stopped first, while a call that is waiting for its process can still answer pi; then
+        // pi's group, when pi did not end by itself, whose number is still its own because the child is not reaped
+        // yet; then whatever pi had a tool start in between. A task that ended by itself and left no tool running
+        // says nothing, as before.
         #[cfg(unix)]
-        let side_effects_may_remain = match cut_short {
-            true => {
-                let tools_running = match bridge {
-                    Some(bridge) => bridge.busy().await,
-                    None => false,
-                };
-                Some(super::reap::reap(owner.group()).await || tools_running)
-            }
-            false => None,
+        let side_effects_may_remain = {
+            let stop_tools = || async {
+                match bridge {
+                    Some(bridge) => bridge.stop_tools().await,
+                    None => None,
+                }
+            };
+            let tools = stop_tools().await;
+            let pi = match cut_short {
+                true => Some(super::reap::reap(owner.group()).await),
+                false => None,
+            };
+            let stopped = [tools, pi, stop_tools().await];
+            stopped.iter().any(Option::is_some).then(|| stopped.contains(&Some(true)))
         };
         #[cfg(not(unix))]
         let side_effects_may_remain = None;
