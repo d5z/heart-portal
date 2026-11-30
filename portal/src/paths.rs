@@ -56,7 +56,7 @@ pub(crate) mod test_home {
     /// home; this process's scratch home when it names that one or none.
     pub(super) fn unless_explicit(home: Option<PathBuf>) -> PathBuf {
         match home {
-            Some(home) if !is_same_directory(&home, account_home()) => home,
+            Some(home) if !is_under_account_home(&home, account_home()) => home,
             _ => scratch().to_path_buf(),
         }
     }
@@ -67,14 +67,13 @@ pub(crate) mod test_home {
         ACCOUNT.get_or_init(system_home_dir).as_deref()
     }
 
-    /// Also true for another spelling of the same directory, such as a
-    /// symlink to it.
-    pub(super) fn is_same_directory(home: &Path, account: Option<&Path>) -> bool {
-        let Some(account) = account else {
-            return false;
-        };
-        home == account
-            || matches!((home.canonicalize(), account.canonicalize()), (Ok(a), Ok(b)) if a == b)
+    /// Include descendants and paths through symlinks, even when the tail
+    /// does not exist yet. Path component comparison avoids sibling prefixes.
+    pub(super) fn is_under_account_home(home: &Path, account: Option<&Path>) -> bool {
+        match (resolved(home), account.and_then(resolved)) {
+            (Some(home), Some(account)) => home.starts_with(account),
+            _ => false,
+        }
     }
 
     /// Resolve existing components (including symlinks), retaining missing tail

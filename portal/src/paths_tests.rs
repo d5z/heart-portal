@@ -300,18 +300,20 @@ fn only_a_home_other_than_the_account_home_is_kept_in_a_test_build() {
     let elsewhere = root.0.join("elsewhere");
     std::fs::create_dir_all(&account).unwrap();
     std::fs::create_dir_all(&elsewhere).unwrap();
-    assert!(test_home::is_same_directory(&account, Some(&account)));
-    assert!(test_home::is_same_directory(&account.join("."), Some(&account)));
+    assert!(test_home::is_under_account_home(&account, Some(&account)));
+    assert!(test_home::is_under_account_home(&account.join("."), Some(&account)));
     #[cfg(unix)]
     {
         let link = root.0.join("link");
         std::os::unix::fs::symlink(&account, &link).unwrap();
-        assert!(test_home::is_same_directory(&link, Some(&account)));
+        assert!(test_home::is_under_account_home(&link, Some(&account)));
+        assert!(test_home::is_under_account_home(&link.join("missing/child"), Some(&account)));
     }
     // A run pointed at its own home keeps it, wherever that is.
-    assert!(!test_home::is_same_directory(&elsewhere, Some(&account)));
-    assert!(!test_home::is_same_directory(&account.join("inside"), Some(&account)));
-    assert!(!test_home::is_same_directory(&elsewhere, None));
+    assert!(!test_home::is_under_account_home(&elsewhere, Some(&account)));
+    assert!(test_home::is_under_account_home(&account.join("inside"), Some(&account)));
+    assert!(!test_home::is_under_account_home(&root.0.join("account-sibling"), Some(&account)));
+    assert!(!test_home::is_under_account_home(&elsewhere, None));
 
     let scratch = test_home::scratch();
     assert!(scratch.is_dir());
@@ -319,6 +321,7 @@ fn only_a_home_other_than_the_account_home_is_kept_in_a_test_build() {
     assert_eq!(test_home::unless_explicit(Some(elsewhere.clone())), elsewhere);
     if let Some(account) = test_home::account_home() {
         assert_eq!(test_home::unless_explicit(Some(account.to_path_buf())), scratch);
+        assert_eq!(test_home::unless_explicit(Some(account.join("missing/child"))), scratch);
     }
 }
 
