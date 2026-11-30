@@ -91,7 +91,7 @@ impl SubagentManager {
         let receipt = self.spawn_work(super::SpawnRequest {
             brief, session: parent.session.clone(), workdir: Some(parent.workdir.clone()), scene_id: parent.scene_id.clone(),
             budget: self.default_budget(), model: None, thinking: None,
-        }, Some((&parent, message)), images).await?;
+        }, Some((&parent, message)), images, false).await?;
         Ok(receipt.to_json())
     }
     async fn continuation(&self, id: &str, message: &str) -> Result<(TaskRecord, String)> {
@@ -131,7 +131,15 @@ struct WorkState { host: ToolHost, token: String }
 struct FollowUp { message: String, #[serde(default)] attachments: Vec<SubmittedImage> }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct NewWork { brief: String, workdir: String, scene_id: String, #[serde(default)] attachments: Vec<SubmittedImage> }
+struct NewWork {
+    brief: String,
+    workdir: String,
+    scene_id: String,
+    #[serde(default)]
+    attachments: Vec<SubmittedImage>,
+    #[serde(default)]
+    defer_callback: bool,
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NativeResult {
@@ -142,6 +150,13 @@ struct NativeResult {
     title: String,
     status: String,
     summary: String,
+    workflow: Option<WorkflowResult>,
+}
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct WorkflowResult {
+    work_id: String,
+    review_task_id: Option<String>,
 }
 type WorkResult = std::result::Result<Json<Value>, (StatusCode, Json<Value>)>;
 fn failure(error: impl std::fmt::Display) -> (StatusCode, Json<Value>) {
@@ -212,7 +227,7 @@ async fn create(State(state): State<WorkState>, headers: HeaderMap, Json(body): 
         }
         None => (uuid::Uuid::new_v4(), None),
     };
-    let reply = state.host.call_with_images("portal_subagent_spawn", json!({"brief":body.brief, "workdir":body.workdir, "scene_id":body.scene_id, "session":format!("work-{launch}")}), Some(&body.scene_id), images).await;
+    let reply = state.host.call_with_images("portal_subagent_spawn", json!({"brief":body.brief, "workdir":body.workdir, "scene_id":body.scene_id, "session":format!("work-{launch}")}), Some(&body.scene_id), images, body.defer_callback).await;
     let result = match reply {
         Ok(result) if result["isError"] != true => result,
         error => {
@@ -228,7 +243,7 @@ async fn create(State(state): State<WorkState>, headers: HeaderMap, Json(body): 
 async fn follow_up(State(state): State<WorkState>, Path(id): Path<String>, headers: HeaderMap, Json(body): Json<FollowUp>) -> WorkResult {
     authorize(&state, &headers)?;
     let images = image_bytes(body.attachments).map_err(|error| (StatusCode::BAD_REQUEST, Json(json!({"error":error.to_string()}))))?;
-    let result = state.host.call_with_images("portal_subagent_control", json!({"action":"continue", "task_id":id, "message":body.message}), None, images).await.map_err(failure)?;
+    let result = state.host.call_with_images("portal_subagent_control", json!({"action":"continue", "task_id":id, "message":body.message}), None, images, false).await.map_err(failure)?;
     if result["isError"] == true { return Err((StatusCode::CONFLICT, Json(result))); }
     let receipt: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap_or("")).map_err(failure)?;
     Ok(Json(receipt))
@@ -252,18 +267,28 @@ async fn retry(State(state): State<WorkState>, Path(id): Path<String>, headers: 
 }
 async fn publish_result(State(state): State<WorkState>, headers: HeaderMap, Json(body): Json<NativeResult>) -> WorkResult {
     authorize(&state, &headers)?;
-    if !matches!(body.executor.as_str(), "codex" | "deepseek") ||
-        !body.task_id.starts_with(&format!("agent_{}_", body.executor)) ||
+    let valid_task = match body.executor.as_str() {
+        "codex" | "deepseek" => body.task_id.starts_with(&format!("agent_{}_", body.executor)),
+        "internal" if body.workflow.is_some() => body.task_id.starts_with("sub_"),
+        _ => false,
+    };
+    let valid_workflow = body.workflow.as_ref().is_none_or(|workflow|
+        workflow.work_id.strip_prefix("work_").is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+            && body.event_id == format!("{}:workflow", body.task_id)
+            && workflow.review_task_id.as_ref().is_none_or(|id| id.len() <= 170 && (id.starts_with("sub_") || id.starts_with("agent_"))));
+    let valid_status = matches!(body.status.as_str(), "done" | "failed" | "interrupted" | "timeout" | "budget_exhausted")
+        || (body.workflow.is_some() && body.status == "cancelled");
+    if !valid_task || !valid_workflow || !valid_status ||
         !body.event_id.starts_with(&format!("{}:", body.task_id)) || body.event_id.len() > 320 ||
-        body.scene_id.is_empty() || body.scene_id.len() > 256 || body.summary.len() > 8_000 ||
-        !matches!(body.status.as_str(), "done" | "failed" | "interrupted" | "timeout" | "budget_exhausted")
+        body.scene_id.is_empty() || body.scene_id.len() > 256 || body.summary.len() > 8_000
     {
         return Err((StatusCode::BAD_REQUEST, Json(json!({"error":"Invalid Work result"}))));
     }
-    let result = json!({
+    let mut result = json!({
         "kind": "subagent", "task_id": body.task_id, "scene_id": body.scene_id, "executor": body.executor,
         "brief": body.title, "status": body.status, "result": body.summary, "event_id": body.event_id, "truncated": true,
     });
+    if let Some(workflow) = body.workflow { result["workflow"] = json!(workflow); }
     state.host.deliver_work_result(body.event_id, result).await.map_err(failure)?;
     Ok(Json(json!({"delivered":true})))
 }
@@ -295,7 +320,7 @@ pub async fn start(host: ToolHost) -> Result<Option<tokio::task::JoinHandle<()>>
     let mut options = std::fs::OpenOptions::new();
     options.create(true).truncate(true).write(true);
     #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
-    options.open(&file)?.write_all(serde_json::to_string(&json!({"pid":std::process::id(), "nonce":nonce, "port":port, "token":token, "launchAdmission":admission, "images":true}))?.as_bytes())?;
+    options.open(&file)?.write_all(serde_json::to_string(&json!({"pid":std::process::id(), "nonce":nonce, "port":port, "token":token, "launchAdmission":admission, "images":true, "workflowCallbacks":true}))?.as_bytes())?;
     Ok(Some(tokio::spawn(async move { let _ = axum::serve(listener, router).await; })))
 }
 
@@ -329,11 +354,12 @@ mod tests {
         for (index, brief) in ["First independent task", "Second independent task"].into_iter().enumerate() {
             if index == 1 { headers.insert("x-work-launch", launch.to_string().parse().unwrap()); }
             let attachments = if index == 0 { vec![SubmittedImage { name: "shot.png".into(), media_type: "image/png".into(), data: picture.into() }] } else { Vec::new() };
-            let Json(receipt) = create(State(state.clone()), headers.clone(), Json(NewWork { brief: brief.into(), workdir: root.display().to_string(), scene_id: "desktop-main".into(), attachments })).await.unwrap();
+            let Json(receipt) = create(State(state.clone()), headers.clone(), Json(NewWork { brief: brief.into(), workdir: root.display().to_string(), scene_id: "desktop-main".into(), attachments, defer_callback: index == 1 })).await.unwrap();
             let ledger = state.host.subagent.ledger.lock().await;
             let task = ledger.task(receipt["task_id"].as_str().unwrap()).unwrap();
             assert_eq!(task.scene_id.as_deref(), Some("desktop-main"));
             assert!(task.parent_task_id.is_none());
+            if index == 1 { assert_eq!(task.callback, Some(super::super::ledger::LedgerCallbackState::Suppressed)); }
             sessions.push(task.session.clone());
         }
         assert_ne!(sessions[0], sessions[1]);
@@ -351,7 +377,7 @@ mod tests {
         let repeat = |key: uuid::Uuid| {
             let mut headers = headers.clone();
             headers.insert("x-work-launch", key.to_string().parse().unwrap());
-            create(State(state.clone()), headers, Json(NewWork { brief: "Repeated dispatch".into(), workdir: root.display().to_string(), scene_id: "desktop-main".into(), attachments: Vec::new() }))
+            create(State(state.clone()), headers, Json(NewWork { brief: "Repeated dispatch".into(), workdir: root.display().to_string(), scene_id: "desktop-main".into(), attachments: Vec::new(), defer_callback: false }))
         };
         let Json(replayed) = repeat(launch).await.unwrap();
         assert_eq!(replayed["task_id"], accepted["task_id"]);
@@ -437,14 +463,14 @@ mod tests {
         let body = || NativeResult {
             task_id: "agent_codex_session".into(), event_id: "agent_codex_session:turn".into(),
             scene_id: "desktop-main".into(), executor: "codex".into(), title: "Work title".into(),
-            status: "done".into(), summary: "Work result".into(),
+            status: "done".into(), summary: "Work result".into(), workflow: None,
         };
         let denied = publish_result(State(state.clone()), HeaderMap::new(), Json(body())).await.unwrap_err();
         assert_eq!(denied.0, StatusCode::UNAUTHORIZED);
         assert!(receiver.try_recv().is_err());
         let mut headers = HeaderMap::new();
         headers.insert("authorization", "Bearer private-work-capability".parse().unwrap());
-        let Json(receipt) = publish_result(State(state), headers, Json(body())).await.unwrap();
+        let Json(receipt) = publish_result(State(state.clone()), headers.clone(), Json(body())).await.unwrap();
         assert_eq!(receipt["delivered"], true);
         let payload = receiver.try_recv().unwrap();
         assert_eq!(payload["task_id"], "agent_codex_session:turn");
@@ -452,6 +478,20 @@ mod tests {
         assert_eq!(payload["result"]["scene_id"], "desktop-main");
         assert_eq!(payload["result"]["result"], "Work result");
         assert_eq!(payload["result"]["portal_name"], "Test Portal");
+        let internal = || NativeResult { task_id: "sub_worker".into(), event_id: "sub_worker:workflow".into(), executor: "internal".into(), ..body() };
+        let invalid = publish_result(State(state.clone()), headers.clone(), Json(internal())).await.unwrap_err();
+        assert_eq!(invalid.0, StatusCode::BAD_REQUEST);
+        assert!(receiver.try_recv().is_err());
+        let work_id = format!("work_{}", uuid::Uuid::new_v4());
+        let workflow = NativeResult {
+            workflow: Some(WorkflowResult { work_id: work_id.clone(), review_task_id: Some("agent_codex_review".into()) }), ..internal()
+        };
+        let Json(receipt) = publish_result(State(state), headers, Json(workflow)).await.unwrap();
+        assert_eq!(receipt["delivered"], true);
+        let payload = receiver.try_recv().unwrap();
+        assert_eq!(payload["task_id"], "sub_worker:workflow");
+        assert_eq!(payload["result"]["workflow"]["work_id"], work_id);
+        assert_eq!(payload["result"]["workflow"]["review_task_id"], "agent_codex_review");
         server.abort();
     }
 }

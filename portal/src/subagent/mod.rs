@@ -1078,14 +1078,14 @@ impl SubagentManager {
     }
 
     pub async fn spawn(self: &Arc<Self>, req: SpawnRequest) -> Result<SpawnReceipt> {
-        self.spawn_work(req, None, Vec::new()).await
+        self.spawn_work(req, None, Vec::new(), false).await
     }
 
-    pub(crate) async fn spawn_with_images(self: &Arc<Self>, req: SpawnRequest, images: Vec<work::WorkImage>) -> Result<SpawnReceipt> {
-        self.spawn_work(req, None, images).await
+    pub(crate) async fn spawn_with_images(self: &Arc<Self>, req: SpawnRequest, images: Vec<work::WorkImage>, defer_callback: bool) -> Result<SpawnReceipt> {
+        self.spawn_work(req, None, images, defer_callback).await
     }
 
-    async fn spawn_work(self: &Arc<Self>, mut req: SpawnRequest, continuation: Option<(&TaskRecord, &str)>, images: Vec<work::WorkImage>) -> Result<SpawnReceipt> {
+    async fn spawn_work(self: &Arc<Self>, mut req: SpawnRequest, continuation: Option<(&TaskRecord, &str)>, images: Vec<work::WorkImage>, defer_callback: bool) -> Result<SpawnReceipt> {
         if let Some(thinking) = req.thinking.as_mut() {
             *thinking = thinking.to_ascii_lowercase();
         }
@@ -1171,7 +1171,7 @@ impl SubagentManager {
         };
 
         let task = self
-            .register_task(task_id, &key, &brief, &workdir, &req)
+            .register_task(task_id, &key, &brief, &workdir, &req, defer_callback)
             .await;
         let mut started = json!({"kind":"started", "input":brief});
         if !attachments.is_null() { started["attachments"] = attachments; }
@@ -1185,6 +1185,9 @@ impl SubagentManager {
                 &workdir.display().to_string(),
                 req.scene_id.as_deref(),
             );
+            if defer_callback {
+                ledger.set_callback_state(&task.task_id, LedgerCallbackState::Suppressed);
+            }
             if let Some((parent, message)) = continuation {
                 let record = ledger.tasks.last_mut().expect("task was just inserted");
                 record.parent_task_id = Some(parent.task_id.clone());
@@ -1257,6 +1260,7 @@ impl SubagentManager {
         brief: &str,
         workdir: &Path,
         req: &SpawnRequest,
+        defer_callback: bool,
     ) -> Arc<TaskState> {
         let task = Arc::new(TaskState {
             task_id,
@@ -1275,7 +1279,7 @@ impl SubagentManager {
                 result_text: None,
                 error: None,
                 usage: Usage::default(),
-                callback: CallbackState::Pending,
+                callback: if defer_callback { CallbackState::Suppressed } else { CallbackState::Pending },
             }),
         });
         self.tasks
@@ -1933,7 +1937,7 @@ impl SubagentManager {
         let cancelled = task.is_cancelled();
         let status = if cancelled { TaskStatus::Cancelled } else { status };
 
-        let elapsed;
+        let (elapsed, suppress_callback);
         {
             let mut inner = task.inner.lock().await;
             inner.status = status;
@@ -1944,7 +1948,8 @@ impl SubagentManager {
             if outcome.turns > inner.turns {
                 inner.turns = outcome.turns;
             }
-            inner.callback = if cancelled {
+            suppress_callback = cancelled || inner.callback == CallbackState::Suppressed;
+            inner.callback = if suppress_callback {
                 CallbackState::Suppressed
             } else {
                 CallbackState::Pending
@@ -1978,7 +1983,7 @@ impl SubagentManager {
                 usage.total,
                 outcome.error.as_deref(),
             );
-            if cancelled {
+            if suppress_callback {
                 ledger.set_callback_state(&task.task_id, LedgerCallbackState::Suppressed);
             }
             ledger.prune();
@@ -2012,11 +2017,8 @@ impl SubagentManager {
             ))
             .await;
 
-        if cancelled {
-            debug!(
-                "task {} was cancelled; callback suppressed",
-                task.task_id
-            );
+        if suppress_callback {
+            debug!(task_id = %task.task_id, "Subagent callback suppressed");
             return;
         }
 
@@ -2463,6 +2465,7 @@ impl SubagentManager {
             return;
         };
         for record in changed {
+            if record.callback == Some(LedgerCallbackState::Suppressed) { continue; }
             let payload = json!({
                 "source": "portal",
                 "task_id": record.task_id,
@@ -2870,7 +2873,7 @@ exit /b 0
             let (same_session, resumed) = manager.ensure_session(&transport, &request.session, &workspace, &request).await.unwrap();
             assert!(Arc::ptr_eq(&session, &same_session));
             assert!(!resumed, "stdio starts a fresh process even when Portal reuses its session record");
-            let task = manager.register_task("policy-task".into(), &request.session, &request.brief, &workspace, &request).await;
+            let task = manager.register_task("policy-task".into(), &request.session, &request.brief, &workspace, &request, false).await;
             let run = time::timeout(Duration::from_secs(20), manager.clone().run_task_stdio(
                 session, task.clone(), request.brief.clone(), manager.model_choice(&request))).await;
             let (status, error, turns, total) = {

@@ -189,7 +189,7 @@ pub async fn handle(
     tool_name: &str,
     arguments: Value,
 ) -> Result<Value> {
-    handle_with_images(manager, tool_name, arguments, Vec::new()).await
+    handle_with_images(manager, tool_name, arguments, Vec::new(), false).await
 }
 
 pub(crate) async fn handle_with_images(
@@ -197,12 +197,13 @@ pub(crate) async fn handle_with_images(
     tool_name: &str,
     arguments: Value,
     images: Vec<crate::subagent::work::WorkImage>,
+    defer_callback: bool,
 ) -> Result<Value> {
     if tool_name == "portal_subagent_setup" && manager.inherits_model() && arguments.as_object().is_some_and(|a| !a.is_empty()) {
         return Ok(err("Subagent automatically inherits the Being model. Change the existing client model settings instead."));
     }
     let result = match tool_name {
-        "portal_subagent_spawn" => spawn(manager, arguments, images).await,
+        "portal_subagent_spawn" => spawn(manager, arguments, images, defer_callback).await,
         "portal_subagent_status" => status(manager, arguments).await,
         "portal_subagent_log" => log(manager, arguments).await,
         "portal_subagent_control" => control(manager, arguments, images).await,
@@ -218,7 +219,7 @@ pub(crate) async fn handle_with_images(
     })
 }
 
-async fn spawn(manager: &Arc<SubagentManager>, arguments: Value, images: Vec<crate::subagent::work::WorkImage>) -> Result<Value> {
+async fn spawn(manager: &Arc<SubagentManager>, arguments: Value, images: Vec<crate::subagent::work::WorkImage>, defer_callback: bool) -> Result<Value> {
     let brief = match arguments.get("brief") {
         Some(Value::String(value)) => value.clone(),
         Some(value) => anyhow::bail!("'brief' must be a string, got {value}"),
@@ -240,7 +241,7 @@ async fn spawn(manager: &Arc<SubagentManager>, arguments: Value, images: Vec<cra
         scene_id: optional_string(&arguments, "scene_id")?,
     };
 
-    Ok(manager.spawn_with_images(req, images).await?.to_json())
+    Ok(manager.spawn_with_images(req, images, defer_callback).await?.to_json())
 }
 
 async fn status(manager: &Arc<SubagentManager>, arguments: Value) -> Result<Value> {
