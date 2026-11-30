@@ -7,15 +7,113 @@ pub fn home_dir() -> Result<PathBuf> {
     // Native Windows installations consistently use USERPROFILE, even when Git
     // or another shell sets HOME differently.
     #[cfg(windows)]
-    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    let home = home_from_env(&["USERPROFILE", "HOME"]);
     #[cfg(not(windows))]
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    let home = home_from_env(&["HOME", "USERPROFILE"]);
     let home = home
-        .map(PathBuf::from)
         .or_else(system_home_dir)
         .context("User home directory is unavailable; supply --config with an absolute path")?;
     anyhow::ensure!(home.is_absolute(), "User home directory must be absolute");
     Ok(home)
+}
+
+/// The first of `variables` that is set: the one place Portal asks the
+/// environment where the user's home is. New code calls [`home_dir`]; the few
+/// older lookups that read these variables in an order of their own, without
+/// the account lookup, come through here so that what they resolve in a
+/// release stays exactly what it was.
+///
+/// A test build never answers with the account's real home: see `test_home`.
+pub(crate) fn home_from_env(variables: &[&str]) -> Option<PathBuf> {
+    let home = variables
+        .iter()
+        .find_map(|name| std::env::var_os(name))
+        .map(PathBuf::from);
+    #[cfg(test)]
+    let home = Some(test_home::unless_explicit(home));
+    home
+}
+
+/// Tests build Portals from default configuration all the time, and the
+/// defaults live under `~/.heart-portal`: left alone, a plain `cargo test`
+/// reads and rewrites the files of the Portal the developer is running. So in
+/// a test build the home is a scratch directory of this process, unless the
+/// run was pointed at a home that is not the account's own.
+#[cfg(test)]
+pub(crate) mod test_home {
+    use super::*;
+    use std::sync::OnceLock;
+
+    /// `home` when the environment names one other than the account's real
+    /// home; this process's scratch home when it names that one or none.
+    pub(super) fn unless_explicit(home: Option<PathBuf>) -> PathBuf {
+        match home {
+            Some(home) if !is_same_directory(&home, account_home()) => home,
+            _ => scratch().to_path_buf(),
+        }
+    }
+
+    /// The home the account database gives this user, whatever HOME says.
+    pub(crate) fn account_home() -> Option<&'static Path> {
+        static ACCOUNT: OnceLock<Option<PathBuf>> = OnceLock::new();
+        ACCOUNT.get_or_init(system_home_dir).as_deref()
+    }
+
+    /// Also true for another spelling of the same directory, such as a
+    /// symlink to it.
+    pub(super) fn is_same_directory(home: &Path, account: Option<&Path>) -> bool {
+        let Some(account) = account else {
+            return false;
+        };
+        home == account
+            || matches!((home.canonicalize(), account.canonicalize()), (Ok(a), Ok(b)) if a == b)
+    }
+
+    /// The process that made the directory, and the directory.
+    static SCRATCH: OnceLock<(u32, PathBuf)> = OnceLock::new();
+
+    /// Made on first use, removed when the process exits.
+    pub(crate) fn scratch() -> &'static Path {
+        let (_, dir) = SCRATCH.get_or_init(|| {
+            let process = std::process::id();
+            let dir = std::env::temp_dir().join(format!("heart-portal-test-home-{process}"));
+            // An earlier process with this id may have left its own behind.
+            let _ = std::fs::remove_dir_all(&dir);
+            // No fallback: resolving the real home instead is exactly what
+            // this is here to prevent.
+            create_private(&dir).unwrap_or_else(|error| {
+                panic!("cannot create the test home {}: {error}", dir.display())
+            });
+            #[cfg(unix)]
+            unsafe {
+                libc::atexit(remove_scratch);
+            }
+            (process, dir)
+        });
+        dir
+    }
+
+    #[cfg(unix)]
+    fn create_private(dir: &Path) -> std::io::Result<()> {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(dir)
+    }
+
+    #[cfg(not(unix))]
+    fn create_private(dir: &Path) -> std::io::Result<()> {
+        std::fs::create_dir(dir)
+    }
+
+    #[cfg(unix)]
+    extern "C" fn remove_scratch() {
+        // A forked child that exits without exec runs this handler too; the
+        // directory is not its to remove.
+        if let Some((process, dir)) = SCRATCH.get() {
+            if *process == std::process::id() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
 }
 
 #[cfg(unix)]

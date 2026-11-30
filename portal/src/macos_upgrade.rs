@@ -184,7 +184,8 @@ async fn handoff_to(bytes: &[u8], version: Option<&str>, target: &Path) -> Resul
     std::fs::create_dir_all(&stage)?;
     std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o700))?;
     let label = format!("town.beings.heart-portal.upgrade.{id}");
-    let plist = PathBuf::from(std::env::var_os("HOME").context("HOME is missing")?)
+    let plist = crate::paths::home_from_env(&["HOME"])
+        .context("HOME is missing")?
         .join("Library/LaunchAgents")
         .join(format!("{label}.plist"));
     std::fs::write(stage.join("candidate"), bytes)?;

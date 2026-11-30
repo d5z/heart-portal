@@ -1427,10 +1427,7 @@ pub fn expand_home(path: &str) -> PathBuf {
 }
 
 pub fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
-        .filter(|p| !p.as_os_str().is_empty())
+    crate::paths::home_from_env(&["HOME", "USERPROFILE"]).filter(|p| !p.as_os_str().is_empty())
 }
 
 /// Minimal `which`: first executable match in `PATH`.

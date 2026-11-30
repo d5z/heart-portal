@@ -270,6 +270,58 @@ fn invalid_migration_errors_do_not_echo_configuration_secrets() {
     assert!(!format!("{error:#}").contains("private-token"));
 }
 
+/// The guard for every test in this crate, including the ones that build a
+/// Portal from `PortalConfig::default()` without choosing directories.
+#[test]
+fn a_test_build_resolves_nothing_under_the_account_home() {
+    let Some(account) = test_home::account_home() else {
+        // No account database to compare with on this platform.
+        return;
+    };
+    let state = crate::config::PortalConfig::default().subagent.resolved_state_dir();
+    let pi = crate::subagent::pi_daemon::bundled_pi_root().unwrap();
+    let kits = crate::kits::loader::kits_dir(&crate::config::PortalConfig::default());
+    for resolved in [home_dir().unwrap(), data_dir().unwrap(), state, pi, kits] {
+        assert!(resolved.is_absolute(), "{resolved:?}");
+        assert!(!resolved.starts_with(account), "{resolved:?} is under {account:?}");
+        // Neither by another spelling of the same place.
+        let existing = resolved.ancestors().find(|path| path.exists()).unwrap();
+        assert!(
+            !existing.canonicalize().unwrap().starts_with(account.canonicalize().unwrap()),
+            "{resolved:?} is under {account:?}"
+        );
+    }
+}
+
+#[test]
+fn only_a_home_other_than_the_account_home_is_kept_in_a_test_build() {
+    let root = TestKits::new();
+    let account = root.0.join("account");
+    let elsewhere = root.0.join("elsewhere");
+    std::fs::create_dir_all(&account).unwrap();
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    assert!(test_home::is_same_directory(&account, Some(&account)));
+    assert!(test_home::is_same_directory(&account.join("."), Some(&account)));
+    #[cfg(unix)]
+    {
+        let link = root.0.join("link");
+        std::os::unix::fs::symlink(&account, &link).unwrap();
+        assert!(test_home::is_same_directory(&link, Some(&account)));
+    }
+    // A run pointed at its own home keeps it, wherever that is.
+    assert!(!test_home::is_same_directory(&elsewhere, Some(&account)));
+    assert!(!test_home::is_same_directory(&account.join("inside"), Some(&account)));
+    assert!(!test_home::is_same_directory(&elsewhere, None));
+
+    let scratch = test_home::scratch();
+    assert!(scratch.is_dir());
+    assert_eq!(test_home::unless_explicit(None), scratch);
+    assert_eq!(test_home::unless_explicit(Some(elsewhere.clone())), elsewhere);
+    if let Some(account) = test_home::account_home() {
+        assert_eq!(test_home::unless_explicit(Some(account.to_path_buf())), scratch);
+    }
+}
+
 #[test]
 fn oversized_configuration_is_rejected_before_parsing() {
     let root = crate::kits::tests::TestKits::new();

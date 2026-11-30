@@ -661,8 +661,7 @@ fn default_workspace_root() -> PathBuf {
     #[cfg(windows)]
     {
         // A per-user default, never a drive-root /workspace directory.
-        return std::env::var_os("USERPROFILE")
-            .map(PathBuf::from)
+        return crate::paths::home_from_env(&["USERPROFILE"])
             .filter(|path| path.is_absolute())
             .map(|profile| profile.join(".heart-portal/workspace"))
             .unwrap_or_else(|| PathBuf::from("./workspace"));

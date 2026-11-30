@@ -97,9 +97,7 @@ fn install_dir() -> Result<PathBuf> {
 
 #[cfg(not(any(windows, target_os = "macos")))]
 fn dirs_home() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
+    crate::paths::home_from_env(&["HOME", "USERPROFILE"])
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
