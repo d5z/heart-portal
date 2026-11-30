@@ -602,7 +602,7 @@ impl SubagentManager {
 
     /// A public capability snapshot from the running engine, never credentials.
     pub fn publish_desktop_status(&self) {
-        let (Some(file), Ok(nonce)) = (std::env::var_os("HEART_PORTAL_READY_FILE"), std::env::var("HEART_PORTAL_READY_NONCE")) else { return; };
+        let (Some(file), Ok(nonce)) = (std::env::var_os("HEART_PORTAL_READY_FILE").map(|p| crate::paths::env_path(p.into())), std::env::var("HEART_PORTAL_READY_NONCE")) else { return; };
         let configured = !self.needs_setup();
         let status = json!({"pid": std::process::id(), "nonce": nonce,
             "enabled": self.config.enabled, "configured": configured,

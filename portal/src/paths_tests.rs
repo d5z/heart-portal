@@ -329,3 +329,22 @@ fn oversized_configuration_is_rejected_before_parsing() {
     std::fs::write(&file, "#".repeat(crate::bounded_file::CONFIG_LIMIT + 1)).unwrap();
     assert!(crate::config::PortalConfig::load(file.to_str().unwrap()).is_err());
 }
+
+#[test]
+fn env_path_redirects_account_portal_and_preserves_other_paths() {
+    let Some(home) = super::test_home::account_home() else { return; };
+    let portal = home.join(".heart-portal");
+    let redirected = super::env_path(portal.join("subagent/x"));
+    assert_eq!(redirected, super::test_home::scratch().join(".heart-portal/subagent/x"));
+    assert_eq!(super::env_path(portal.clone()), super::test_home::scratch().join(".heart-portal"));
+    assert_eq!(super::env_path(portal.join("subagent/../subagent/x")), redirected);
+    let independent = std::env::temp_dir().join("s4g-independent/ready.json");
+    assert_eq!(super::env_path(independent.clone()), independent);
+    assert_eq!(super::env_path(PathBuf::from("relative/ready.json")), PathBuf::from("relative/ready.json"));
+    #[cfg(unix)]
+    {
+        let alias = super::test_home::scratch().join("account-alias");
+        std::os::unix::fs::symlink(home, &alias).unwrap();
+        assert_eq!(super::env_path(alias.join(".heart-portal/subagent/x")), redirected);
+    }
+}

@@ -576,7 +576,7 @@ async fn main() -> Result<()> {
     let mut tool_host = ToolHost::new_with_runtime(&config, runtime);
     tool_host.subagent.publish_desktop_status();
     if let (Ok(file), Some(link)) = (
-        std::env::var("HEART_PORTAL_CLIENT_FILE"),
+        std::env::var("HEART_PORTAL_CLIENT_FILE").map(|p| crate::paths::env_path(p.into())),
         connect_link.as_deref(),
     ) {
         if let Ok(mut endpoint) = url::Url::parse(link) {

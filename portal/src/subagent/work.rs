@@ -351,8 +351,8 @@ async fn publish_event(state: WorkState, body: Value) -> WorkResult {
 
 /// Only client-managed engines publish this loopback capability; the renderer never sees it.
 pub async fn start(host: ToolHost) -> Result<Option<tokio::task::JoinHandle<()>>> {
-    let (Some(ready), Ok(nonce)) = (std::env::var_os("HEART_PORTAL_READY_FILE"), std::env::var("HEART_PORTAL_READY_NONCE")) else { return Ok(None); };
-    if std::env::var_os("HEART_PORTAL_CLIENT_FILE").is_none() { return Ok(None); }
+    let (Some(ready), Ok(nonce)) = (std::env::var_os("HEART_PORTAL_READY_FILE").map(|p| crate::paths::env_path(p.into())), std::env::var("HEART_PORTAL_READY_NONCE")) else { return Ok(None); };
+    if std::env::var_os("HEART_PORTAL_CLIENT_FILE").map(|p| crate::paths::env_path(p.into())).is_none() { return Ok(None); }
     serve(host, PathBuf::from(ready).with_file_name(".portal-work.json"), nonce).await.map(Some)
 }
 

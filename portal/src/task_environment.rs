@@ -32,7 +32,7 @@ pub(crate) struct Runtime {
 
 pub(crate) fn bundled_runtime() -> Result<Option<Runtime>> {
     let root = if let Some(path) = std::env::var_os("HEART_PORTAL_RUNTIME_DIR") {
-        PathBuf::from(path)
+        crate::paths::env_path(path.into())
     } else {
         std::env::current_exe()?
             .parent()

@@ -86,7 +86,7 @@ pub fn init() -> anyhow::Result<()> {
     let subscriber = tracing_subscriber::fmt().with_env_filter(filter);
     let file = std::env::var_os("HEART_PORTAL_LOG_FILE")
         .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
+        .map(|p| crate::paths::env_path(p.into()))
         .or_else(redirected_stdout);
     if let Some(path) = file {
         private_append(&path)?;

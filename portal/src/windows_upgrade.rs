@@ -241,7 +241,7 @@ pub fn publish_ready() -> Result<()> {
     let nonce = std::env::var("HEART_PORTAL_READY_NONCE")
         .unwrap_or_else(|_| uuid::Uuid::new_v4().simple().to_string());
     let ready_path = std::env::var_os("HEART_PORTAL_READY_FILE")
-        .map(PathBuf::from)
+        .map(|p| crate::paths::env_path(p.into()))
         .unwrap_or_else(|| root.join(".portal-ready.json"));
     if std::env::var("HEART_PORTAL_SUPERVISED").as_deref() != Ok("1") {
         use windows_sys::Win32::{

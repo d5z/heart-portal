@@ -131,7 +131,7 @@ pub fn publish_ready() -> Result<()> {
     let Some(nonce) = nonce else {
         return Ok(());
     };
-    let target = std::env::var_os("HEART_PORTAL_READY_FILE").map(PathBuf::from)
+    let target = std::env::var_os("HEART_PORTAL_READY_FILE").map(|p| crate::paths::env_path(p.into()))
         .unwrap_or_else(|| root.join(".portal-ready.json"));
     let path = target.with_extension(format!("{}.tmp", std::process::id()));
     use std::io::Write;

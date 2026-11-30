@@ -2,7 +2,7 @@
 //! Only the supervised runtime publishes; readers match both PID and nonce.
 
 pub fn publish(state: &str) {
-    let Some(ready) = std::env::var_os("HEART_PORTAL_READY_FILE") else {
+    let Some(ready) = std::env::var_os("HEART_PORTAL_READY_FILE").map(|p| crate::paths::env_path(p.into())) else {
         return;
     };
     let Ok(nonce) = std::env::var("HEART_PORTAL_READY_NONCE") else {

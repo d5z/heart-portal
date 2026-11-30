@@ -34,6 +34,14 @@ pub(crate) fn home_from_env(variables: &[&str]) -> Option<PathBuf> {
     home
 }
 
+/// Resolve an environment-supplied path; release builds preserve it exactly.
+#[inline]
+pub(crate) fn env_path(path: PathBuf) -> PathBuf {
+    #[cfg(test)]
+    let path = test_home::redirect_env_path(path);
+    path
+}
+
 /// Tests build Portals from default configuration all the time, and the
 /// defaults live under `~/.heart-portal`: left alone, a plain `cargo test`
 /// reads and rewrites the files of the Portal the developer is running. So in
@@ -67,6 +75,39 @@ pub(crate) mod test_home {
         };
         home == account
             || matches!((home.canonicalize(), account.canonicalize()), (Ok(a), Ok(b)) if a == b)
+    }
+
+    /// Resolve existing components (including symlinks), retaining missing tail
+    /// components so paths to files that have not been created are covered.
+    fn resolved(path: &Path) -> Option<PathBuf> {
+        use std::path::Component;
+        if !path.is_absolute() { return None; }
+        let mut result = PathBuf::new();
+        for component in path.components() {
+            match component {
+                Component::ParentDir => { result.pop(); }
+                Component::CurDir => {},
+                other => {
+                    result.push(other.as_os_str());
+                    if let Ok(canonical) = result.canonicalize() { result = canonical; }
+                }
+            }
+        }
+        Some(result)
+    }
+
+    pub(super) fn redirect_env_path(path: PathBuf) -> PathBuf {
+        let Some(account) = account_home().and_then(resolved) else { return path; };
+        let Some(candidate) = resolved(&path) else { return path; };
+        let portal = account.join(".heart-portal");
+        // The portal directory itself can also be a symlink.
+        let portal = resolved(&portal).unwrap_or(portal);
+        let Ok(suffix) = candidate.strip_prefix(&portal) else { return path; };
+        let redirected = scratch().join(".heart-portal").join(suffix);
+        if let Some(parent) = redirected.parent() {
+            std::fs::create_dir_all(parent).expect("cannot create redirected test path parent");
+        }
+        redirected
     }
 
     /// The process that made the directory, and the directory.
