@@ -2888,7 +2888,7 @@ exit /b 0
             assert!(!resumed, "stdio starts a fresh process even when Portal reuses its session record");
             let task = manager.register_task("policy-task".into(), &request.session, &request.brief, &workspace, &request, false).await;
             let run = time::timeout(Duration::from_secs(20), manager.clone().run_task_stdio(
-                session, task.clone(), request.brief.clone(), manager.model_choice(&request))).await;
+                session, task.clone(), request.brief.clone(), manager.model_choice(&request), Vec::new())).await;
             let (status, error, turns, total) = {
                 let inner = task.inner.lock().await;
                 (inner.status, inner.error.clone(), inner.turns, inner.usage.total)
