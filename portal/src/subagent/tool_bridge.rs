@@ -1,16 +1,39 @@
-//! A task-scoped, authenticated tool broker. Pi has no built-in tools; the only
-//! registered tools forward to ToolHost, preserving policy, approvals and sandboxing.
+//! A task-scoped, authenticated broker for Portal tools and Desktop's Home web tools.
+//! Pi's built-in tools are disabled when it uses this broker.
 use anyhow::Result;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{path::PathBuf, sync::Arc};
 use tokio::{io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader}, net::TcpListener, task::{JoinHandle, JoinSet}};
-use crate::{config::PortalConfig, tools::{ToolHost, client::ClientHandler, security::{self, Decision}}};
+use crate::{config::PortalConfig, tools::{ToolHost, client::{ClientHandler, HOME_WEB_COMMAND}, security::{self, Decision}}};
 use subtle::ConstantTimeEq;
 
 const ALLOWED: &[&str] = &["portal_exec", "portal_process", "portal_file_read", "portal_file_copy", "portal_file_write", "portal_file_edit", "portal_file_list", "portal_search", "portal_web_fetch", "portal_screenshot"];
-pub struct ToolBridge { pub port: u16, pub token: String, pub extension: PathBuf, task: JoinHandle<()>, host: ToolHost }
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ToolDefinition {
+    name: String,
+    description: String,
+    input_schema: Value,
+}
+
+#[derive(Deserialize, Default)]
+struct HomeWebCatalog {
+    scope: String,
+    tools: Vec<ToolDefinition>,
+}
+
+pub struct ToolBridge {
+    pub port: u16,
+    pub token: String,
+    pub extension: PathBuf,
+    pub web_prompt: Option<String>,
+    task: JoinHandle<()>,
+    host: ToolHost,
+}
 impl ToolBridge {
-    pub fn start(mut config: PortalConfig, handler: Arc<dyn ClientHandler>, scene: Option<String>, directory: PathBuf)
+    pub fn start(mut config: PortalConfig, handler: Arc<dyn ClientHandler>, scene: Option<String>, session_id: String, directory: PathBuf)
         -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Self>> + Send>> {
       Box::pin(async move {
         config.subagent.enabled = false;
@@ -18,8 +41,8 @@ impl ToolBridge {
         config.kits_enabled = false;
         config.tools.custom_tools_enabled = false;
         let runtime = crate::tools::status::RuntimeStatus::for_bridge(&config);
-        let host = ToolHost::new_with_runtime(&config, runtime).with_client_handler(handler);
-        let definitions: Vec<_> = host.list_tools().await.into_iter()
+        let host = ToolHost::new_with_runtime(&config, runtime).with_client_handler(handler.clone());
+        let mut definitions: Vec<_> = host.list_tools().await.into_iter()
             .filter(|tool| ALLOWED.contains(&tool.name.as_str())
                 && security::decide(config.security.permission_mode, &tool.name) != Decision::Deny)
             .map(|mut tool| {
@@ -27,8 +50,23 @@ impl ToolBridge {
                     tool.input_schema["properties"]["max_output_bytes"]["description"] =
                         json!("Foreground output budget in UTF-8 bytes (default 16000); request more only if needed.");
                 }
-                json!({"name":tool.name,"description":tool.description,"inputSchema":tool.input_schema})
+                ToolDefinition { name: tool.name, description: tool.description, input_schema: tool.input_schema }
             }).collect();
+        let request = json!({"type":"catalog", "sessionId":session_id}).to_string();
+        let mut web: HomeWebCatalog = handler.handle_client_command(HOME_WEB_COMMAND, &request, scene.as_deref())
+            .await.ok().and_then(|response| serde_json::from_str(&response).ok()).unwrap_or_default();
+        web.tools.retain(|tool| !web.scope.is_empty() && matches!(tool.name.as_str(), "web_search" | "web_read"));
+        let mut guidance = Vec::new();
+        for tool in &web.tools {
+            match tool.name.as_str() {
+                "web_search" => guidance.push("When asked to find public information or sources by topic or keywords, prefer web_search."),
+                "web_read" => guidance.push("When asked to read or summarize a public URL, or to check the full text of a search result, prefer web_read."),
+                _ => {}
+            }
+        }
+        let web_prompt = (!guidance.is_empty()).then(|| guidance.join(" "));
+        definitions.extend(web.tools.iter().cloned());
+        let web = Arc::new(web);
         tokio::fs::create_dir_all(&directory).await?;
         let extension = directory.join(format!("tool-bridge-{}.mjs", uuid::Uuid::new_v4()));
         let source = include_str!("tool_bridge.mjs").replace("/*PORTAL_TOOL_DEFINITIONS*/[]", &serde_json::to_string(&definitions)?);
@@ -46,6 +84,7 @@ impl ToolBridge {
                         let Ok((stream, _)) = connection else { break; };
                         if calls.len() >= 4 { drop(stream); continue; }
                         let host = host.clone(); let token = expected.clone(); let scene = scene.clone();
+                        let handler = handler.clone(); let web = web.clone(); let session_id = session_id.clone();
                         calls.spawn(async move {
                             let (read, mut write) = stream.into_split();
                             let mut reader = BufReader::new(read);
@@ -57,10 +96,19 @@ impl ToolBridge {
                             let provided = value["token"].as_str().unwrap_or("");
                             if !bool::from(provided.as_bytes().ct_eq(token.as_bytes())) { return; }
                             let name = value["tool"].as_str().unwrap_or("");
-                            if !ALLOWED.contains(&name) || !value["arguments"].is_object() { return; }
+                            let home_tool = web.tools.iter().any(|tool| tool.name == name);
+                            if (!home_tool && !ALLOWED.contains(&name)) || !value["arguments"].is_object() { return; }
                             let mut closed = [0];
                             let result = tokio::select! {
-                                result = host.call_with_scene(name, value["arguments"].clone(), scene.as_deref()) => result,
+                                result = async {
+                                    if home_tool {
+                                        let request = json!({"type":"call", "sessionId":session_id, "scope":web.scope, "name":name, "arguments":value["arguments"]}).to_string();
+                                        let response = handler.handle_client_command(HOME_WEB_COMMAND, &request, scene.as_deref()).await?;
+                                        Ok(serde_json::from_str(&response)?)
+                                    } else {
+                                        host.call_with_scene(name, value["arguments"].clone(), scene.as_deref()).await
+                                    }
+                                } => result,
                                 _ = reader.read(&mut closed) => return,
                             };
                             let value = result.unwrap_or_else(|e| json!({"isError":true,"content":[{"type":"text","text":e.to_string()}]}));
@@ -71,7 +119,7 @@ impl ToolBridge {
                 }
             }
         });
-        Ok(Self { port, token, extension, task, host: cleanup_host })
+        Ok(Self { port, token, extension, web_prompt, task, host: cleanup_host })
       })
     }
 }
@@ -90,6 +138,31 @@ impl Drop for ToolBridge {
 mod tests {
     use super::*;
     use crate::{config::PermissionMode, tools::client::NoClientHandler};
+    use std::{future::Future, pin::Pin, sync::Mutex};
+
+    struct HomeClient {
+        tools: Vec<Value>,
+        requests: Mutex<Vec<Value>>,
+    }
+
+    impl ClientHandler for HomeClient {
+        fn handle_client_command<'a>(&'a self, verb: &'a str, args: &'a str, scene: Option<&'a str>)
+            -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
+            Box::pin(async move {
+                assert_eq!(verb, HOME_WEB_COMMAND);
+                assert_eq!(scene, Some("child-task"));
+                let request: Value = serde_json::from_str(args)?;
+                self.requests.lock().unwrap().push(request.clone());
+                Ok(match request["type"].as_str().unwrap() {
+                    "catalog" => json!({"scope":"fixture-scope", "tools":self.tools}),
+                    "call" if request["name"] == "web_search" => json!({"content":[{"type":"text","text":"Rust Book — https://doc.rust-lang.org/book/"}]}),
+                    "call" => json!({"content":[{"type":"text","text":"Home refused this URL"}],"isError":true}),
+                    _ => unreachable!(),
+                }.to_string())
+            })
+        }
+    }
+
     async fn request(bridge: &ToolBridge, token: &str, tool: &str, args: Value) -> Option<Value> {
         let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", bridge.port)).await.unwrap();
         stream.write_all(format!("{}\n", json!({"token":token,"tool":tool,"arguments":args})).as_bytes()).await.unwrap();
@@ -105,7 +178,7 @@ mod tests {
         config.security.workspace_root = root.join("workspace");
         config.prepare_workspace().unwrap();
         config.security.permission_mode = PermissionMode::Supervised;
-        let bridge = ToolBridge::start(config.clone(), Arc::new(NoClientHandler), Some("child-task".into()), root.join("bridge")).await.unwrap();
+        let bridge = ToolBridge::start(config.clone(), Arc::new(NoClientHandler), Some("child-task".into()), "test-task".into(), root.join("bridge")).await.unwrap();
         let extension_source = std::fs::read_to_string(&bridge.extension).unwrap();
         assert!(extension_source.contains("portal_screenshot"), "restricted child should receive the built-in screenshot tool");
         let args = json!({"path":"notes.txt", "content":"child"});
@@ -121,7 +194,7 @@ mod tests {
         let extension = bridge.extension.clone(); drop(bridge);
         assert!(!extension.exists());
         config.security.permission_mode = PermissionMode::ReadOnly;
-        let bridge = ToolBridge::start(config.clone(), Arc::new(NoClientHandler), None,root.join("bridge")).await.unwrap();
+        let bridge = ToolBridge::start(config.clone(), Arc::new(NoClientHandler), None, "test-task".into(), root.join("bridge")).await.unwrap();
         let extension_source = std::fs::read_to_string(&bridge.extension).unwrap();
         assert!(extension_source.contains(r#""name":"portal_file_read""#));
         assert!(!extension_source.contains(r#""name":"portal_exec""#));
@@ -130,6 +203,51 @@ mod tests {
         assert_ne!(request(&bridge,&bridge.token,"portal_file_read",json!({"path":"notes.txt"})).await.unwrap()["isError"],true);
         drop(bridge);
         tokio::task::yield_now().await;
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn home_web_tools_use_the_tasks_advertised_catalog_scope_and_scene() {
+        let root = std::env::temp_dir().join(format!("portal-home-web-test-{}", uuid::Uuid::new_v4()));
+        let mut config = PortalConfig::default();
+        config.security.workspace_root = root.join("workspace");
+        config.prepare_workspace().unwrap();
+        config.security.permission_mode = PermissionMode::Supervised;
+        let search = json!({"name":"web_search","description":"Search", "inputSchema":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}});
+        let read = json!({"name":"web_read","description":"Read", "inputSchema":{"type":"object","properties":{"urls":{"type":"array","items":{"type":"string"}}},"required":["urls"]}});
+        let unrelated = json!({"name":"publish","description":"Publish", "inputSchema":{"type":"object"}});
+        let handler = Arc::new(HomeClient { tools: vec![search, read, unrelated], requests: Mutex::new(vec![]) });
+        let bridge = ToolBridge::start(config.clone(), handler.clone(), Some("child-task".into()), "first-task".into(), root.join("bridge")).await.unwrap();
+        let extension_source = tokio::fs::read_to_string(&bridge.extension).await.unwrap();
+        assert!(extension_source.contains(r#""required":["query"]"#));
+        assert!(extension_source.contains(r#""required":["urls"]"#));
+        assert!(!extension_source.contains(r#""name":"publish""#));
+        let guidance = bridge.web_prompt.as_deref().unwrap();
+        assert!(guidance.contains("prefer web_search"));
+        assert!(guidance.contains("prefer web_read"));
+        let args = json!({"query":"Rust docs"});
+        assert!(request(&bridge, "forged", "web_search", args.clone()).await.is_none());
+        assert!(request(&bridge, &bridge.token, "publish", json!({})).await.is_none());
+        let result = request(&bridge, &bridge.token, "web_search", args.clone()).await.unwrap();
+        assert_eq!(result, json!({"content":[{"type":"text","text":"Rust Book — https://doc.rust-lang.org/book/"}]}));
+        let urls = json!({"urls":["https://doc.rust-lang.org/book/"]});
+        let result = request(&bridge, &bridge.token, "web_read", urls.clone()).await.unwrap();
+        assert_eq!(result, json!({"content":[{"type":"text","text":"Home refused this URL"}],"isError":true}));
+        assert_eq!(*handler.requests.lock().unwrap(), vec![
+            json!({"type":"catalog", "sessionId":"first-task"}),
+            json!({"type":"call", "sessionId":"first-task", "scope":"fixture-scope", "name":"web_search", "arguments":args}),
+            json!({"type":"call", "sessionId":"first-task", "scope":"fixture-scope", "name":"web_read", "arguments":urls}),
+        ]);
+        drop(bridge);
+
+        for mode in [PermissionMode::ReadOnly, PermissionMode::FullAccess] {
+            config.security.permission_mode = mode;
+            let bridge = ToolBridge::start(config.clone(), handler.clone(), Some("child-task".into()), "second-task".into(), root.join("bridge")).await.unwrap();
+            assert!(bridge.web_prompt.is_some());
+            let result = request(&bridge, &bridge.token, "web_search", args.clone()).await.unwrap();
+            assert_eq!(result["content"][0]["text"], "Rust Book — https://doc.rust-lang.org/book/");
+        }
+        assert_eq!(handler.requests.lock().unwrap().len(), 7);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

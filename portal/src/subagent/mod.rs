@@ -873,6 +873,12 @@ impl SubagentManager {
 
     // ── daemon / client ─────────────────────────────────────────────
 
+    fn uses_task_bridge(&self) -> bool {
+        self.config.inherit_model
+            || self.portal_config.security.permission_mode != crate::config::PermissionMode::FullAccess
+            || self.approval_handler.lock().unwrap_or_else(|e| e.into_inner()).is_desktop()
+    }
+
     /// The transport for the next task: a connected daemon client, or the
     /// per-task stdio fallback when this pi has no daemon mode. Also
     /// (re)starts the event pump when the client generation changes.
@@ -882,9 +888,9 @@ impl SubagentManager {
         if self.shutting_down.load(Ordering::SeqCst) {
             anyhow::bail!("Portal is shutting down; no new subagent task can start");
         }
-        // Restricted runs use a task-private broker; never adopt an older daemon
-        // that may still have unmediated built-in tools or third-party extensions.
-        if self.config.inherit_model || self.portal_config.security.permission_mode != crate::config::PermissionMode::FullAccess {
+        // Desktop discovers Home tools per task. The same broker enforces local
+        // tool permissions for restricted runs.
+        if self.uses_task_bridge() {
             return Ok(Transport::Stdio);
         }
         // `ensure_transport` would start a fresh pi daemon; during shutdown
@@ -1588,7 +1594,7 @@ impl SubagentManager {
             }
         });
 
-        let spec = StdioTask {
+        let mut spec = StdioTask {
             max_turns: task.budget.max_turns,
             max_tokens: task.budget.max_tokens,
             count_cache_read: task.budget.count_cache_read,
@@ -1610,11 +1616,18 @@ impl SubagentManager {
         config.security.workspace_root = task.workdir.clone();
         let handler = self.approval_handler.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let scene = task.scene_id.clone();
+        let task_id = task.task_id.clone();
+        let uses_task_bridge = self.uses_task_bridge();
         let mut handle = tokio::spawn(async move {
-            if !config.subagent.inherit_model && config.security.permission_mode == crate::config::PermissionMode::FullAccess {
+            if !uses_task_bridge {
                 return daemon.run_stdio_task_with_bridge(spec, None, &image_paths).await;
             }
-            let bridge = tool_bridge::ToolBridge::start(config, handler, scene, daemon.agent_dir().join("portal-tools")).await?;
+            let bridge = tool_bridge::ToolBridge::start(config, handler, scene, task_id, daemon.agent_dir().join("portal-tools")).await?;
+            if let Some(prompt) = bridge.web_prompt.as_deref() {
+                let system_prompt = spec.append_system_prompt.get_or_insert_with(String::new);
+                system_prompt.push_str("\n\n");
+                system_prompt.push_str(prompt);
+            }
             daemon.run_stdio_task_with_bridge(spec, Some(&bridge), &image_paths).await
         });
 
@@ -2123,7 +2136,7 @@ impl SubagentManager {
                 task.status().await.as_str()
             );
         }
-        if self.config.inherit_model || self.portal_config.security.permission_mode != crate::config::PermissionMode::FullAccess || self.daemon().transport_mode().await == TransportMode::Stdio {
+        if self.uses_task_bridge() || self.daemon().transport_mode().await == TransportMode::Stdio {
             anyhow::bail!("{STDIO_NO_SESSION}");
         }
         let active_session_id = self.active_session_id(&session).await?;
@@ -2169,7 +2182,7 @@ impl SubagentManager {
         // Stdio mode has no session to abort into: the runner sees the flag
         // and kills its pi process. Answer with whatever it had said by then
         // rather than waiting for the kill to land.
-        if self.config.inherit_model || self.portal_config.security.permission_mode != crate::config::PermissionMode::FullAccess || self.daemon().transport_mode().await == TransportMode::Stdio {
+        if self.uses_task_bridge() || self.daemon().transport_mode().await == TransportMode::Stdio {
             session
                 .transcript
                 .append_line(&format!("[cancel] task {task_id} aborted by the being"))

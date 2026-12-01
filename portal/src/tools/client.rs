@@ -2,6 +2,8 @@
 use anyhow::{Context, Result};
 use std::{future::Future, path::PathBuf, pin::Pin};
 
+pub const HOME_WEB_COMMAND: &str = "home-web";
+
 // Reserve only the desktop protocol verbs. Other @ prefixes are shell syntax
 // (cmd's @echo, PowerShell arrays/hashtables), including in client-managed runs.
 pub fn parse_command(command: &str) -> Option<(&str, &str)> {
@@ -11,6 +13,8 @@ pub fn parse_command(command: &str) -> Option<(&str, &str)> {
 }
 
 pub trait ClientHandler: Send + Sync {
+    fn is_desktop(&self) -> bool { false }
+
     fn handle_client_command<'a>(
         &'a self,
         verb: &'a str,
@@ -38,6 +42,8 @@ pub struct DesktopClientHandler {
     pub endpoint: String,
 }
 impl ClientHandler for DesktopClientHandler {
+    fn is_desktop(&self) -> bool { true }
+
     fn handle_client_command<'a>(
         &'a self,
         verb: &'a str,
@@ -67,7 +73,12 @@ impl ClientHandler for DesktopClientHandler {
                 .context("Missing client token")?;
             let response = reqwest::Client::builder()
                 .no_proxy().redirect(reqwest::redirect::Policy::none())
-                .timeout(if verb == "security-approve" || (verb == "work" && args.split_whitespace().next() == Some("add-project")) { deadline.saturating_duration_since(tokio::time::Instant::now()) } else { std::time::Duration::from_secs(10) }).build()?
+                .timeout(match verb {
+                    "security-approve" => deadline.saturating_duration_since(tokio::time::Instant::now()),
+                    "work" if args.split_whitespace().next() == Some("add-project") => deadline.saturating_duration_since(tokio::time::Instant::now()),
+                    HOME_WEB_COMMAND => std::time::Duration::from_secs(40),
+                    _ => std::time::Duration::from_secs(10),
+                }).build()?
                 .post(format!("http://127.0.0.1:{port}/command"))
                 .bearer_auth(token)
                 .json(&serde_json::json!({"verb": verb, "args": args, "sceneId": scene_id, "endpoint": self.endpoint}))
