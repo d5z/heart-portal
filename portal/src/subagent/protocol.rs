@@ -670,6 +670,10 @@ impl StdioResult {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             return;
         };
+        self.fold_event(&v);
+    }
+
+    pub(super) fn fold_event(&mut self, v: &Value) {
         match v.get("type").and_then(|t| t.as_str()).unwrap_or_default() {
             "session" => {
                 self.session_id = v.get("id").and_then(|i| i.as_str()).map(str::to_string);
@@ -716,12 +720,9 @@ impl StdioResult {
         if let Some(reason) = message.get("stopReason").and_then(|r| r.as_str()) {
             self.stop_reason = Some(reason.to_string());
         }
-        if let Some(error) = ["errorMessage", "error_message"]
+        self.error_message = ["errorMessage", "error_message"]
             .iter()
-            .find_map(|k| message.get(*k).and_then(|x| x.as_str()))
-        {
-            self.error_message = Some(error.to_string());
-        }
+            .find_map(|k| message.get(*k).and_then(|x| x.as_str()).map(str::to_owned));
         if count_usage {
             if let Some(usage) = message.get("usage") {
                 self.add_usage(usage);

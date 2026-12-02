@@ -17,6 +17,13 @@ struct SubmittedImage { name: String, media_type: String, data: String }
 
 pub(crate) struct WorkImage { name: String, extension: String, bytes: Vec<u8> }
 
+impl WorkImage {
+    pub(crate) fn submission_identity(&self) -> Value {
+        use sha2::{Digest, Sha256};
+        json!([self.name, self.extension, format!("{:x}", Sha256::digest(&self.bytes))])
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 struct StoredImage { name: String, file: String }
 
@@ -79,7 +86,7 @@ impl SubagentManager {
                 images.push(WorkImage { name, extension: extension.into(), bytes: tokio::fs::read(directory.join(file)).await.context("原始附图无法读取")? });
             }
         }
-        self.continue_work_with_images(id, message, images).await
+        self.continue_task_with_images(id, message, images).await
     }
 
     pub async fn continue_work(self: &Arc<Self>, id: &str, message: &str) -> Result<Value> {

@@ -125,13 +125,8 @@ impl ToolHost {
     /// Enable async callbacks for every manager at once (`--connect` mode).
     /// Replaces the old direct `process_manager.set_callback_config` call.
     ///
-    /// Reconciliation of sub-agent tasks orphaned by a restart is kicked off
-    /// here rather than at construction: before this point there is nowhere to
-    /// deliver the `interrupted` results to.
     pub fn set_callback_config(&self, url: String, token: String, portal_name: String) {
         self.callback.set(url, token, portal_name);
-        let subagent = Arc::clone(&self.subagent);
-        tokio::spawn(async move { subagent.reconcile().await });
     }
 
     pub(crate) async fn deliver_work_result(&self, id: String, mut result: Value) -> Result<()> {
@@ -802,7 +797,15 @@ impl ToolHost {
             "portal_web_fetch" => web::fetch(arguments).await,
             "portal_oauth_authorize" => oauth::authorize(arguments).await,
             name if subagent::is_subagent_tool(name) => {
-                subagent::handle_with_images(&self.subagent, name, arguments, images, defer_callback).await
+                if name == "portal_subagent_spawn" {
+                    if let (Some(scene), Some(fields)) = (scene_id, arguments.as_object_mut()) {
+                        fields.entry("scene_id").or_insert_with(|| Value::String(scene.to_owned()));
+                    } else if self.client_handler.is_desktop() && !arguments.get("scene_id").is_some_and(|id|
+                        id.is_null() || id.as_str().is_some_and(|value| !value.trim().is_empty())) {
+                        return Ok(serde_json::json!({"isError":true,"content":[{"type":"text","text":"任务尚未派发。请用原参数重试，并传入本轮客户端场景提示里的 scene_id。仅在确实没有发起聊天的自动任务中显式传 null。"}]}));
+                    }
+                }
+                subagent::handle_with_images(&self.subagent, name, arguments, images, defer_callback, scene_id).await
             }
             "portal_tools_reload" => self.handle_tools_reload().await,
             "portal_kits_setup" => {

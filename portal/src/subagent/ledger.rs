@@ -56,6 +56,8 @@ pub enum LedgerCallbackState {
     Pending,
     Sent,
     Failed,
+    /// Portal restarted before it could record Heart's acknowledgement.
+    Unconfirmed,
     /// Deliberately not delivered (cancel — mirrors `portal_process kill`).
     Suppressed,
 }
@@ -79,6 +81,7 @@ pub struct TaskRecord {
     pub task_id: String,
     pub parent_task_id: Option<String>,
     pub user_message: Option<String>,
+    pub native_session: bool,
     pub session: String,
     pub brief_head: String,
     pub workdir: String,
@@ -90,6 +93,15 @@ pub struct TaskRecord {
     pub turns: u32,
     pub tokens_total: u64,
     pub error: Option<String>,
+    pub result_head: Option<String>,
+    pub launch: Option<RecordedLaunch>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecordedLaunch {
+    pub request_id: String,
+    pub fingerprint: String,
+    pub receipt: serde_json::Value,
 }
 
 impl TaskRecord {
@@ -307,6 +319,7 @@ impl Ledger {
     }
 
     /// Tasks that were mid-flight when Portal stopped (PRD §7.4 step 1).
+    #[cfg(test)]
     pub fn open_tasks(&self) -> Vec<TaskRecord> {
         self.tasks
             .iter()

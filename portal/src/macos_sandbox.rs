@@ -58,7 +58,7 @@ pub fn shell_command(config: &PortalConfig, source: &str, workdir: &str) -> Resu
         anyhow::ensure!(!metadata.is_file() || metadata.nlink() == 1,
             "Sandbox workspace contains a hardlinked file; remove the alias before running commands");
     }
-    let environment = crate::task_environment::prepare(config)?;
+    let environment = crate::task_environment::prepare(config, &cwd)?;
     let mut policy = POLICY.to_owned();
     let mut command = Command::new("/usr/bin/sandbox-exec");
     let root_text = root.to_str().context("Sandbox workspace must be UTF-8")?;

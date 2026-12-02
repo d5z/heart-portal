@@ -34,7 +34,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
-use tokio::sync::{mpsc, Mutex as AsyncMutex, Semaphore};
+use tokio::sync::{mpsc, watch, Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time;
 use tracing::{debug, info, warn};
 
@@ -43,20 +43,20 @@ use crate::config::{
     SUBAGENT_THINKING_LEVELS,
 };
 use crate::heart_callback::{
-    clamp_str, clamp_str_tail, fit_payload, HeartCallback, CALLBACK_COMMAND_MAX_BYTES,
+    clamp_str, clamp_str_tail, deliver_callback, fit_payload, CallbackConfig, HeartCallback, CALLBACK_COMMAND_MAX_BYTES,
 };
 
-use ledger::{Ledger, LedgerCallbackState, LedgerTaskStatus, TaskRecord};
+use ledger::{Ledger, LedgerCallbackState, LedgerTaskStatus, RecordedLaunch, TaskRecord};
 use pi_client::{PiClient, DEFAULT_REQUEST_TIMEOUT};
 use pi_daemon::{
-    PiDaemon, PiDaemonConfig, Provision, StdioRun, StdioTask, Transport, TransportMode,
+    BuiltinRun, PiDaemon, PiDaemonConfig, Provision, StdioRun, StdioTask, TaskInput, Transport, TransportMode,
     SHUTDOWN_GRACE,
 };
 use protocol::{
     AutonomousConfig, AutonomousStatus, Command, DaemonMessage, PromptComplete, PromptRequest,
     SessionRuntimeConfig, SessionSummary, Usage, CAP_SESSION_INPUT_ADMISSION, LIFECYCLE_RESIDENT,
 };
-use transcript::{Transcript, TranscriptPage};
+use transcript::Transcript;
 
 /// Session key used when the being does not choose one.
 pub const DEFAULT_SESSION_KEY: &str = "default";
@@ -112,7 +112,7 @@ the working directory given in the task. When finished, end your final message \
 with a `## Result` section: what you did, what changed (files), how you verified \
 it, and anything the principal must decide or check. Keep the result under ~2000 \
 words; put long output in files and reference them. Do not start unrelated work. \
-Resolve the uncertainties that can change the result first. Use the current working directory and workspace-relative paths where possible. \
+Read the supplied inputs before computing a result. If a required input is missing, report its path; never substitute sample data. Use the current working directory and workspace-relative paths where possible. \
 After a command or import fails, verify the shell or active interpreter and retry only after correcting the cause. \
 If you cannot finish within budget, stop and report exactly where you are.";
 
@@ -210,6 +210,7 @@ impl TaskStatus {
 pub enum CallbackState {
     Pending,
     Sent,
+    Failed,
     Suppressed,
 }
 
@@ -218,6 +219,7 @@ impl CallbackState {
         match self {
             CallbackState::Pending => "pending",
             CallbackState::Sent => "sent",
+            CallbackState::Failed => "failed",
             CallbackState::Suppressed => "suppressed",
         }
     }
@@ -237,6 +239,7 @@ struct TaskInner {
 pub struct TaskState {
     pub task_id: String,
     pub session_key: String,
+    runtime_session_key: String,
     pub brief: String,
     pub workdir: PathBuf,
     pub scene_id: Option<String>,
@@ -245,12 +248,50 @@ pub struct TaskState {
     /// Set before `abort` is sent; suppresses the callback exactly like
     /// `ManagedProcess.killed` does for `portal_process kill`.
     cancelled: AtomicBool,
+    cancel_signal: Notify,
+    input: Option<mpsc::Sender<TaskInput>>,
+    builtin_session_file: Option<PathBuf>,
+    transcript: Option<Transcript>,
     inner: AsyncMutex<TaskInner>,
 }
 
 impl TaskState {
+    fn transcript<'a>(&'a self, session: &'a SessionState) -> &'a Transcript {
+        self.transcript.as_ref().unwrap_or(&session.transcript)
+    }
+
+    async fn record_stdio_progress(&self, event: &Value, result: &protocol::StdioResult, streamed_text: &mut String) {
+        let kind = event["type"].as_str();
+        let tool = if kind == Some("tool_execution_start") { event["toolName"].as_str() } else { None };
+        if kind == Some("message_start") && event["message"]["role"] == "assistant" {
+            streamed_text.clear();
+        }
+        let text = match kind {
+            Some("message_update") if event["assistantMessageEvent"]["type"] == "text_delta" => {
+                event["assistantMessageEvent"]["delta"].as_str().map(|delta| {
+                    streamed_text.push_str(delta);
+                    *streamed_text = clamp_str_tail(streamed_text, PARTIAL_RESULT_BYTES);
+                    streamed_text.clone()
+                })
+            }
+            Some("message_end") => protocol::assistant_text(&event["message"]).map(|text| clamp_str_tail(&text, PARTIAL_RESULT_BYTES)),
+            _ => None,
+        };
+        if text.is_none() && tool.is_none() && !matches!(kind, Some("message_end" | "turn_end")) { return; }
+        let mut inner = self.inner.lock().await;
+        if let Some(tool) = tool { inner.last_tool = Some(tool.to_owned()); }
+        if let Some(text) = text { inner.result_text = Some(text); }
+        inner.turns = result.turns;
+        inner.usage = result.usage;
+    }
+
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst)
+    }
+
+    async fn wait_for_stop(&self) {
+        let notified = self.cancel_signal.notified();
+        if !self.is_cancelled() { notified.await; }
     }
 
     async fn status(&self) -> TaskStatus {
@@ -282,6 +323,7 @@ struct SessionInner {
 
 pub struct SessionState {
     pub key: String,
+    label: String,
     /// Fixed at first create: pi sessions carry their cwd in the header, so a
     /// later task with a different workdir would silently escape it.
     pub cwd: PathBuf,
@@ -322,7 +364,7 @@ impl SpawnReceipt {
             "session_file": self.session_file,
             "workdir": self.workdir.display().to_string(),
             "budget": self.budget.to_json(),
-            "note": "The result will arrive in your inbox as a callback, not as this tool result.",
+            "note": "For background work, completion arrives in your inbox. For a dependent next step, call portal_subagent_wait. In Being act use task_ids=id1,id2 timeout_ms=15000.",
         })
     }
 }
@@ -452,7 +494,9 @@ pub struct SubagentManager {
     config: SubagentConfig,
     /// The live `[subagent.model]`. Read through [`Self::model`].
     model: StdMutex<SubagentModelConfig>,
+    pi_install: AsyncMutex<()>,
     inherited_spawn: AsyncMutex<()>,
+    keyed_spawn: AsyncMutex<()>,
     /// Where `[subagent.model]` is written back; `None` when Portal started
     /// from in-memory defaults.
     config_path: Option<PathBuf>,
@@ -467,6 +511,7 @@ pub struct SubagentManager {
     sessions: AsyncMutex<HashMap<String, Arc<SessionState>>>,
     tasks: AsyncMutex<HashMap<String, Arc<TaskState>>>,
     ledger: AsyncMutex<Ledger>,
+    task_finished: watch::Sender<()>,
     callback: HeartCallback,
     running: Arc<Semaphore>,
     /// One event pump per client generation.
@@ -549,10 +594,13 @@ impl SubagentManager {
             workspace_root: config.security.workspace_root.clone(),
             command: StdMutex::new(command),
             daemon: StdMutex::new(daemon),
+            pi_install: AsyncMutex::new(()),
             inherited_spawn: AsyncMutex::new(()),
+            keyed_spawn: AsyncMutex::new(()),
             sessions: AsyncMutex::new(HashMap::new()),
             tasks: AsyncMutex::new(HashMap::new()),
             ledger: AsyncMutex::new(ledger),
+            task_finished: watch::channel(()).0,
             callback,
             running: Arc::new(Semaphore::new(max_concurrent)),
             pump_generation: AsyncMutex::new(None),
@@ -568,6 +616,7 @@ impl SubagentManager {
     /// Optional installation runs after Portal becomes locally ready.
     pub async fn initialize(self: &Arc<Self>) {
         if !self.config.enabled || self.config.command.is_some() || !self.config.auto_install { return; }
+        let _install = self.pi_install.lock().await;
         let Some(root) = pi_daemon::bundled_pi_root() else {
             return;
         };
@@ -632,6 +681,7 @@ impl SubagentManager {
             anyhow::bail!("the sub-agent is disabled in configuration ([subagent].enabled)");
         }
         if !self.pi_installed() {
+            crate::task_environment::bundled_runtime()?;
             anyhow::bail!(
                 "no pi binary found: run portal_subagent_setup to install it, put pi on \
                  PATH, or set [subagent].command in portal.toml"
@@ -647,6 +697,7 @@ impl SubagentManager {
     /// `[subagent].command` names a binary that does not exist — that is a
     /// configuration to fix, not something to paper over.
     pub async fn ensure_pi_installed(self: &Arc<Self>) -> Result<bool> {
+        let _install = self.pi_install.lock().await;
         if self.pi_installed() {
             return Ok(false);
         }
@@ -1087,11 +1138,55 @@ impl SubagentManager {
         self.spawn_work(req, None, Vec::new(), false).await
     }
 
-    pub(crate) async fn spawn_with_images(self: &Arc<Self>, req: SpawnRequest, images: Vec<work::WorkImage>, defer_callback: bool) -> Result<SpawnReceipt> {
-        self.spawn_work(req, None, images, defer_callback).await
+    pub(crate) async fn spawn_with_images(self: &Arc<Self>, req: SpawnRequest, images: Vec<work::WorkImage>, defer_callback: bool, launch: Option<(String, String)>) -> Result<Value> {
+        let Some((request_id, fingerprint)) = launch else {
+            return self.spawn_work(req, None, images, defer_callback).await.map(|receipt| receipt.to_json());
+        };
+        let manager = Arc::clone(self);
+        // Once admitted, finish registration even if the caller loses its reply.
+        tokio::spawn(async move {
+            let _guard = manager.keyed_spawn.lock().await;
+            {
+                let ledger = manager.ledger.lock().await;
+                if let Some((task, launch)) = ledger.tasks.iter().filter(|task| task.scene_id == req.scene_id)
+                    .filter_map(|task| task.launch.as_ref().map(|launch| (task, launch)))
+                    .find(|(_, launch)| launch.request_id == request_id)
+                {
+                    anyhow::ensure!(launch.fingerprint == fingerprint, "同一聊天中的 request_id 已用于不同的任务参数");
+                    let mut receipt = launch.receipt.clone();
+                    receipt["status"] = json!(task.status());
+                    receipt["replayed"] = json!(true);
+                    receipt["note"] = json!("This request was already accepted. Use this task_id to check its status or read its result.");
+                    return Ok(receipt);
+                }
+            }
+            manager.spawn_run(req, None, images, defer_callback, false, Some((request_id, fingerprint)))
+                .await.map(|receipt| receipt.to_json())
+        }).await.context("Could not register the subagent launch")?
     }
 
-    async fn spawn_work(self: &Arc<Self>, mut req: SpawnRequest, continuation: Option<(&TaskRecord, &str)>, images: Vec<work::WorkImage>, defer_callback: bool) -> Result<SpawnReceipt> {
+    async fn spawn_work(self: &Arc<Self>, req: SpawnRequest, continuation: Option<(&TaskRecord, &str)>, images: Vec<work::WorkImage>, defer_callback: bool) -> Result<SpawnReceipt> {
+        self.spawn_run(req, continuation, images, defer_callback, false, None).await
+    }
+
+    pub(crate) async fn continue_task_with_images(self: &Arc<Self>, id: &str, message: &str, images: Vec<work::WorkImage>) -> Result<Value> {
+        anyhow::ensure!(!message.trim().is_empty() && message.len() <= 16_000, "请输入 1–16000 字节的消息");
+        let parent = self.ledger.lock().await.task(id).context("任务不存在或已过期")?.clone();
+        let builtin = self.uses_task_bridge() && self.daemon().has_builtin_runner();
+        if builtin
+            && (parent.native_session || parent.parent_task_id.is_none())
+            && self.builtin_session_path(&parent.session, Path::new(&parent.workdir), parent.scene_id.as_deref()).is_some_and(|file| file.is_file())
+        {
+            let receipt = self.spawn_run(SpawnRequest {
+                brief: message.to_owned(), session: parent.session.clone(), workdir: Some(parent.workdir.clone()),
+                scene_id: parent.scene_id.clone(), budget: self.default_budget(), model: None, thinking: None,
+            }, Some((&parent, message)), images, false, true, None).await?;
+            return Ok(receipt.to_json());
+        }
+        self.continue_work_with_images(id, message, images).await
+    }
+
+    async fn spawn_run(self: &Arc<Self>, mut req: SpawnRequest, continuation: Option<(&TaskRecord, &str)>, images: Vec<work::WorkImage>, defer_callback: bool, resume_native: bool, launch: Option<(String, String)>) -> Result<SpawnReceipt> {
         if let Some(thinking) = req.thinking.as_mut() {
             *thinking = thinking.to_ascii_lowercase();
         }
@@ -1129,18 +1224,43 @@ impl SubagentManager {
             anyhow::ensure!(SUBAGENT_THINKING_LEVELS.contains(&thinking.to_ascii_lowercase().as_str()),
                 "unknown thinking level '{thinking}'; one of: {}", SUBAGENT_THINKING_LEVELS.join(", "));
         }
-        let key = normalize_session_key(&req.session)?;
+        req.session = normalize_session_key(&req.session)?;
+        let task_id = format!("sub_{}", uuid::Uuid::new_v4());
+        let builtin = self.uses_task_bridge() && self.daemon().has_builtin_runner();
+        if builtin && req.session == DEFAULT_SESSION_KEY && continuation.is_none() {
+            req.session = task_id.clone();
+        }
         let workdir = self.resolve_workdir(req.workdir.as_deref()).await?;
 
+        let key = &req.session;
+        // Pi files already belong to a scene. Scope the busy slot and cwd binding
+        // the same way, including before Pi has created its session file.
+        let runtime_key = match (builtin, req.scene_id.as_deref()) {
+            (true, Some(scene)) => format!("{scene}/{key}"),
+            _ => key.clone(),
+        };
         // Serialize spawns per session key for the whole check-and-set window.
-        let _spawn_guard = self.begin_spawn(&key)?;
+        let _spawn_guard = self.begin_spawn(&runtime_key)?;
+
+        let builtin_session_file = if builtin && (continuation.is_none() || resume_native) {
+            self.builtin_session_path(key, &workdir, req.scene_id.as_deref())
+        } else { None };
+        if let Some((parent, _)) = continuation.filter(|_| resume_native) {
+            anyhow::ensure!(builtin_session_file.as_ref().is_some_and(|file| file.is_file()), "原任务的 Pi 会话已不可用");
+            let ledger = self.ledger.lock().await;
+            let latest = ledger.tasks.iter().rev().find(|task| task.session == *key && task.scene_id == parent.scene_id
+                && task.workdir == parent.workdir && (task.native_session || task.parent_task_id.is_none()))
+                .context("原任务的 Pi 会话已不可用")?;
+            anyhow::ensure!(latest.task_id == parent.task_id, "该会话已有更新的任务，请从 {} 继续", latest.task_id);
+            anyhow::ensure!(!latest.status().is_open(), "任务仍在执行，请等待完成后继续对话");
+        }
 
         // Capacity before anything is started, so a refusal costs nothing.
         let permit = Arc::clone(&self.running)
             .try_acquire_owned()
             .map_err(|_| {
                 anyhow::anyhow!(
-                    "{}/{} sub-agent tasks already running; wait for one to finish",
+                    "{}/{} sub-agent tasks already running; use portal_subagent_wait on your running task IDs before retrying",
                     self.config.max_concurrent,
                     self.config.max_concurrent
                 )
@@ -1151,12 +1271,11 @@ impl SubagentManager {
         anyhow::ensure!(req.budget.max_tokens == 0 || req.budget.count_cache_read || matches!(&transport, Transport::Stdio),
             "budget.count_cache_read=false requires the stdio subagent transport");
         let (session, resumed) = self
-            .ensure_session(&transport, &key, &workdir, &req)
+            .ensure_session(&transport, &runtime_key, &workdir, &req)
             .await?;
 
         // Claim the session under one lock hold: checking `busy_task` and then
         // setting it in two steps would let two parallel spawns both pass.
-        let task_id = format!("sub_{}", uuid::Uuid::new_v4());
         let (active_session_id, session_file, image_paths, attachments) = {
             let mut inner = session.inner.lock().await;
             if let Some(running) = inner.busy_task.as_deref() {
@@ -1176,17 +1295,27 @@ impl SubagentManager {
             (active_session_id, inner.session_file.clone(), image_paths, attachments)
         };
 
+        let (input, input_rx) = if builtin {
+            let (sender, receiver) = mpsc::channel(8);
+            (Some(sender), Some(receiver))
+        } else { (None, None) };
+        let resumed = resumed || builtin_session_file.as_ref().is_some_and(|path| path.is_file());
+        let session_file = builtin_session_file.as_ref().map(|path| path.display().to_string()).or(session_file);
+        let receipt = SpawnReceipt {
+            task_id: task_id.clone(), session: key.clone(), status: TaskStatus::Running,
+            resumed, session_file, workdir: workdir.clone(), budget: req.budget,
+        };
         let task = self
-            .register_task(task_id, &key, &brief, &workdir, &req, defer_callback)
+            .register_task(task_id, &runtime_key, &brief, &workdir, &req, defer_callback, input, builtin_session_file)
             .await;
         let mut started = json!({"kind":"started", "input":brief});
         if !attachments.is_null() { started["attachments"] = attachments; }
         activity::append(&self.config.resolved_state_dir().join(format!("task-{}.jsonl", task.task_id)), started);
-        {
+        let registered = {
             let mut ledger = self.ledger.lock().await;
             ledger.start_task(
                 &task.task_id,
-                &key,
+                key,
                 &brief,
                 &workdir.display().to_string(),
                 req.scene_id.as_deref(),
@@ -1194,18 +1323,34 @@ impl SubagentManager {
             if defer_callback {
                 ledger.set_callback_state(&task.task_id, LedgerCallbackState::Suppressed);
             }
+            let record = ledger.tasks.last_mut().expect("task was just inserted");
+            record.native_session = task.builtin_session_file.is_some();
+            record.launch = launch.map(|(request_id, fingerprint)| RecordedLaunch { request_id, fingerprint, receipt: receipt.to_json() });
+            let keyed = record.launch.is_some();
             if let Some((parent, message)) = continuation {
-                let record = ledger.tasks.last_mut().expect("task was just inserted");
                 record.parent_task_id = Some(parent.task_id.clone());
                 record.user_message = Some(message.to_string());
                 record.brief_head = parent.brief_head.clone();
             }
-            ledger.touch_session(&key);
-            ledger.save_lossy();
+            ledger.touch_session(&runtime_key);
+            if keyed {
+                let saved = ledger.save();
+                if saved.is_err() { ledger.tasks.pop(); }
+                saved
+            } else {
+                ledger.save_lossy();
+                Ok(())
+            }
+        };
+        if let Err(error) = registered {
+            self.tasks.lock().await.remove(&task.task_id);
+            let mut state = session.inner.lock().await;
+            state.busy_task = None;
+            state.tasks_total -= 1;
+            return Err(error.context("Could not save request_id before starting the subagent"));
         }
 
-        session
-            .transcript
+        task.transcript(&session)
             .append_line(&format!("[start] task {} — {}", task.task_id, head(&brief, 120)))
             .await;
 
@@ -1224,20 +1369,13 @@ impl SubagentManager {
                     message,
                     choice,
                     image_paths,
+                    input_rx,
+                    permit,
                 )
                 .await;
-            drop(permit);
         });
 
-        Ok(SpawnReceipt {
-            task_id: task.task_id.clone(),
-            session: key,
-            status: TaskStatus::Running,
-            resumed,
-            session_file,
-            workdir,
-            budget: req.budget,
-        })
+        Ok(receipt)
     }
 
     /// Claim `key` for one spawn attempt, or refuse if another is already in
@@ -1267,16 +1405,26 @@ impl SubagentManager {
         workdir: &Path,
         req: &SpawnRequest,
         defer_callback: bool,
+        input: Option<mpsc::Sender<TaskInput>>,
+        builtin_session_file: Option<PathBuf>,
     ) -> Arc<TaskState> {
+        let transcript = input.as_ref().map(|_| Transcript::for_task(
+            self.config.resolved_state_dir().join(format!("task-{task_id}.log")),
+        ));
         let task = Arc::new(TaskState {
             task_id,
-            session_key: key.to_string(),
+            session_key: req.session.clone(),
+            runtime_session_key: key.to_owned(),
             brief: brief.to_string(),
             workdir: workdir.to_path_buf(),
             scene_id: req.scene_id.clone(),
             budget: req.budget,
             started_at: time::Instant::now(),
             cancelled: AtomicBool::new(false),
+            cancel_signal: Notify::new(),
+            input,
+            builtin_session_file,
+            transcript,
             inner: AsyncMutex::new(TaskInner {
                 status: TaskStatus::Running,
                 ended_at: None,
@@ -1308,6 +1456,7 @@ impl SubagentManager {
             // A session's cwd is fixed at create; refusing here is the only way
             // to keep the resumed harness honest about where it works.
             if session.cwd != workdir {
+                let key = &session.label;
                 anyhow::bail!(
                     "session '{key}' works in {}; use a different session key or reset it \
                      instead of changing workdir to {}",
@@ -1327,6 +1476,7 @@ impl SubagentManager {
                 return Ok((session, matches!(transport, Transport::Daemon(_))));
             }
             if let Some(task_id) = busy_task {
+                let key = &session.label;
                 anyhow::bail!(
                     "session '{key}' is busy with task {task_id}; wait for it to finish \
                      or use a different session key"
@@ -1341,6 +1491,7 @@ impl SubagentManager {
 
         let session = Arc::new(SessionState {
             key: key.to_string(),
+            label: req.session.clone(),
             cwd: workdir.to_path_buf(),
             transcript: Transcript::new(),
             inner: AsyncMutex::new(SessionInner {
@@ -1562,13 +1713,15 @@ impl SubagentManager {
         message: String,
         choice: ModelChoice,
         image_paths: Vec<PathBuf>,
+        input: Option<mpsc::Receiver<TaskInput>>,
+        permit: OwnedSemaphorePermit,
     ) {
         match transport {
             Transport::Daemon(client) => {
-                self.run_task_daemon(client, session, task, active_session_id, message)
+                self.run_task_daemon(client, session, task, active_session_id, message, permit)
                     .await
             }
-            Transport::Stdio => self.run_task_stdio(session, task, message, choice, image_paths).await,
+            Transport::Stdio => self.run_task_stdio(session, task, message, choice, image_paths, input, permit).await,
         }
     }
 
@@ -1583,14 +1736,16 @@ impl SubagentManager {
         message: String,
         choice: ModelChoice,
         image_paths: Vec<PathBuf>,
+        input: Option<mpsc::Receiver<TaskInput>>,
+        permit: OwnedSemaphorePermit,
     ) {
         // Rendered progress lines, drained into the session transcript so
         // `portal_subagent_log` keeps working without an event pump.
         let (lines_tx, mut lines_rx) = mpsc::unbounded_channel::<String>();
-        let pump_session = Arc::clone(&session);
+        let transcript = task.transcript(&session).clone();
         let pump = tokio::spawn(async move {
             while let Some(line) = lines_rx.recv().await {
-                pump_session.transcript.append_line(&line).await;
+                transcript.append_line(&line).await;
             }
         });
 
@@ -1617,18 +1772,29 @@ impl SubagentManager {
         let handler = self.approval_handler.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let scene = task.scene_id.clone();
         let task_id = task.task_id.clone();
+        let research_id = self.session_scope(&task.session_key, &task.workdir, scene.as_deref());
+        let builtin = input.map(|input| BuiltinRun { task: task.clone(), input, session_file: task.builtin_session_file.clone() });
         let uses_task_bridge = self.uses_task_bridge();
+        let starting_task = task.clone();
         let mut handle = tokio::spawn(async move {
+            anyhow::ensure!(!starting_task.is_cancelled(), "The subagent was cancelled before startup");
             if !uses_task_bridge {
-                return daemon.run_stdio_task_with_bridge(spec, None, &image_paths).await;
+                return daemon.run_stdio_task_with_bridge(spec, None, &image_paths, None).await;
             }
-            let bridge = tool_bridge::ToolBridge::start(config, handler, scene, task_id, daemon.agent_dir().join("portal-tools")).await?;
+            let bridge = tokio::select! {
+                biased;
+                _ = starting_task.wait_for_stop() => anyhow::bail!("The subagent was cancelled before startup"),
+                bridge = tool_bridge::ToolBridge::start(
+                    config, handler, scene, task_id, daemon.agent_dir().join("portal-tools"), research_id,
+                ) => bridge?,
+            };
+            anyhow::ensure!(!starting_task.is_cancelled(), "The subagent was cancelled before startup");
             if let Some(prompt) = bridge.web_prompt.as_deref() {
                 let system_prompt = spec.append_system_prompt.get_or_insert_with(String::new);
                 system_prompt.push_str("\n\n");
                 system_prompt.push_str(prompt);
             }
-            daemon.run_stdio_task_with_bridge(spec, Some(&bridge), &image_paths).await
+            daemon.run_stdio_task_with_bridge(spec, Some(&bridge), &image_paths, builtin).await
         });
 
         // There is no socket to abort over: cancelling a stdio task means
@@ -1642,6 +1808,12 @@ impl SubagentManager {
                 }
                 _ = time::sleep(STDIO_CANCEL_POLL) => {
                     if task.is_cancelled() || self.shutting_down.load(Ordering::SeqCst) {
+                        if task.input.is_some() {
+                            task.cancel_signal.notify_one();
+                            if let Ok(joined) = time::timeout(Duration::from_secs(2), &mut handle).await {
+                                break joined.map_err(|e| anyhow::anyhow!("the pi task panicked: {e}")).and_then(|inner| inner);
+                            }
+                        }
                         handle.abort();
                         let _ = handle.await;
                         break Err(anyhow::anyhow!("the pi task was stopped before it finished"));
@@ -1653,7 +1825,14 @@ impl SubagentManager {
         let _ = time::timeout(SHUTDOWN_GRACE, pump).await;
 
         let (status, outcome) = match run {
-            Ok(run) => self.stdio_outcome(&task, run).await,
+            Ok(run) => {
+                let (status, mut outcome) = self.stdio_outcome(&task, run).await;
+                if self.shutting_down.load(Ordering::SeqCst) && !task.is_cancelled() && status == TaskStatus::Failed {
+                    outcome.error = None;
+                    outcome.status_override = None;
+                    (TaskStatus::Interrupted, outcome)
+                } else { (status, outcome) }
+            }
             Err(e) => {
                 let cancelled = task.is_cancelled();
                 let interrupted = self.shutting_down.load(Ordering::SeqCst);
@@ -1664,7 +1843,7 @@ impl SubagentManager {
                         } else {
                             TaskStatus::Interrupted
                         },
-                        TaskOutcome::default(),
+                        TaskOutcome { text: task.inner.lock().await.result_text.clone(), ..Default::default() },
                     )
                 } else {
                     (
@@ -1678,7 +1857,7 @@ impl SubagentManager {
             }
         };
 
-        self.finalize(&session, &task, status, outcome).await;
+        self.finalize(&session, &task, status, outcome, permit).await;
     }
 
     /// Classify a finished stdio run the way the daemon path classifies a
@@ -1688,7 +1867,10 @@ impl SubagentManager {
         let outcome = TaskOutcome {
             status_override: error.is_some().then_some("failed"),
             budget_limit: run.budget_limit,
-            text: run.result.last_assistant_text.clone(),
+            text: match run.result.last_assistant_text.clone() {
+                Some(text) => Some(text),
+                None => task.inner.lock().await.result_text.clone(),
+            },
             error,
             usage: run.result.usage,
             turns: run.result.turns,
@@ -1721,6 +1903,7 @@ impl SubagentManager {
         task: Arc<TaskState>,
         active_session_id: String,
         message: String,
+        permit: OwnedSemaphorePermit,
     ) {
         let timeout = Duration::from_secs(task.budget.timeout_secs) + PROMPT_TIMEOUT_SLACK;
         // Pi's legacy `get_session_stats` is cumulative for the whole session;
@@ -1791,7 +1974,7 @@ impl SubagentManager {
             }
         };
 
-        self.finalize(&session, &task, status, outcome).await;
+        self.finalize(&session, &task, status, outcome, permit).await;
     }
 
     /// Pull the result body and accounting. `value` is the `prompt_and_wait`
@@ -1941,66 +2124,25 @@ impl SubagentManager {
     /// Record the outcome, free the session, and wake the being — unless the
     /// task was cancelled, which is deliberate and stays silent.
     async fn finalize(
-        &self,
+        self: &Arc<Self>,
         session: &Arc<SessionState>,
         task: &Arc<TaskState>,
         status: TaskStatus,
         outcome: TaskOutcome,
+        permit: OwnedSemaphorePermit,
     ) {
+        let mut inner = task.inner.lock().await;
         let cancelled = task.is_cancelled();
         let status = if cancelled { TaskStatus::Cancelled } else { status };
+        let ended = time::Instant::now();
+        let elapsed = ended.saturating_duration_since(task.started_at).as_secs();
+        let turns = inner.turns.max(outcome.turns);
+        let usage = outcome.usage;
+        let suppress_callback = cancelled || inner.callback == CallbackState::Suppressed;
 
-        let (elapsed, suppress_callback);
-        {
-            let mut inner = task.inner.lock().await;
-            inner.status = status;
-            inner.ended_at = Some(time::Instant::now());
-            inner.result_text = outcome.text.clone();
-            inner.error = outcome.error.clone();
-            inner.usage = outcome.usage;
-            if outcome.turns > inner.turns {
-                inner.turns = outcome.turns;
-            }
-            suppress_callback = cancelled || inner.callback == CallbackState::Suppressed;
-            inner.callback = if suppress_callback {
-                CallbackState::Suppressed
-            } else {
-                CallbackState::Pending
-            };
-            elapsed = inner
-                .ended_at
-                .unwrap_or_else(time::Instant::now)
-                .saturating_duration_since(task.started_at)
-                .as_secs();
-        }
-
-        {
-            let mut inner = session.inner.lock().await;
-            if inner.busy_task.as_deref() == Some(task.task_id.as_str()) {
-                inner.busy_task = None;
-            }
-            inner.last_used = time::Instant::now();
-        }
-
-        let (turns, usage) = {
-            let inner = task.inner.lock().await;
-            (inner.turns, inner.usage)
-        };
-
-        {
-            let mut ledger = self.ledger.lock().await;
-            ledger.finish_task(
-                &task.task_id,
-                status.to_ledger(),
-                turns,
-                usage.total,
-                outcome.error.as_deref(),
-            );
-            if suppress_callback {
-                ledger.set_callback_state(&task.task_id, LedgerCallbackState::Suppressed);
-            }
-            ledger.prune();
-            ledger.save_lossy();
+        let path = self.config.resolved_state_dir().join(format!("task-{}.result", task.task_id));
+        if let Err(error) = transcript::save_task_text(&path, outcome.text.as_deref().unwrap_or_default()).await {
+            warn!(task_id = %task.task_id, %error, "Could not save the subagent result");
         }
 
         activity::append(&self.config.resolved_state_dir().join(format!("task-{}.jsonl", task.task_id)),
@@ -2018,8 +2160,7 @@ impl SubagentManager {
                 "turns": turns,
                 "error": outcome.error.clone(),
             }));
-        session
-            .transcript
+        task.transcript(session)
             .append_line(&format!(
                 "[end] task {} → {} ({}s, {} turns, {} tok)",
                 task.task_id,
@@ -2030,32 +2171,93 @@ impl SubagentManager {
             ))
             .await;
 
-        if suppress_callback {
-            debug!(task_id = %task.task_id, "Subagent callback suppressed");
-            return;
+        {
+            let mut session = session.inner.lock().await;
+            if session.busy_task.as_deref() == Some(task.task_id.as_str()) {
+                session.busy_task = None;
+            }
+            session.last_used = ended;
         }
+        drop(permit);
+        inner.status = status;
+        inner.ended_at = Some(ended);
+        inner.result_text = outcome.text.clone();
+        inner.error = outcome.error.clone();
+        inner.usage = usage;
+        inner.turns = turns;
+        inner.callback = if suppress_callback { CallbackState::Suppressed } else { CallbackState::Pending };
 
-        let Some(portal_name) = self.callback.portal_name() else {
-            debug!(
-                "no callback configured; task {} finished {} silently",
-                task.task_id,
-                status.as_str()
-            );
-            return;
-        };
+        let delivery = if let Some(callback) = self.callback.config().filter(|_| !suppress_callback) {
+            let session_file = if let Some(path) = &task.builtin_session_file {
+                Some(path.display().to_string())
+            } else { session.inner.lock().await.session_file.clone() };
+            let payload = self.build_payload(task, status, &outcome, elapsed, turns, session_file, &callback.portal_name).await;
+            self.save_pending_callback(&callback, &task.task_id, &payload).await;
+            Some((callback, payload))
+        } else { None };
 
-        let session_file = session.inner.lock().await.session_file.clone();
-        let payload = self
-            .build_payload(task, status, &outcome, elapsed, turns, session_file, &portal_name)
-            .await;
+        // Publish completion after saving the result and releasing the session
+        // and capacity, so a caller that wakes can immediately continue.
         {
             let mut ledger = self.ledger.lock().await;
-            ledger.set_callback_state(&task.task_id, LedgerCallbackState::Sent);
+            ledger.finish_task(
+                &task.task_id,
+                status.to_ledger(),
+                turns,
+                usage.total,
+                outcome.error.as_deref(),
+            );
+            if let Some(record) = ledger.tasks.iter_mut().find(|record| record.task_id == task.task_id) {
+                record.result_head = outcome.text.as_deref().map(|text| clamp_str(text, RESULT_HEAD_BYTES));
+            }
+            if suppress_callback {
+                ledger.set_callback_state(&task.task_id, LedgerCallbackState::Suppressed);
+            }
+            ledger.prune();
             ledger.save_lossy();
         }
-        task.inner.lock().await.callback = CallbackState::Sent;
-        self.callback
-            .deliver_detached(task.task_id.clone(), payload);
+        drop(inner);
+        self.task_finished.send_replace(());
+
+        if let Some((callback, payload)) = delivery {
+            self.deliver_result(callback, task.task_id.clone(), payload);
+        }
+    }
+
+    async fn save_pending_callback(&self, callback: &CallbackConfig, task_id: &str, payload: &Value) {
+        let path = self.config.resolved_state_dir().join(format!("task-{task_id}.callback"));
+        // Bind the outbox to its original Heart. Credentials stay in the live configuration.
+        let entry = json!({"destination":callback.url,"payload":payload});
+        if let Err(error) = transcript::save_task_text(&path, &entry.to_string()).await {
+            warn!(%task_id, %error, "Could not persist pending callback");
+        }
+    }
+
+    fn deliver_result(self: &Arc<Self>, callback: CallbackConfig, task_id: String, payload: Value) {
+        let manager = Arc::clone(self);
+        tokio::spawn(async move {
+            let delivered = deliver_callback(callback, task_id.clone(), payload).await;
+            let saved = {
+                let mut ledger = manager.ledger.lock().await;
+                let state = if delivered { LedgerCallbackState::Sent } else { LedgerCallbackState::Failed };
+                ledger.set_callback_state(&task_id, state);
+                ledger.save()
+            };
+            let task = manager.tasks.lock().await.get(&task_id).cloned();
+            if let Some(task) = task {
+                task.inner.lock().await.callback = if delivered { CallbackState::Sent } else { CallbackState::Failed };
+            }
+            match saved {
+                Ok(()) => {
+                    let path = manager.config.resolved_state_dir().join(format!("task-{task_id}.callback"));
+                    if let Err(error) = tokio::fs::remove_file(path).await {
+                        if error.kind() != std::io::ErrorKind::NotFound { warn!(%task_id, %error, "Could not remove settled callback"); }
+                    }
+                }
+                Err(error) => warn!(%task_id, %error, "Could not persist callback state; keeping outbox"),
+            }
+
+        });
     }
 
     /// The envelope Heart already understands (`source:"portal"`), with
@@ -2072,23 +2274,26 @@ impl SubagentManager {
         session_file: Option<String>,
         portal_name: &str,
     ) -> Value {
-        let full = outcome.text.clone().unwrap_or_default();
+        let full = outcome.text.as_deref().unwrap_or_default();
         let usage = outcome.usage;
         let brief = clamp_str(&task.brief, CALLBACK_COMMAND_MAX_BYTES);
 
+        let mut summary = format!("portal_subagent completed: '{}' ({}, {} turns, {} tok)",
+            head(&task.brief, 120), status.as_str(), turns, usage.total);
+        if let Some(scene) = task.scene_id.as_deref() {
+            summary.push_str(&format!("\nOriginating chat: {scene}. Return the outcome to this chat if it has not already been reported."));
+        }
+        let preview = outcome.error.as_deref().unwrap_or(full);
+        if !preview.is_empty() { summary.push_str(&format!("\nResult: {}", clamp_str_tail(preview, 1024))); }
+
         fit_payload(|max_output| {
-            let result = clamp_str_tail(&full, max_output);
-            let truncated = result.len() < full.len();
+            let result = clamp_str_tail(full, max_output);
+            let truncated = full.len() > max_output;
             json!({
                 "source": "portal",
                 "task_id": task.task_id,
-                "summary": format!(
-                    "portal_subagent completed: '{}' ({}, {} turns, {} tok)",
-                    head(&task.brief, 120),
-                    status.as_str(),
-                    turns,
-                    usage.total
-                ),
+                "scene_id": task.scene_id,
+                "summary": summary,
                 "result": {
                     "kind": "subagent",
                     "task_id": task.task_id,
@@ -2096,7 +2301,7 @@ impl SubagentManager {
                     "status": status.as_str(),
                     "result": result,
                     "truncated": truncated,
-                    "error": outcome.error,
+                    "error": outcome.error.as_deref().map(|error| clamp_str(error, CALLBACK_COMMAND_MAX_BYTES)),
                     "brief": brief,
                     "workdir": task.workdir.display().to_string(),
                     "elapsed_secs": elapsed_secs,
@@ -2129,6 +2334,7 @@ impl SubagentManager {
         if message.is_empty() {
             anyhow::bail!("message is empty");
         }
+        anyhow::ensure!(message.len() <= MAX_BRIEF_BYTES, "message is too long");
         let (task, session) = self.task_and_session(task_id).await?;
         if task.status().await.is_finished() {
             anyhow::bail!(
@@ -2136,29 +2342,31 @@ impl SubagentManager {
                 task.status().await.as_str()
             );
         }
-        if self.uses_task_bridge() || self.daemon().transport_mode().await == TransportMode::Stdio {
-            anyhow::bail!("{STDIO_NO_SESSION}");
-        }
-        let active_session_id = self.active_session_id(&session).await?;
-        let client = self.client().await?;
-
-        let cmd = if follow_up {
-            Command::FollowUp {
-                active_session_id,
-                message: message.to_string(),
-            }
+        let kind = if follow_up { "follow_up" } else { "steer" };
+        if let Some(input) = &task.input {
+            let (answer, confirmed) = tokio::sync::oneshot::channel();
+            input.try_send(TaskInput { kind, message: message.to_owned(), answer })
+                .map_err(|_| anyhow::anyhow!("The subagent cannot accept another instruction right now"))?;
+            time::timeout(Duration::from_secs(5), confirmed).await
+                .context("The subagent did not confirm the instruction")?
+                .context("The subagent ended before confirming the instruction")?
+                .map_err(anyhow::Error::msg)?;
         } else {
-            Command::Steer {
-                active_session_id,
-                message: message.to_string(),
+            if self.uses_task_bridge() || self.daemon().transport_mode().await == TransportMode::Stdio {
+                anyhow::bail!("{STDIO_NO_SESSION}");
             }
-        };
-        client.request(cmd, DEFAULT_REQUEST_TIMEOUT).await?;
-        session
-            .transcript
+            let active_session_id = self.active_session_id(&session).await?;
+            let cmd = if follow_up {
+                Command::FollowUp { active_session_id, message: message.to_owned() }
+            } else {
+                Command::Steer { active_session_id, message: message.to_owned() }
+            };
+            self.client().await?.request(cmd, DEFAULT_REQUEST_TIMEOUT).await?;
+        }
+        task.transcript(&session)
             .append_line(&format!(
                 "[{}] {}",
-                if follow_up { "follow_up" } else { "steer" },
+                kind,
                 head(message, 200)
             ))
             .await;
@@ -2169,22 +2377,20 @@ impl SubagentManager {
     /// here) and hands back the partial result instead.
     pub async fn cancel(self: &Arc<Self>, task_id: &str) -> Result<Value> {
         let (task, session) = self.task_and_session(task_id).await?;
-        if task.status().await.is_finished() {
-            anyhow::bail!(
-                "task {task_id} already finished ({})",
-                task.status().await.as_str()
-            );
+        {
+            let inner = task.inner.lock().await;
+            anyhow::ensure!(!inner.status.is_finished(),
+                "task {task_id} already finished ({})", inner.status.as_str());
+            // Serialize with finalize's decision to suppress the callback.
+            task.cancelled.store(true, Ordering::SeqCst);
         }
-
-        // Set before signalling: `run_task` may finalize the moment we abort.
-        task.cancelled.store(true, Ordering::SeqCst);
+        task.cancel_signal.notify_waiters();
 
         // Stdio mode has no session to abort into: the runner sees the flag
         // and kills its pi process. Answer with whatever it had said by then
         // rather than waiting for the kill to land.
         if self.uses_task_bridge() || self.daemon().transport_mode().await == TransportMode::Stdio {
-            session
-                .transcript
+            task.transcript(&session)
                 .append_line(&format!("[cancel] task {task_id} aborted by the being"))
                 .await;
             let partial = task
@@ -2248,7 +2454,7 @@ impl SubagentManager {
         }))
     }
 
-    /// Transcript page for a task's session, with `portal_process` paging.
+    /// Transcript page with `portal_process` paging. Built-in tasks keep their own log.
     pub async fn log(
         &self,
         task_id: &str,
@@ -2256,14 +2462,20 @@ impl SubagentManager {
         limit: usize,
         timeout_ms: u64,
     ) -> Result<Value> {
-        let (task, session) = self.task_and_session(task_id).await?;
-        let page: TranscriptPage = session.transcript.page(offset, limit, timeout_ms).await?;
-        let status = task.status().await;
+        let (page, status) = if let Ok((task, session)) = self.task_and_session(task_id).await {
+            let timeout_ms = if task.status().await.is_finished() { 0 } else { timeout_ms };
+            (task.transcript(&session).page(offset, limit, timeout_ms).await?, json!(task.status().await.as_str()))
+        } else {
+            let status = self.ledger.lock().await.task(task_id).map(TaskRecord::status)
+                .with_context(|| format!("unknown task: {task_id}"))?;
+            let path = self.config.resolved_state_dir().join(format!("task-{task_id}.log"));
+            (transcript::read_task_page(&path, offset, limit).await.context("No saved transcript for this task")?, json!(status))
+        };
         Ok(json!({
             "output": String::from_utf8_lossy(&page.output),
             "next_offset": page.next_offset,
             "truncated": page.truncated,
-            "status": { "kind": status.as_str() },
+            "status": { "kind": status },
             "idle_s": page.idle_s,
             "total_output_bytes": page.total_output_bytes,
         }))
@@ -2271,12 +2483,75 @@ impl SubagentManager {
 
     // ── status ──────────────────────────────────────────────────────
 
+    pub(crate) async fn wait(&self, task_ids: &[&str], timeout: Duration, scene: Option<&str>) -> Result<Value> {
+        let deadline = time::Instant::now() + timeout;
+        // Subscribe before the first snapshot to catch completion during a read.
+        let mut changes = self.task_finished.subscribe();
+        loop {
+            let (completed, pending) = {
+                let ledger = self.ledger.lock().await;
+                let mut completed = Vec::new();
+                let mut pending = Vec::new();
+                for task_id in task_ids {
+                    let task = ledger.task(task_id)
+                        .filter(|task| scene.is_none() || scene == task.scene_id.as_deref())
+                        .with_context(|| format!("unknown task in this chat: {task_id}"))?;
+                    if task.status().is_open() {
+                        pending.push(task_id);
+                    } else {
+                        completed.push(json!({
+                            "task_id": task_id,
+                            "status": task.status(),
+                            "result_head": task.result_head,
+                            "error": task.error,
+                            "callback": task.callback,
+                        }));
+                    }
+                }
+                (completed, pending)
+            };
+            // Read once more after the timer fires so an outcome already
+            // published at the deadline wins over a timeout.
+            let timed_out = completed.is_empty() && time::Instant::now() >= deadline;
+            if timed_out || !completed.is_empty() {
+                return Ok(json!({"completed": completed, "pending_task_ids": pending, "timed_out": timed_out}));
+            }
+            let _ = time::timeout_at(deadline, changes.changed()).await;
+        }
+    }
+
+    pub(crate) async fn read_saved_output(&self, task_id: &str, offset: u64, limit: usize, stream: &str) -> Result<Value> {
+        let (status, callback) = {
+            let ledger = self.ledger.lock().await;
+            let task = ledger.task(task_id).with_context(|| format!("unknown task: {task_id}"))?;
+            (task.status(), task.callback)
+        };
+        let extension = if stream == "result" {
+            anyhow::ensure!(!status.is_open(), "任务仍在执行，可先查看任务日志");
+            "result"
+        } else { "jsonl" };
+        let path = self.config.resolved_state_dir().join(format!("task-{task_id}.{extension}"));
+        let page = transcript::read_task_page(&path, offset, limit).await.with_context(|| format!("No saved {stream} for this task"))?;
+        Ok(json!({
+            "stream": stream,
+            "output": String::from_utf8_lossy(&page.output),
+            "next_offset": page.next_offset,
+            "status": {"kind": status},
+            "callback": callback,
+            "total_output_bytes": page.total_output_bytes,
+        }))
+    }
+
+    pub(crate) async fn task_in_scene(&self, id: &str, scene: &str) -> bool {
+        self.ledger.lock().await.task(id).is_some_and(|task| task.scene_id.as_deref() == Some(scene))
+    }
+
     /// One task, or the whole picture (PRD §6.2).
-    pub async fn status(&self, task_id: Option<&str>, session: Option<&str>) -> Result<Value> {
+    pub async fn status(&self, task_id: Option<&str>, session: Option<&str>, scene: Option<&str>) -> Result<Value> {
         if let Some(task_id) = task_id {
             let task = self.tasks.lock().await.get(task_id).cloned();
             if let Some(task) = task {
-                if let Ok(session_state) = self.session_for_task(&task.session_key).await {
+                if let Ok(session_state) = self.session_for_task(&task.runtime_session_key).await {
                     return Ok(self.task_detail(&task, &session_state).await);
                 }
             }
@@ -2294,6 +2569,7 @@ impl SubagentManager {
                 "tokens": { "total": record.tokens_total },
                 "callback": record.callback,
                 "error": record.error,
+                "result_head": record.result_head,
             }));
         }
 
@@ -2308,29 +2584,14 @@ impl SubagentManager {
             Ok(None) => json!({ "bundled": false }),
             Err(_) => json!({ "bundled": false, "error": "bundled runtime unavailable" }),
         };
-        let mut sessions = Vec::new();
-        for state in self.sessions.lock().await.values() {
-            if session.is_some_and(|f| f != state.key) {
-                continue;
-            }
-            let inner = state.inner.lock().await;
-            sessions.push(json!({
-                "session": state.key,
-                "loaded": inner.active_session_id.is_some(),
-                "busy": inner.busy_task.is_some(),
-                "cwd": state.cwd.display().to_string(),
-                "tasks_total": inner.tasks_total,
-                "last_used_s": inner.last_used.elapsed().as_secs(),
-                "session_file": inner.session_file,
-            }));
-        }
-
         let mut running = Vec::new();
         let mut completed = Vec::new();
+        let mut visible_sessions = std::collections::HashSet::new();
         for task in self.tasks.lock().await.values() {
-            if session.is_some_and(|f| f != task.session_key) {
+            if scene.is_some_and(|id| Some(id) != task.scene_id.as_deref()) || session.is_some_and(|f| f != task.session_key) {
                 continue;
             }
+            if scene.is_some() { visible_sessions.insert(task.runtime_session_key.clone()); }
             let inner = task.inner.lock().await;
             let elapsed = match inner.ended_at {
                 Some(end) => end.saturating_duration_since(task.started_at).as_secs(),
@@ -2359,6 +2620,23 @@ impl SubagentManager {
                     "brief_head": head(&task.brief, 80),
                 }));
             }
+        }
+
+        let mut sessions = Vec::new();
+        for state in self.sessions.lock().await.values() {
+            if session.is_some_and(|f| f != state.label) || (scene.is_some() && !visible_sessions.contains(&state.key)) {
+                continue;
+            }
+            let inner = state.inner.lock().await;
+            sessions.push(json!({
+                "session": state.label,
+                "loaded": inner.active_session_id.is_some(),
+                "busy": inner.busy_task.is_some(),
+                "cwd": state.cwd.display().to_string(),
+                "tasks_total": inner.tasks_total,
+                "last_used_s": inner.last_used.elapsed().as_secs(),
+                "session_file": inner.session_file,
+            }));
         }
 
         Ok(json!({
@@ -2401,7 +2679,7 @@ impl SubagentManager {
             "scene_id": task.scene_id,
             "budget": task.budget.to_json(),
             "elapsed_s": elapsed,
-            "idle_s": session.transcript.idle_s().await,
+            "idle_s": task.transcript(session).idle_s().await,
             "turns": inner.turns,
             "budget_tokens_used": inner.usage.budget_tokens(task.budget.count_cache_read),
             "last_tool": inner.last_tool,
@@ -2419,7 +2697,7 @@ impl SubagentManager {
                 .result_text
                 .as_deref()
                 .map(|t| clamp_str(t, RESULT_HEAD_BYTES)),
-            "total_output_bytes": session.transcript.total_bytes().await,
+            "total_output_bytes": task.transcript(session).total_bytes().await,
         })
     }
 
@@ -2449,38 +2727,48 @@ impl SubagentManager {
     /// Restart reconciliation (PRD §7.4). Idempotent, and safe to call before
     /// the callback config exists — it just stays silent then.
     pub async fn reconcile(self: &Arc<Self>) {
-        if !self.is_available() || self.reconciled.swap(true, Ordering::SeqCst) {
+        if self.reconciled.swap(true, Ordering::SeqCst) {
             return;
         }
 
-        let open: Vec<TaskRecord> = {
-            let ledger = self.ledger.lock().await;
-            ledger.open_tasks()
-        };
-        if open.is_empty() {
-            return;
-        }
-
-        info!(
-            "reconciling {} sub-agent task(s) that were running before this Portal started",
-            open.len()
-        );
-        let changed = {
+        let (changed, pending) = {
             let mut ledger = self.ledger.lock().await;
-            let changed =
-                ledger.interrupt_open_tasks("Portal restarted while the task was running");
+            let pending: Vec<_> = ledger.tasks.iter()
+                .filter(|t| !t.status().is_open() && t.callback == Some(LedgerCallbackState::Pending))
+                .map(|t| t.task_id.clone()).collect();
+            let changed = ledger.interrupt_open_tasks("Portal restarted while the task was running");
+            if changed.is_empty() && pending.is_empty() { return; }
             ledger.prune();
             ledger.save_lossy();
-            changed
+            (changed, pending)
         };
+        self.task_finished.send_replace(());
 
-        let Some(portal_name) = self.callback.portal_name() else {
+        let state = self.config.resolved_state_dir();
+        for record in &changed {
+            activity::append(&state.join(format!("task-{}.jsonl", record.task_id)),
+                json!({"kind":"finished", "status":"interrupted", "error":record.error, "turns":record.turns}));
+        }
+        let Some(callback) = self.callback.config() else {
             return;
         };
+        for id in pending {
+            let path = state.join(format!("task-{id}.callback"));
+            let entry = tokio::fs::read(path).await.ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+            if let Some(mut entry) = entry.filter(|e| e["destination"] == callback.url && e["payload"]["task_id"] == id) {
+                // Heart deduplicates by source + task_id even if the first ACK was lost.
+                self.deliver_result(callback.clone(), id, entry["payload"].take());
+            } else {
+                let mut ledger = self.ledger.lock().await;
+                ledger.set_callback_state(&id, LedgerCallbackState::Unconfirmed);
+                ledger.save_lossy();
+            }
+        }
         for record in changed {
             if record.callback == Some(LedgerCallbackState::Suppressed) { continue; }
             let payload = json!({
                 "source": "portal",
+                "scene_id": record.scene_id,
                 "task_id": record.task_id,
                 "summary": format!(
                     "portal_subagent interrupted: '{}' (Portal restarted)",
@@ -2500,16 +2788,11 @@ impl SubagentManager {
                     "turns": record.turns,
                     "tokens": { "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "total": record.tokens_total },
                     "scene_id": record.scene_id,
-                    "portal_name": portal_name,
+                    "portal_name": callback.portal_name,
                 }
             });
-            {
-                let mut ledger = self.ledger.lock().await;
-                ledger.set_callback_state(&record.task_id, LedgerCallbackState::Sent);
-                ledger.save_lossy();
-            }
-            self.callback
-                .deliver_detached(record.task_id.clone(), payload);
+            self.save_pending_callback(&callback, &record.task_id, &payload).await;
+            self.deliver_result(callback.clone(), record.task_id, payload);
         }
     }
 
@@ -2625,7 +2908,7 @@ impl SubagentManager {
             task.cancelled.store(true, Ordering::SeqCst);
             if let (Some(client), Ok(session)) = (
                 client.as_ref(),
-                self.session_for_task(&task.session_key).await,
+                self.session_for_task(&task.runtime_session_key).await,
             ) {
                 if let Ok(active_session_id) = self.active_session_id(&session).await {
                     client
@@ -2655,7 +2938,7 @@ impl SubagentManager {
             .get(task_id)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("unknown task: {task_id}"))?;
-        let session = self.session_for_task(&task.session_key).await?;
+        let session = self.session_for_task(&task.runtime_session_key).await?;
         Ok((task, session))
     }
 
@@ -2678,6 +2961,19 @@ impl SubagentManager {
             .ok_or_else(|| {
                 anyhow::anyhow!("session '{}' is not loaded in the daemon", session.key)
             })
+    }
+
+    fn session_scope(&self, key: &str, workdir: &Path, scene: Option<&str>) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        scene.filter(|_| key != DEFAULT_SESSION_KEY).map(|scene| {
+            let scope = json!([self.config.resolved_state_dir(), workdir, key, scene]);
+            format!("{:x}", Sha256::digest(scope.to_string()))
+        })
+    }
+
+    fn builtin_session_path(&self, key: &str, workdir: &Path, scene: Option<&str>) -> Option<PathBuf> {
+        self.session_scope(key, workdir, scene)
+            .map(|scope| self.daemon().sessions_dir().join(format!("desktop-{scope}.jsonl")))
     }
 
     fn system_prompts(&self) -> Vec<String> {
@@ -2886,7 +3182,7 @@ exit /b 0
             let (same_session, resumed) = manager.ensure_session(&transport, &request.session, &workspace, &request).await.unwrap();
             assert!(Arc::ptr_eq(&session, &same_session));
             assert!(!resumed, "stdio starts a fresh process even when Portal reuses its session record");
-            let task = manager.register_task("policy-task".into(), &request.session, &request.brief, &workspace, &request, false).await;
+            let task = manager.register_task("policy-task".into(), &request.session, &request.brief, &workspace, &request, false, None, None).await;
             let run = time::timeout(Duration::from_secs(20), manager.clone().run_task_stdio(
                 session, task.clone(), request.brief.clone(), manager.model_choice(&request), Vec::new())).await;
             let (status, error, turns, total) = {
@@ -3137,7 +3433,7 @@ exit /b 0
         assert_eq!(reloaded.subagent.model.model.as_deref(), Some("claude-sonnet-4-5"));
 
         // Status never carries the raw key.
-        let status = m.status(None, None).await.unwrap();
+        let status = m.status(None, None, None).await.unwrap();
         assert_eq!(status["auth"]["api_key"], "sk-ant-...***");
         assert_eq!(status["auth"]["configured"], true);
         assert!(!status.to_string().contains("configure-test-key"));
@@ -3173,7 +3469,7 @@ exit /b 0
         assert_eq!(choice.model.as_deref(), Some("second"));
         assert_eq!(choice.thinking.as_deref(), Some("high"));
         assert!(matches!(m.transport().await.unwrap(), Transport::Stdio));
-        assert!(!m.status(None, None).await.unwrap().to_string().contains("fixture-key"));
+        assert!(!m.status(None, None, None).await.unwrap().to_string().contains("fixture-key"));
         let _ = std::fs::remove_dir_all(ws);
     }
 
@@ -3239,6 +3535,7 @@ exit /b 0
         let task = TaskState {
             task_id: "sub_1".to_string(),
             session_key: "scene-42".to_string(),
+            runtime_session_key: "scene-42".to_string(),
             brief: "b".to_string(),
             workdir: PathBuf::from("/ws/proj"),
             scene_id: None,
@@ -3251,6 +3548,10 @@ exit /b 0
             },
             started_at: time::Instant::now(),
             cancelled: AtomicBool::new(false),
+            cancel_signal: Notify::new(),
+            input: None,
+            builtin_session_file: None,
+            transcript: None,
             inner: AsyncMutex::new(TaskInner {
                 status: TaskStatus::Running,
                 ended_at: None,
@@ -3394,7 +3695,7 @@ exit /b 0
     async fn status_reports_availability_without_a_daemon() {
         let ws = temp_workspace("status");
         let m = manager_for(&ws, |c| c.command = Some(test_shell_command()));
-        let status = m.status(None, None).await.unwrap();
+        let status = m.status(None, None, None).await.unwrap();
 
         assert_eq!(status["enabled"], true);
         assert_eq!(status["available"], true);
@@ -3414,7 +3715,7 @@ exit /b 0
     async fn unknown_task_ids_are_rejected_by_every_control_path() {
         let ws = temp_workspace("unknown");
         let m = manager_for(&ws, |c| c.command = Some(test_shell_command()));
-        assert!(m.status(Some("sub_nope"), None).await.is_err());
+        assert!(m.status(Some("sub_nope"), None, None).await.is_err());
         assert!(m.log("sub_nope", 0, 1024, 0).await.is_err());
         assert!(m.cancel("sub_nope").await.is_err());
         assert!(m.steer("sub_nope", "hi", false).await.is_err());
@@ -3441,7 +3742,7 @@ exit /b 0
         assert_eq!(task.status(), LedgerTaskStatus::Interrupted);
         assert!(task.error.as_deref().unwrap().contains("Portal restarted"));
         let restarted = manager_for(&ws, |c| c.command = Some(test_shell_command()));
-        let status = restarted.status(Some("sub_orphan"), None).await.unwrap();
+        let status = restarted.status(Some("sub_orphan"), None, None).await.unwrap();
         assert_eq!(status["status"], "interrupted");
         assert_eq!(status["session"], "scene-42");
         assert!(status["error"].as_str().unwrap().contains("Portal restarted"));
@@ -3471,12 +3772,17 @@ exit /b 0
         let task = Arc::new(TaskState {
             task_id: "sub_3f9c".to_string(),
             session_key: "scene-42".to_string(),
+            runtime_session_key: "scene-42".to_string(),
             brief: "Refactor the auth module and add tests".to_string(),
             workdir: PathBuf::from("/ws/proj"),
             scene_id: Some("desktop-1".to_string()),
             budget: Budget { count_cache_read: false, ..m.default_budget() },
             started_at: time::Instant::now(),
             cancelled: AtomicBool::new(false),
+            cancel_signal: Notify::new(),
+            input: None,
+            builtin_session_file: None,
+            transcript: None,
             inner: AsyncMutex::new(TaskInner {
                 status: TaskStatus::Done,
                 ended_at: None,
@@ -3549,6 +3855,7 @@ exit /b 0
         let task = Arc::new(TaskState {
             task_id: "sub_big".to_string(),
             session_key: "k".to_string(),
+            runtime_session_key: "k".to_string(),
             // A huge brief must not eat the result budget.
             brief: "é".repeat(20_000),
             workdir: PathBuf::from("/ws"),
@@ -3556,6 +3863,10 @@ exit /b 0
             budget: m.default_budget(),
             started_at: time::Instant::now(),
             cancelled: AtomicBool::new(false),
+            cancel_signal: Notify::new(),
+            input: None,
+            builtin_session_file: None,
+            transcript: None,
             inner: AsyncMutex::new(TaskInner {
                 status: TaskStatus::Done,
                 ended_at: None,
@@ -3591,6 +3902,7 @@ exit /b 0
         let task = Arc::new(TaskState {
             task_id: "sub_1".to_string(),
             session_key: "k".to_string(),
+            runtime_session_key: "k".to_string(),
             brief: "b".to_string(),
             workdir: PathBuf::from("/ws"),
             scene_id: None,
@@ -3603,6 +3915,10 @@ exit /b 0
             },
             started_at: time::Instant::now(),
             cancelled: AtomicBool::new(false),
+            cancel_signal: Notify::new(),
+            input: None,
+            builtin_session_file: None,
+            transcript: None,
             inner: AsyncMutex::new(TaskInner {
                 status: TaskStatus::Running,
                 ended_at: None,
@@ -4135,8 +4451,14 @@ mod flow_tests {
             );
         }
 
-        // The finished task reads the same from status as a P3 one would.
-        let status = h.manager.status(Some(&receipt.task_id), None).await.unwrap();
+        // The sink records the POST before it returns the acknowledgement.
+        let status = time::timeout(Duration::from_secs(3), async {
+            loop {
+                let status = h.manager.status(Some(&receipt.task_id), None, None).await.unwrap();
+                if status["callback"] != "pending" { break status; }
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("Portal should record the HTTP acknowledgement");
         assert_eq!(status["status"], "done");
         assert_eq!(status["callback"], "sent");
         assert_eq!(status["result_head"], LEGACY_RESULT);
@@ -4218,7 +4540,7 @@ mod flow_tests {
         }
         assert!(seen_tool, "tool events must reach the transcript: {transcript}");
 
-        let status = h.manager.status(Some(&receipt.task_id), None).await.unwrap();
+        let status = h.manager.status(Some(&receipt.task_id), None, None).await.unwrap();
         assert_eq!(status["session"], "scene-42");
         assert_eq!(status["turns"], 1, "turn_end increments the counter");
         assert_eq!(status["last_tool"], "bash");
@@ -4252,7 +4574,7 @@ mod flow_tests {
             2
         );
 
-        let status = h.manager.status(None, None).await.unwrap();
+        let status = h.manager.status(None, None, None).await.unwrap();
         let sessions = status["sessions"].as_array().unwrap();
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0]["tasks_total"], 2);
@@ -4313,7 +4635,7 @@ mod flow_tests {
 
         // Only the one task exists; nothing was parked in a state that never
         // completes and never calls back.
-        let status = h.manager.status(None, None).await.unwrap();
+        let status = h.manager.status(None, None, None).await.unwrap();
         assert_eq!(status["running"].as_array().unwrap().len(), 1);
         assert_eq!(status["completed"].as_array().unwrap().len(), 0);
         h.cleanup();
@@ -4341,7 +4663,7 @@ mod flow_tests {
             "the loser is told why: {err}"
         );
 
-        let status = h.manager.status(None, None).await.unwrap();
+        let status = h.manager.status(None, None, None).await.unwrap();
         assert_eq!(status["sessions"].as_array().unwrap().len(), 1);
         assert_eq!(status["sessions"][0]["tasks_total"], 1);
         assert_eq!(status["running"].as_array().unwrap().len(), 1);
@@ -4363,7 +4685,7 @@ mod flow_tests {
         let deadline = time::Instant::now() + Duration::from_secs(6);
         let mut final_status = String::new();
         while time::Instant::now() < deadline {
-            let status = h.manager.status(Some(&receipt.task_id), None).await.unwrap();
+            let status = h.manager.status(Some(&receipt.task_id), None, None).await.unwrap();
             final_status = status["status"].as_str().unwrap().to_string();
             if final_status == "cancelled" {
                 break;
@@ -4377,7 +4699,7 @@ mod flow_tests {
             "cancel is deliberate: it must never wake the being"
         );
 
-        let status = h.manager.status(Some(&receipt.task_id), None).await.unwrap();
+        let status = h.manager.status(Some(&receipt.task_id), None, None).await.unwrap();
         assert_eq!(status["callback"], "suppressed");
         h.cleanup();
     }
@@ -4460,7 +4782,7 @@ mod flow_tests {
         let deadline = time::Instant::now() + Duration::from_secs(5);
         let mut status = String::new();
         while time::Instant::now() < deadline {
-            status = h.manager.status(Some(&receipt.task_id), None).await.unwrap()["status"]
+            status = h.manager.status(Some(&receipt.task_id), None, None).await.unwrap()["status"]
                 .as_str()
                 .unwrap()
                 .to_string();
@@ -4570,7 +4892,7 @@ mod flow_tests {
 
         assert_eq!(wait_for_hits(&h.sink, 1, Duration::from_secs(10)).await, 1);
         assert_eq!(
-            h.manager.status(Some(&first.task_id), None).await.unwrap()["status"],
+            h.manager.status(Some(&first.task_id), None, None).await.unwrap()["status"],
             "done"
         );
 
@@ -4616,7 +4938,7 @@ mod flow_tests {
         // Persisted, and never the raw key in status.
         let reloaded = PortalConfig::load(h.workspace.join("portal.toml").to_str().unwrap()).unwrap();
         assert_eq!(reloaded.subagent.model.provider.as_deref(), Some("openrouter"));
-        let status = h.manager.status(None, None).await.unwrap();
+        let status = h.manager.status(None, None, None).await.unwrap();
         assert_eq!(status["auth"]["api_key"], "sk-or-v...***");
         assert!(!status.to_string().contains("new-key-for-the-test"));
         h.cleanup();
@@ -4687,7 +5009,7 @@ mod flow_tests {
         // 1 s budget + 120 s slack is too long to wait for, so assert the
         // contract that matters: the task is still running and the being can
         // end it themselves.
-        let status = h.manager.status(Some(&receipt.task_id), None).await.unwrap();
+        let status = h.manager.status(Some(&receipt.task_id), None, None).await.unwrap();
         assert_eq!(status["status"], "running");
         assert_eq!(status["callback"], "pending");
         h.manager.cancel(&receipt.task_id).await.unwrap();
@@ -4786,7 +5108,7 @@ JSON
 
         async fn status_of(&self, task_id: &str) -> String {
             self.manager
-                .status(Some(task_id), None)
+                .status(Some(task_id), None, None)
                 .await
                 .unwrap()["status"]
                 .as_str()
@@ -4902,7 +5224,7 @@ JSON
         assert_eq!(hit["result"]["scene_id"], "desktop-1");
 
         // The being can see which transport is in play, and read the run.
-        let status = h.manager.status(None, None).await.unwrap();
+        let status = h.manager.status(None, None, None).await.unwrap();
         assert_eq!(status["daemon"]["transport"], "stdio");
         assert_eq!(status["available"], true);
         let log = h
@@ -4918,7 +5240,7 @@ JSON
         // its absence meaningful in the cancel test below.
         assert!(h.workspace.join("finished.marker").exists());
         h.manager.tasks.lock().await.remove(&receipt.task_id);
-        let archived = h.manager.status(Some(&receipt.task_id), None).await.unwrap();
+        let archived = h.manager.status(Some(&receipt.task_id), None, None).await.unwrap();
         assert_eq!(archived["status"], "done");
         assert_eq!(archived["tokens"]["total"], 18);
 

@@ -109,8 +109,8 @@ impl ClientHandler for DesktopClientHandler {
             let response = reqwest::Client::builder()
                 .no_proxy().redirect(reqwest::redirect::Policy::none())
                 .timeout(match verb {
-                    "security-approve" => deadline.saturating_duration_since(tokio::time::Instant::now()),
-                    "work" if args.split_whitespace().next() == Some("add-project") => deadline.saturating_duration_since(tokio::time::Instant::now()),
+                    // Desktop applies each Work command's own deadline, including file pickers and confirmations.
+                    "security-approve" | "work" => deadline.saturating_duration_since(tokio::time::Instant::now()),
                     HOME_WEB_COMMAND => std::time::Duration::from_secs(40),
                     _ => std::time::Duration::from_secs(10),
                 }).build()?

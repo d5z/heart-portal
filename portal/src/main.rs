@@ -649,6 +649,8 @@ async fn main() -> Result<()> {
             }
             Err(e) => warn!("async callback disabled (invalid Loom link): {e:#}"),
         }
+        // Reconcile only the previous run's tasks, before the relay can accept a spawn.
+        tool_host.subagent.reconcile().await;
 
         publish_supervisor_ready()?;
         #[cfg(any(windows, target_os = "macos"))]
@@ -681,9 +683,7 @@ async fn main() -> Result<()> {
     }
 
     // Standalone mode has no callback target, but the ledger still needs to
-    // close out sub-agent tasks orphaned by the previous run. In --connect mode
-    // this runs from set_callback_config instead, once there is an inbox to
-    // deliver the `interrupted` results to.
+    // close out sub-agent tasks orphaned by the previous run.
     tool_host.subagent.reconcile().await;
 
     // Track active connections
@@ -1263,13 +1263,9 @@ async fn handle_request(
                     debug!("Missing or invalid tool name in tools/call request");
                     ""
                 });
-            let scene_id = request
-                .params
-                .get("_meta")
-                .or_else(|| request.params.get("meta"))
-                .or(Some(&request.meta))
-                .and_then(|meta| meta.get("scene_id"))
-                .and_then(serde_json::Value::as_str);
+            let scene_id = [request.params.get("_meta"), request.params.get("meta"), Some(&request.meta)]
+                .into_iter().flatten()
+                .find_map(|meta| meta.get("scene_id").and_then(serde_json::Value::as_str).filter(|id| !id.is_empty()));
             let arguments = match request.params.get("arguments") {
                 Some(value) if value.is_object() => value.clone(),
                 None => serde_json::json!({}),
