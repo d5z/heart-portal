@@ -3227,7 +3227,7 @@ exit /b 0
             let (same_session, resumed) = manager.ensure_session(&transport, &request.session, &workspace, &request).await.unwrap();
             assert!(Arc::ptr_eq(&session, &same_session));
             assert!(!resumed, "stdio starts a fresh process even when Portal reuses its session record");
-            let task = manager.register_task("policy-task".into(), &request.session, &request.brief, &workspace, &request, false, None, None).await;
+            let task = manager.register_task("policy-task".into(), &request.session, &request.brief, &workspace, &request, false, None, None, None).await;
             let permit = manager.running.clone().try_acquire_owned().unwrap();
             let run = time::timeout(Duration::from_secs(20), manager.clone().run_task_stdio(
                 session, task.clone(), request.brief.clone(), manager.model_choice(&request), Vec::new(), None, permit)).await;
@@ -3851,7 +3851,7 @@ exit /b 0
             } else {
                 let req = SpawnRequest {brief: "Report result".into(), session: "scene".into(), workdir: None,
                     budget: m.default_budget(), model: None, thinking: None, scene_id: None};
-                let task = m.register_task("sub_result".into(), "scene", &req.brief, &ws, &req, false, None, None).await;
+                let task = m.register_task("sub_result".into(), "scene", &req.brief, &ws, &req, false, None, None, None).await;
                 let session = Arc::new(SessionState {
                     key: "scene".into(), label: "scene".into(), cwd: ws.clone(), transcript: Transcript::new(),
                     inner: AsyncMutex::new(SessionInner { active_session_id: None, session_file: None, budget: None,
