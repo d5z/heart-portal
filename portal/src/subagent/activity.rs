@@ -22,6 +22,8 @@ fn text(value: &Value) -> String {
 pub fn record(file: &Path, event: &SessionEventBody) {
     let value = match event.kind.as_str() {
         "agent_start" | "turn_start" => json!({"kind":"thinking"}),
+        "model_recovery" => json!({"kind":"model-recovery", "reason":event.str_field("reason")}),
+        "web_batch_split" => json!({"kind":"web-batch-split", "name":event.str_field("tool"), "provider_usage_complete":false}),
         "tool_execution_start" => json!({"kind":"tool", "callId":event.str_field("toolCallId"),
             "name":event.str_field("toolName").unwrap_or("tool"),
             "input":event.rest.get("args").or_else(|| event.rest.get("arguments")).map(text).unwrap_or_default()}),

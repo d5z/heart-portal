@@ -449,12 +449,11 @@ pub async fn read(config: &PortalConfig, arguments: Value) -> Result<Value> {
             slice.push_str(separator);
             slice.push_str(line);
         }
-        let header = format!(
-            "[requested lines {}-{} of {}]\n",
-            start.saturating_add(1),
-            end,
-            total_lines
-        );
+        let header = if start == end {
+            format!("[no lines at offset {offset} with the requested limit; {total_lines} total]\n")
+        } else {
+            format!("[requested lines {}-{} of {}]\n", start + 1, end, total_lines)
+        };
         let notice = if clipped {
             "\n(truncated by max_bytes; narrow offset/limit or increase max_bytes up to 100000.)"
         } else {
@@ -477,6 +476,10 @@ pub async fn read(config: &PortalConfig, arguments: Value) -> Result<Value> {
             (content, false)
         }
     };
+
+    let text = if arguments.get("include_metadata").and_then(super::value_as_bool) == Some(true) {
+        serde_json::to_string(&serde_json::json!({ "text": text, "sha256": sha256, "total_lines": total_lines, "truncated": truncated }))?
+    } else { text };
 
     Ok(serde_json::json!({
         "content": [{ "type": "text", "text": text }],

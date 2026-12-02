@@ -29,6 +29,11 @@ const CALLBACK_BACKOFF: [Duration; CALLBACK_ATTEMPTS - 1] =
 const CALLBACK_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const CALLBACK_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Both direct and Work completions wake SBS with an address and a result lookup.
+pub(crate) fn sbs_handoff(scene: Option<&str>, lookup: &str) -> String {
+    scene.map(|scene| format!("\nSBS: read the outcome with {lookup}. Report the verified answer, deliverables or blocker once to the user in originating scene {scene}. The dispatch receipt only acknowledged acceptance.")).unwrap_or_default()
+}
+
 /// Where finished work is reported (Heart's `POST /api/callback`).
 /// Present only in `--connect` mode; `None` means standalone (no callback).
 #[derive(Clone)]

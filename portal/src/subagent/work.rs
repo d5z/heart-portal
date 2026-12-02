@@ -18,6 +18,11 @@ struct SubmittedImage { name: String, media_type: String, data: String }
 pub(crate) struct WorkImage { name: String, extension: String, bytes: Vec<u8> }
 
 impl WorkImage {
+    pub(super) fn pi_content(&self) -> Value {
+        let subtype = if self.extension == "jpg" { "jpeg" } else { &self.extension };
+        json!({"type":"image", "mimeType":format!("image/{subtype}"), "data":STANDARD.encode(&self.bytes)})
+    }
+
     pub(crate) fn submission_identity(&self) -> Value {
         use sha2::{Digest, Sha256};
         json!([self.name, self.extension, format!("{:x}", Sha256::digest(&self.bytes))])
@@ -86,7 +91,7 @@ impl SubagentManager {
                 images.push(WorkImage { name, extension: extension.into(), bytes: tokio::fs::read(directory.join(file)).await.context("原始附图无法读取")? });
             }
         }
-        self.continue_task_with_images(id, message, images).await
+        self.continue_or_retry_task(id, message, images, true).await
     }
 
     pub async fn continue_work(self: &Arc<Self>, id: &str, message: &str) -> Result<Value> {
@@ -263,8 +268,8 @@ async fn cancel(State(state): State<WorkState>, Path(id): Path<String>, headers:
 }
 async fn steer(State(state): State<WorkState>, Path(id): Path<String>, headers: HeaderMap, Json(body): Json<FollowUp>) -> WorkResult {
     authorize(&state, &headers)?;
-    if !body.attachments.is_empty() { return Err(failure("请等待内置任务完成后再发送附图")); }
-    let result = state.host.call_with_scene("portal_subagent_control", json!({"action":"steer", "task_id":id, "message":body.message}), None).await.map_err(failure)?;
+    let images = image_bytes(body.attachments).map_err(|error| (StatusCode::BAD_REQUEST, Json(json!({"error":error.to_string()}))))?;
+    let result = state.host.call_with_images("portal_subagent_control", json!({"action":"steer", "task_id":id, "message":body.message}), None, images, false).await.map_err(failure)?;
     if result["isError"] == true { Err((StatusCode::CONFLICT, Json(result))) } else { Ok(Json(result)) }
 }
 async fn retry(State(state): State<WorkState>, Path(id): Path<String>, headers: HeaderMap) -> WorkResult {
@@ -291,12 +296,18 @@ async fn publish_result(State(state): State<WorkState>, headers: HeaderMap, Json
     {
         return Err((StatusCode::BAD_REQUEST, Json(json!({"error":"Invalid Work result"}))));
     }
+    let lookup = match &body.workflow {
+        Some(workflow) => format!("@work results {}", workflow.work_id),
+        None => format!("@work {}", body.task_id),
+    };
+    let summary = format!("Work {}: {}{}", body.executor, body.status,
+        crate::heart_callback::sbs_handoff(Some(&body.scene_id), &lookup));
     let mut result = json!({
         "kind": "subagent", "task_id": body.task_id, "scene_id": body.scene_id, "executor": body.executor,
         "brief": body.title, "status": body.status, "result": body.summary, "event_id": body.event_id, "truncated": true,
     });
     if let Some(workflow) = body.workflow { result["workflow"] = json!(workflow); }
-    state.host.deliver_work_result(body.event_id, result).await.map_err(failure)?;
+    state.host.deliver_work_result(body.event_id, result, summary).await.map_err(failure)?;
     Ok(Json(json!({"delivered":true})))
 }
 
@@ -313,6 +324,7 @@ pub async fn start(host: ToolHost) -> Result<Option<tokio::task::JoinHandle<()>>
         Ok(admission) => Some(admission),
         Err(error) => { tracing::warn!(%error, "Work dispatch admission recovery is unavailable"); None }
     };
+    let steer_images = state.host.subagent.uses_task_bridge() && state.host.subagent.daemon().has_builtin_runner();
     let router = Router::new()
         .route("/api/subagent/tasks", post(create))
         .route("/api/subagent/dispatches/{launch}/resolve", post(resolve_dispatch))
@@ -327,7 +339,7 @@ pub async fn start(host: ToolHost) -> Result<Option<tokio::task::JoinHandle<()>>
     let mut options = std::fs::OpenOptions::new();
     options.create(true).truncate(true).write(true);
     #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
-    options.open(&file)?.write_all(serde_json::to_string(&json!({"pid":std::process::id(), "nonce":nonce, "port":port, "token":token, "launchAdmission":admission, "images":true, "workflowCallbacks":true}))?.as_bytes())?;
+    options.open(&file)?.write_all(serde_json::to_string(&json!({"pid":std::process::id(), "nonce":nonce, "port":port, "token":token, "launchAdmission":admission, "images":true, "steerAttachments":steer_images, "workflowCallbacks":true}))?.as_bytes())?;
     Ok(Some(tokio::spawn(async move { let _ = axum::serve(listener, router).await; })))
 }
 
@@ -347,7 +359,7 @@ mod tests {
         config.security.workspace_root = root.clone();
         config.subagent.state_dir = Some(root.join("state").display().to_string());
         config.subagent.command = Some(vec!["/bin/sh".into(), "-c".into(),
-            r#"for arg; do case "$arg" in @*) cp "${arg#@}" received-image.png ;; esac; done"#.into(),
+            r#"for arg; do case "$arg" in @*) cp "${arg#@}" "received-image.$$.tmp" && mv "received-image.$$.tmp" received-image.png ;; esac; done"#.into(),
             "work-test-pi".into()]);
         config.subagent.model.provider = Some("openrouter".into());
         config.subagent.model.model = Some("test-model".into());
@@ -483,6 +495,8 @@ mod tests {
         assert_eq!(payload["task_id"], "agent_codex_session:turn");
         assert_eq!(payload["result"]["task_id"], "agent_codex_session");
         assert_eq!(payload["result"]["scene_id"], "desktop-main");
+        assert_eq!(payload["scene_id"], "desktop-main");
+        assert!(payload["summary"].as_str().unwrap().contains("@work agent_codex_session"));
         assert_eq!(payload["result"]["result"], "Work result");
         assert_eq!(payload["result"]["portal_name"], "Test Portal");
         let internal = || NativeResult { task_id: "sub_worker".into(), event_id: "sub_worker:workflow".into(), executor: "internal".into(), ..body() };
@@ -497,6 +511,8 @@ mod tests {
         assert_eq!(receipt["delivered"], true);
         let payload = receiver.try_recv().unwrap();
         assert_eq!(payload["task_id"], "sub_worker:workflow");
+        assert_eq!(payload["scene_id"], "desktop-main");
+        assert!(payload["summary"].as_str().unwrap().contains(&format!("@work results {work_id}")));
         assert_eq!(payload["result"]["workflow"]["work_id"], work_id);
         assert_eq!(payload["result"]["workflow"]["review_task_id"], "agent_codex_review");
         server.abort();

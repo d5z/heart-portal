@@ -129,13 +129,14 @@ impl ToolHost {
         self.callback.set(url, token, portal_name);
     }
 
-    pub(crate) async fn deliver_work_result(&self, id: String, mut result: Value) -> Result<()> {
+    pub(crate) async fn deliver_work_result(&self, id: String, mut result: Value, summary: String) -> Result<()> {
         let config = self.callback.config().context("Heart callback is not configured")?;
         result["portal_name"] = Value::String(config.portal_name.clone());
         let payload = serde_json::json!({
             "source": "portal",
             "task_id": id,
-            "summary": format!("Work {}: {}", result["executor"].as_str().unwrap_or_default(), result["status"].as_str().unwrap_or_default()),
+            "scene_id": result["scene_id"],
+            "summary": summary,
             "result": result,
         });
         anyhow::ensure!(crate::heart_callback::deliver_callback(config, id, payload).await, "Heart did not accept the Work result");
@@ -423,6 +424,7 @@ impl ToolHost {
                 input_schema: serde_json::json!({
                     "type": "object",
                     "properties": {
+                        "include_metadata": {"type":"boolean","description":"For text files, return JSON with text, whole-file sha256, total_lines and truncated for conflict-aware edits. Default false returns plain text."},
                         "max_bytes": {"type":"integer","minimum":1,"maximum":100000,"description":"Text output budget (default 100000); applies to full and partial reads."},
                         "path": {
                             "type": "string",
@@ -447,7 +449,7 @@ impl ToolHost {
                 input_schema: serde_json::json!({
                     "type": "object",
                     "properties": {
-                        "expected_sha256": {"type":"string","description":"Optional sha256 from file_read; reject overwriting a changed file."},
+                        "expected_sha256": {"type":"string","description":"Optional sha256 from the latest file read or save; reject overwriting a changed file."},
                         "path": {
                             "type": "string",
                             "description": "Absolute or workspace-relative file path; outside/protected writes require approval in restricted modes"
@@ -475,11 +477,11 @@ impl ToolHost {
 
             tools.push(ToolInfo {
                 name: "portal_file_edit".to_string(),
-                description: "Apply focused exact-text edits instead of rewriting a whole file. Batch up to 64 edits to one file in a single call; all matches are validated before one atomic save. Optionally pass expected_sha256 from file_read to reject stale edits. Returns the saved local path and preview link; include preview_link in your reply and continue in the same scene.\n\nBehavior:\n- Single match: replaces it, shows surrounding context\n- Multiple matches with count=1 (default): errors asking for more specific text\n- count=-1: replace ALL occurrences".to_string(),
+                description: "Apply focused exact-text edits instead of rewriting a whole file. Batch up to 64 edits to one file in a single call; all matches are validated before one atomic save. Optionally pass expected_sha256 from the latest file read or save to reject stale edits. Returns the saved local path, sha256 and preview link; include preview_link in your reply and continue in the same scene.\n\nBehavior:\n- Single match: replaces it, shows surrounding context\n- Multiple matches with count=1 (default): errors asking for more specific text\n- count=-1: replace ALL occurrences".to_string(),
                 input_schema: serde_json::json!({
                     "type": "object",
                     "properties": {
-                        "expected_sha256": {"type":"string","description":"Optional sha256 from file_read; reject stale edits."},
+                        "expected_sha256": {"type":"string","description":"Optional sha256 from the latest file read or save; reject stale edits."},
                         "edits": {"type":"array","minItems":1,"maxItems":64,"description":"Ordered replacements applied to the same file in memory, then saved once. Use instead of top-level old_text/new_text.","items":{"type":"object","properties":{"old_text":{"type":"string"},"new_text":{"type":"string"},"count":{"type":"integer"},"unescape":{"type":"boolean"}},"required":["old_text","new_text"]}},
                         "path": {
                             "type": "string",
@@ -515,10 +517,9 @@ impl ToolHost {
                     "properties": {
                         "path": {
                             "type": "string",
-                            "description": "Absolute or workspace-relative directory path"
+                            "description": "Absolute or workspace-relative directory path. Defaults to the current workspace directory."
                         }
-                    },
-                    "required": ["path"]
+                    }
                 }),
             });
         }
@@ -526,7 +527,7 @@ impl ToolHost {
         if self.config.tools.screenshot {
             tools.push(ToolInfo {
                 name: "portal_screenshot".to_string(),
-                description: "Capture a screenshot of the screen or a specific window/region".to_string(),
+                description: "Capture the screen or a rectangular region to a PNG file".to_string(),
                 input_schema: serde_json::json!({
                     "type": "object",
                     "properties": {
@@ -536,11 +537,11 @@ impl ToolHost {
                         },
                         "region": {
                             "type": "string",
-                            "description": "Capture region: 'full' (entire screen), 'window' (frontmost window), or 'x,y,w,h' (rectangle). Default: 'full'"
+                            "description": "Capture region: 'full' (entire screen) or 'x,y,w,h' (rectangle). Default: 'full'"
                         },
                         "display": {
                             "type": "integer",
-                            "description": "Display number for multi-monitor (0-indexed). Default: main display"
+                            "description": "macOS display number (0-indexed). Omit for the main display."
                         }
                     }
                 }),
@@ -620,7 +621,11 @@ impl ToolHost {
         // never be offered a tool that fails on every call. The one exception
         // is setup, which is how a missing pi gets installed.
         if self.subagent.is_available() {
-            tools.extend(subagent::list_tools());
+            // Connected desktop chats hand off to SBS. Keep the wait RPC callable
+            // for existing synchronous clients without offering it to the chat model.
+            let callback_chat = self.client_handler.is_desktop() && self.callback.config().is_some();
+            tools.extend(subagent::list_tools().into_iter().filter(|tool|
+                !callback_chat || tool.name != "portal_subagent_wait"));
         } else if self.subagent.setup_offered() {
             tools.push(subagent::setup_tool());
         }
@@ -1260,7 +1265,7 @@ mod tests {
             .unwrap();
         assert_eq!(resp["isError"], true);
         let text = resp["content"][0]["text"].as_str().unwrap();
-        assert!(text.contains("no pi binary found"), "{text}");
+        assert!(text.contains("subagent runtime not found"), "{text}");
         let _ = std::fs::remove_dir_all(ws);
     }
 

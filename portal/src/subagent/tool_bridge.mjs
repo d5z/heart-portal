@@ -1,9 +1,10 @@
 import net from 'node:net';
-const definitions = /*PORTAL_TOOL_DEFINITIONS*/[];
-export default function portalTools(pi) {
+export const definitions = /*PORTAL_TOOL_DEFINITIONS*/[];
+export default function portalTools(pi, imageTools) {
   const names = definitions.map(tool => tool.name);
   for (const tool of definitions) pi.registerTool({
     name: tool.name, label: tool.name, description: tool.description,
+    promptSnippet: tool.promptSnippet, promptGuidelines: tool.promptGuidelines,
     parameters: tool.inputSchema,
     async execute(_id, args, signal) {
       const value = await new Promise((resolve, reject) => {
@@ -36,12 +37,62 @@ export default function portalTools(pi) {
           message || 'Portal denied the operation',
           value.failure_code,
           value.next_action,
+          (tool.name === 'web_read' || tool.name === 'web_search') && /\bbuiltin_search_user_quota\b/.test(message)
+            ? 'Being Home 当前账号的本项网页额度已用尽。停止重试此操作；若使用已有搜索摘要，请注明依据，勿声称已读取正文。' : undefined,
         ].filter(Boolean).join('\n'));
       }
+      if (tool.name === 'web_search') {
+        for (const block of value.content) {
+          if (block.type !== 'text' || block.text.length <= 1200) continue;
+          let page;
+          try { page = JSON.parse(block.text); } catch { continue; }
+          if (!Array.isArray(page?.results)) continue;
+          let shortened = false;
+          for (const [index, hit] of page.results.entries()) {
+            if (!Array.isArray(hit?.highlights) || !hit.highlights.every(text => typeof text === 'string')) continue;
+            const text = hit.highlights.join('\n');
+            // Keep the top hits substantive and retain links and dates for the remaining candidates.
+            const excerptChars = index < 2 ? 1000 : 400;
+            if (text.length <= excerptChars) continue;
+            hit.highlights = [text.slice(0, excerptChars).replace(/[\uD800-\uDBFF]$/, '') + '…'];
+            shortened = true;
+          }
+          if (shortened) page.excerpt_note = 'Long search highlights are shortened. Read the source URL to verify a claim in context.';
+          if (shortened) block.text = JSON.stringify(page);
+        }
+      }
+      if (imageTools && tool.name === 'portal_file_read') {
+        const image = value.content.find(part => part.type === 'image');
+        if (image) {
+          const resized = await imageTools.resizeImage(image);
+          if (resized?.wasResized) {
+            image.data = resized.data;
+            image.mimeType = resized.mimeType;
+            value.content.push({ type: 'text', text: imageTools.formatDimensionNote(resized) });
+          }
+        }
+      }
+      if (tool.name === 'portal_search' && value.truncated) {
+        value.content.push({ type: 'text', text: 'Search results truncated. Narrow the pattern or path to see more matches.' });
+      }
+      if ((tool.name === 'portal_file_write' || tool.name === 'portal_file_edit') && value.sha256) {
+        value.content.push({ type: 'text', text: `Saved sha256: ${value.sha256}\nThis is the digest of the saved bytes. Use it for the next guarded edit or report it directly. If the requested checks are complete, deliver now.` });
+      }
       const { duration_ms, total_output_bytes, truncated, exit_code } = value;
-      return { content: value.content, details: { duration_ms, total_output_bytes, truncated, exit_code } };
+      const details = { duration_ms, total_output_bytes, truncated, exit_code };
+      if ((tool.name === 'portal_file_write' || tool.name === 'portal_file_edit') && value.path) {
+        details.saved_file = { path: value.path, bytes: value.bytes };
+      }
+      return { content: value.content, details };
     }
   });
   pi.on('session_start', () => pi.setActiveTools(names));
-  pi.on('tool_call', event => names.includes(event.toolName) ? undefined : { block:true, reason:'Only Portal broker tools are allowed' });
+  let clippedReply = false;
+  pi.on('message_end', ({ message }) => {
+    if (message.role === 'assistant') clippedReply = message.stopReason === 'length';
+  });
+  pi.on('tool_call', event => {
+    if (!names.includes(event.toolName)) return { block: true, reason: 'Only Portal broker tools are allowed' };
+    if (clippedReply) return { block: true, reason: 'The model reached its output limit before finishing this response. This operation did not run. Use the evidence already gathered and submit a shorter complete operation.' };
+  });
 }

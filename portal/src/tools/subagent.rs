@@ -17,7 +17,7 @@ use crate::subagent::{
     Budget, ModelConfigUpdate, SpawnRequest, SubagentManager, DEFAULT_LOG_LIMIT,
     DEFAULT_SESSION_KEY, SETUP_GUIDANCE,
 };
-use crate::tools::{value_as_u64, ToolInfo};
+use crate::tools::{value_as_bool, value_as_u64, ToolInfo};
 
 /// Hard floor/ceiling on a per-task wall clock, mirroring the tool schema.
 const MIN_TIMEOUT_SECS: u64 = 30;
@@ -25,8 +25,8 @@ const MAX_TIMEOUT_SECS: u64 = 21_600;
 const MAX_MAX_CONTINUATIONS: u64 = u32::MAX as u64;
 /// `portal_process`-compatible long-poll cap.
 const MAX_LOG_TIMEOUT_MS: u64 = 300_000;
-const DEFAULT_WAIT_TIMEOUT_MS: u64 = 8_000;
-const MAX_WAIT_TIMEOUT_MS: u64 = 15_000;
+const DEFAULT_WAIT_TIMEOUT_MS: u64 = 45_000;
+const MAX_WAIT_TIMEOUT_MS: u64 = 90_000;
 const MAX_WAIT_TASKS: usize = 16;
 
 pub const TOOL_NAMES: [&str; 6] = [
@@ -58,7 +58,7 @@ pub fn list_tools() -> Vec<ToolInfo> {
     vec![
         ToolInfo {
             name: "portal_subagent_spawn".to_string(),
-            description: "Delegate a self-contained task to your subagent. Returns its task_id and session immediately. Launch independent tasks before waiting and use separate sessions. When the user expects a result in this chat, wait with portal_subagent_wait and report the result in the same turn. For explicitly background work, return the task_id and handle the inbox callback in its originating scene. The built-in desktop runtime creates a fresh conversation for independent tasks. Reuse the returned session in the same scene and working directory to continue with its prior messages and tool results. Use this for work that needs judgment and several steps; use portal_exec for a single command.".to_string(),
+            description: "Delegate a self-contained task to your subagent. Returns its task_id and session immediately. Launch independent tasks in separate sessions. In chat, acknowledge the accepted tasks and end the dispatch turn immediately. Completion triggers a separate inbox callback for SBS to read the saved outcome and report back to the originating scene. The built-in desktop runtime creates a fresh conversation for independent tasks. Reuse the returned session in the same scene and working directory to continue with its prior messages and tool results. Use this for work that needs judgment and several steps; use portal_exec for a single command.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -118,7 +118,7 @@ pub fn list_tools() -> Vec<ToolInfo> {
         },
         ToolInfo {
             name: "portal_subagent_wait".to_string(),
-            description: "Wait until at least one specified subagent task reaches a terminal state. In the Being act tool use: portal_subagent_wait task_ids=id1,id2 timeout_ms=15000. Returns completed tasks with status, result preview and callback state, plus pending_task_ids. Pass only pending_task_ids to a later wait. A wait timeout leaves the tasks running. For a full saved result use portal_subagent_log with stream=result. If callback is unconfirmed, Portal restarted before recording delivery. Read the saved result. The inbox callback may also arrive for the same task_id; process each outcome once.".to_string(),
+            description: "For a workflow with a dependent step or an explicit synchronous wait, wait for specified subagent tasks to finish (up to 90s per call; set wait_all=true to wait until all specified tasks finish at once). In the Being act tool use: portal_subagent_wait task_ids=id1,id2 timeout_ms=45000 wait_all=true. Returns completed tasks with status, saved result (up to 16 KiB; check result_truncated and use portal_subagent_log with stream=result only if truncated), result_head, and callback state, plus pending_task_ids. Pass only pending_task_ids to a later wait. A wait timeout leaves tasks running. The inbox callback may also arrive for the same task_id; process each outcome once.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -129,7 +129,8 @@ pub fn list_tools() -> Vec<ToolInfo> {
                             {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": MAX_WAIT_TASKS, "uniqueItems": true}
                         ]
                     },
-                    "timeout_ms": {"type": "integer", "minimum": 1, "maximum": MAX_WAIT_TIMEOUT_MS, "default": DEFAULT_WAIT_TIMEOUT_MS}
+                    "timeout_ms": {"type": "integer", "minimum": 1, "maximum": MAX_WAIT_TIMEOUT_MS, "default": DEFAULT_WAIT_TIMEOUT_MS},
+                    "wait_all": {"type": "boolean", "default": false, "description": "If true, wait until all task_ids finish (or timeout_ms elapses) instead of returning on the first completion."}
                 },
                 "required": ["task_ids"]
             }),
@@ -162,7 +163,7 @@ pub fn list_tools() -> Vec<ToolInfo> {
         },
         ToolInfo {
             name: "portal_subagent_control".to_string(),
-            description: "Control a Work task. 'continue' resumes a finished task with its task history and records a linked follow-up, including with a stateless runtime or after restart. 'steer' injects guidance after the current turn; 'follow_up' adds work to run once the task would otherwise finish; 'cancel' ends it deliberately, returns the partial result, and suppresses the completion notification (like portal_process kill).".to_string(),
+            description: "Control a subagent task, including tasks dispatched through Work. 'retry' reruns an unsuccessfully ended task using its original instructions. 'continue' resumes a finished task with its task history and records a linked follow-up, including with a stateless runtime or after restart. 'steer' injects guidance after the current turn; 'follow_up' adds work to run once the task would otherwise finish; 'cancel' ends it deliberately, returns the partial result, and suppresses the completion notification (like portal_process kill).".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -181,7 +182,7 @@ pub fn list_tools() -> Vec<ToolInfo> {
         },
         ToolInfo {
             name: "portal_subagent_setup".to_string(),
-            description: "Configure your sub-agent's LLM provider, model, and API key. Run without arguments to see current config (key is masked). Required before first use if no provider is configured. Pass an empty string to clear a field. If the pi agent binary is not installed yet, this installs Portal's pinned copy first (needs npm).".to_string(),
+            description: "Configure your sub-agent's LLM provider, model, and API key. Run without arguments to see current config (key is masked). Required before first use if no provider is configured. Pass an empty string to clear a field. Desktop includes the subagent runtime. A standalone Portal can install its pinned runtime when needed.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -319,7 +320,11 @@ async fn wait(manager: &SubagentManager, arguments: Value, scene: Option<&str>) 
         Some(value) => value_as_u64(value).filter(|ms| (1..=MAX_WAIT_TIMEOUT_MS).contains(ms))
             .with_context(|| format!("timeout_ms must be an integer between 1 and {MAX_WAIT_TIMEOUT_MS}"))?,
     };
-    manager.wait(&task_ids, std::time::Duration::from_millis(timeout_ms), scene).await
+    let wait_all = match arguments.get("wait_all") {
+        None | Some(Value::Null) => false,
+        Some(value) => value_as_bool(value).context("wait_all must be a boolean")?,
+    };
+    manager.wait(&task_ids, std::time::Duration::from_millis(timeout_ms), wait_all, scene).await
 }
 
 async fn log(manager: &Arc<SubagentManager>, arguments: Value) -> Result<Value> {
@@ -358,12 +363,13 @@ async fn control(manager: &Arc<SubagentManager>, arguments: Value, images: Vec<c
 
     match action {
         "steer" | "follow_up" => {
-            let message = arguments
-                .get("message")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow::anyhow!("Missing 'message' for {action}"))?;
+            let message = match arguments.get("message") {
+                Some(Value::String(s)) => s.as_str(),
+                None if !images.is_empty() => "",
+                _ => anyhow::bail!("Missing 'message' for {action}"),
+            };
             manager
-                .steer(task_id, message, action == "follow_up")
+                .steer_with_images(task_id, message, action == "follow_up", images)
                 .await?;
             Ok(json!({ "ok": true, "queued": action }))
         }
@@ -422,7 +428,7 @@ async fn setup(manager: &Arc<SubagentManager>, arguments: Value) -> Result<Value
             "hint": if needs_setup {
                 SETUP_GUIDANCE
             } else if !pi_installed {
-                "The pi agent binary is not installed and could not be installed \
+                "The subagent runtime is not installed and could not be installed \
                  automatically; see install_error."
             } else {
                 "Configured. Call with provider/model/api_key/thinking to change; \
@@ -436,12 +442,12 @@ async fn setup(manager: &Arc<SubagentManager>, arguments: Value) -> Result<Value
         String::from("Sub-agent configured. You can now use portal_subagent_spawn.")
     } else {
         String::from(
-            "Model saved, but the pi agent binary is not installed so portal_subagent_spawn \
+            "Model saved, but the subagent runtime is not installed so portal_subagent_spawn \
              is not available yet; see install_error.",
         )
     };
     if outcome.daemon_restarted {
-        note.push_str(" The pi daemon was restarted so the new credentials take effect; \
+        note.push_str(" The subagent runtime was restarted so the new credentials take effect; \
              existing sessions resume from their files on the next spawn.");
     }
     Ok(json!({

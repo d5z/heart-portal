@@ -138,11 +138,6 @@ fn grep_workspace_with_policy(
         })
         .filter_map(|e| e.ok())
     {
-        if out.len() >= max_matches {
-            result.truncated = true;
-            break;
-        }
-
         let path = entry.path();
         // Never follow a nested symlink/reparse point. `follow_links(false)`
         // prevents directory traversal, while this also protects file reads.
@@ -186,10 +181,11 @@ fn grep_workspace_with_policy(
         };
 
         for (i, line) in text.lines().enumerate() {
-            if out.len() >= max_matches {
-                break;
-            }
             if re.is_match(line) {
+                if out.len() == max_matches {
+                    result.truncated = true;
+                    break;
+                }
                 let found = GrepMatch {
                     path: rel.clone(),
                     line: i + 1,
@@ -209,7 +205,6 @@ fn grep_workspace_with_policy(
     }
 
     result.items = out;
-    result.truncated |= result.items.len() >= max_matches;
     result.skipped_directories = skipped_directories;
     Ok(result)
 }
