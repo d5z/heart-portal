@@ -30,6 +30,14 @@ pub(crate) struct Runtime {
     pub node: Interpreter,
 }
 
+impl Runtime {
+    pub(crate) fn bin_paths(&self) -> [PathBuf; 2] {
+        [&self.python, &self.node].map(|interpreter| {
+            self.root.join(&interpreter.path).parent().unwrap().to_owned()
+        })
+    }
+}
+
 pub(crate) fn bundled_runtime() -> Result<Option<Runtime>> {
     let root = if let Some(path) = std::env::var_os("HEART_PORTAL_RUNTIME_DIR") {
         PathBuf::from(path)
@@ -75,10 +83,20 @@ fn load_runtime(root: &Path) -> Result<Option<Runtime>> {
             interpreter
                 .path
                 .components()
-                .all(|part| matches!(part, std::path::Component::Normal(_)))
-                && root.join(&interpreter.path).is_file(),
+                .all(|part| matches!(part, std::path::Component::Normal(_))),
             "Bundled interpreter is missing or has an invalid path; repair the Portal package"
         );
+        let metadata = root.join(&interpreter.path).metadata()
+            .context("Bundled interpreter is missing; repair the Portal package")?;
+        anyhow::ensure!(metadata.is_file(), "Bundled interpreter is not a file; repair the Portal package");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            anyhow::ensure!(
+                metadata.permissions().mode() & 0o111 != 0,
+                "Bundled interpreter is not executable; repair the Portal package"
+            );
+        }
     }
     Ok(Some(Runtime {
         root,
@@ -87,14 +105,21 @@ fn load_runtime(root: &Path) -> Result<Option<Runtime>> {
     }))
 }
 
-pub(crate) fn prepare(config: &PortalConfig) -> Result<Environment> {
+pub(crate) fn prepare(config: &PortalConfig, cwd: &Path) -> Result<Environment> {
     let runtime = bundled_runtime()?;
-    let variables = prepare_environment(config, runtime.as_ref())?;
+    let variables = prepare_environment(config, cwd, runtime.as_ref())?;
     Ok(Environment { variables, runtime })
+}
+
+/// Prefer tools installed in this command's project, without scanning parents.
+pub(crate) fn project_tool_paths(cwd: &Path) -> impl Iterator<Item = PathBuf> {
+    let venv = if cfg!(windows) { ".venv/Scripts" } else { ".venv/bin" };
+    [cwd.join(venv), cwd.join("node_modules/.bin")].into_iter().filter(|path| path.is_dir())
 }
 
 fn prepare_environment(
     config: &PortalConfig,
+    cwd: &Path,
     bundled: Option<&Runtime>,
 ) -> Result<BTreeMap<String, String>> {
     let root = super::tools::file::canonical_workspace_root(config)?;
@@ -130,28 +155,10 @@ fn prepare_environment(
         super::tools::file::authorize_write(config, &path)?;
         std::fs::create_dir_all(path)?;
     }
-    let mut paths = Vec::new();
+    let mut paths: Vec<_> = project_tool_paths(cwd).collect();
     if let Some(runtime) = bundled {
-        paths.push(
-            runtime
-                .root
-                .join(&runtime.python.path)
-                .parent()
-                .unwrap()
-                .to_owned(),
-        );
-        paths.push(
-            runtime
-                .root
-                .join(&runtime.node.path)
-                .parent()
-                .unwrap()
-                .to_owned(),
-        );
+        paths.extend(runtime.bin_paths());
     }
-    // Project executables remain available after the release-owned interpreters.
-    #[cfg(unix)]
-    paths.extend([root.join(".venv/bin"), root.join("node_modules/.bin")]);
     #[cfg(target_os = "macos")]
     paths.extend(
         [
@@ -166,7 +173,6 @@ fn prepare_environment(
     );
     #[cfg(windows)]
     {
-        paths.push(root.join(".venv/Scripts"));
         let system = PathBuf::from(
             std::env::var_os("SystemRoot")
                 .ok_or_else(|| anyhow::anyhow!("SystemRoot unavailable"))?,
@@ -176,10 +182,6 @@ fn prepare_environment(
             system.clone(),
             system.join("System32/WindowsPowerShell/v1.0"),
         ]);
-        // Keep project-local command shims discoverable on Windows too. npm
-        // writes them to node_modules/.bin, and direct `python` calls should
-        // use a venv created in the current workspace when one exists.
-        paths.push(root.join("node_modules/.bin"));
         // cmd wrappers (including npm.cmd) cannot use canonicalize's extended
         // path prefix. Keep ordinary absolute paths in the command search path.
         for path in &mut paths {
@@ -233,8 +235,8 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let mut config = PortalConfig::default();
         config.security.workspace_root = root.clone();
-        let first = prepare(&config).unwrap().variables;
-        assert_eq!(first, prepare(&config).unwrap().variables);
+        let first = prepare(&config, &root).unwrap().variables;
+        assert_eq!(first, prepare(&config, &root).unwrap().variables);
         for key in [
             "HOME",
             "TMPDIR",
@@ -268,7 +270,7 @@ mod tests {
         config.security.permission_mode = crate::config::PermissionMode::Supervised;
         config.security.workspace_root = root.clone();
         config.prepare_workspace().unwrap();
-        assert!(prepare(&config).is_err());
+        assert!(prepare(&config, &root).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -11,10 +11,8 @@ pub fn shell_command(config: &PortalConfig, source: &str, workdir: &str, shell: 
         let mut command = Command::new(shell.program());
         configure_shell_command(&mut command, source, config, workdir, shell);
         if let Some(runtime) = crate::task_environment::bundled_runtime()? {
-            let mut paths = vec![runtime.root.join(runtime.python.path).parent().unwrap().to_owned(),
-                runtime.root.join(runtime.node.path).parent().unwrap().to_owned()];
-            #[cfg(windows)]
-            paths.extend([directory.join("node_modules/.bin"), directory.join(".venv/Scripts")]);
+            let mut paths: Vec<_> = crate::task_environment::project_tool_paths(&directory).collect();
+            paths.extend(runtime.bin_paths());
             // Preserve the platform paths configure_shell_command already supplied.
             let configured_path = command.as_std().get_envs()
                 .find_map(|(key, value)| (key == "PATH").then_some(value).flatten())

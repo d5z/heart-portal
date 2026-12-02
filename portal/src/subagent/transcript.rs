@@ -14,8 +14,10 @@
 //! [12:03:01] agent_end
 //! ```
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::time;
 
@@ -51,6 +53,7 @@ pub struct EventDigest {
 pub struct Transcript {
     buffer: Arc<AsyncMutex<OutputBuffer>>,
     notify: Arc<Notify>,
+    file: Option<PathBuf>,
 }
 
 impl Default for Transcript {
@@ -74,13 +77,30 @@ impl Transcript {
         Self {
             buffer: Arc::new(AsyncMutex::new(OutputBuffer::new(TRANSCRIPT_MAX_BYTES))),
             notify: Arc::new(Notify::new()),
+            file: None,
         }
+    }
+
+    pub fn for_task(file: PathBuf) -> Self {
+        Self { file: Some(file), ..Self::new() }
     }
 
     /// Append a pre-rendered line (used for Portal's own annotations, e.g.
     /// "task cancelled by the being").
     pub async fn append_line(&self, line: &str) {
         let mut buf = self.buffer.lock().await;
+        if let Some(path) = &self.file {
+            let mut options = tokio::fs::OpenOptions::new();
+            options.create(true).append(true);
+            #[cfg(unix)]
+            options.mode(0o600);
+            let result = async {
+                let mut file = options.open(path).await?;
+                file.write_all(format!("{line}\n").as_bytes()).await?;
+                file.flush().await
+            }.await;
+            if let Err(error) = result { tracing::warn!(%error, "Could not write subagent task transcript"); }
+        }
         buf.append(line);
         buf.append("\n");
         drop(buf);
@@ -110,6 +130,9 @@ impl Transcript {
             .then(|| time::Instant::now() + Duration::from_millis(timeout_ms));
 
         loop {
+            let changed = self.notify.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
             let page = {
                 let buf = self.buffer.lock().await;
                 let (output, next_offset) = buf.bytes_range(offset, limit)?;
@@ -133,7 +156,7 @@ impl Transcript {
                 return Ok(page);
             }
             tokio::select! {
-                _ = self.notify.notified() => {}
+                _ = changed => {}
                 _ = time::sleep_until(deadline) => {}
             }
         }
@@ -147,6 +170,37 @@ impl Transcript {
     pub async fn total_bytes(&self) -> u64 {
         self.buffer.lock().await.total_written()
     }
+}
+
+pub(super) async fn save_task_text(path: &Path, text: &str) -> anyhow::Result<()> {
+    let temporary = path.with_added_extension("tmp");
+    let mut options = tokio::fs::OpenOptions::new();
+    options.create(true).truncate(true).write(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.open(&temporary).await?;
+    file.write_all(text.as_bytes()).await?;
+    file.flush().await?;
+    drop(file);
+    tokio::fs::rename(temporary, path).await?;
+    Ok(())
+}
+
+pub(super) async fn read_task_page(path: &Path, offset: u64, limit: usize) -> anyhow::Result<TranscriptPage> {
+    let mut file = tokio::fs::File::open(path).await?;
+    let metadata = file.metadata().await?;
+    let total = metadata.len();
+    let offset = offset.min(total);
+    file.seek(SeekFrom::Start(offset)).await?;
+    let mut output = Vec::new();
+    file.take((limit.min(TRANSCRIPT_MAX_BYTES) as u64).min(total - offset)).read_to_end(&mut output).await?;
+    if let Err(error) = std::str::from_utf8(&output) {
+        anyhow::ensure!(error.error_len().is_none(), "offset must be a UTF-8 character boundary; use next_offset from the previous response");
+        anyhow::ensure!(error.valid_up_to() > 0, "limit is too small for the next UTF-8 character; use at least 4 bytes");
+        output.truncate(error.valid_up_to());
+    }
+    let idle_s = metadata.modified().ok().and_then(|stamp| stamp.elapsed().ok()).map_or(0, |age| age.as_secs());
+    Ok(TranscriptPage { next_offset: offset + output.len() as u64, output, truncated: false, idle_s, total_output_bytes: total })
 }
 
 /// What the event means for task bookkeeping.
@@ -187,10 +241,9 @@ pub fn render(event: &SessionEventBody) -> Option<String> {
         "tool_execution_end" => {
             let outcome = match event.rest.get("error") {
                 Some(e) if !e.is_null() => format!("error: {}", clamp(&compact(e), 200)),
-                _ => event
-                    .str_field("status")
-                    .unwrap_or("ok")
-                    .to_string(),
+                _ => event.str_field("status").unwrap_or(
+                    if event.rest.get("isError").and_then(|v| v.as_bool()) == Some(true) { "error" } else { "ok" }
+                ).to_string(),
             };
             let secs = event
                 .f64_field("durationMs")
@@ -228,12 +281,16 @@ pub fn render(event: &SessionEventBody) -> Option<String> {
                 .unwrap_or_default();
             format!("turn_end{tokens}")
         }
-        "compaction_start" => "compaction_start (auto)".to_string(),
-        "compaction_end" => "compaction_end".to_string(),
+        "compaction_start" | "auto_compaction_start" => "compaction_start (auto)".to_string(),
+        "compaction_end" | "auto_compaction_end" => "compaction_end".to_string(),
         "auto_retry_start" => {
-            let reason = event.str_field("reason").unwrap_or("unspecified");
+            let reason = event.str_field("reason").or_else(|| event.str_field("errorMessage")).unwrap_or("unspecified");
+            let reason = clamp(reason, 200);
             format!("auto_retry ({reason})")
         }
+        "auto_retry_end" => if event.rest.get("success").and_then(|v| v.as_bool()) == Some(true) {
+            "auto_retry succeeded".to_string()
+        } else { "auto_retry stopped".to_string() },
         "refine_complete" => "harness refined".to_string(),
         "refine_failed" => {
             let reason = event.str_field("error").unwrap_or("unspecified");

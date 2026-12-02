@@ -381,18 +381,7 @@ pub fn run(request: &Request) -> Result<u32> {
     config.security.workspace_root = root.clone();
     config.security.permission_mode = crate::config::PermissionMode::Supervised;
     config.config_path = request.protected_paths.first().cloned();
-    let mut task_environment = crate::task_environment::prepare(&config)?;
-    // A command may target a nested project. Put only that directory's local
-    // shims in front of the bundled tools; do not scan ancestors or inherit a
-    // host PATH into the AppContainer.
-    if let Some(path) = task_environment.variables.get_mut("PATH") {
-        let mut local = vec![cwd.join("node_modules/.bin"), cwd.join(".venv/Scripts")];
-        local.retain(|entry| entry.is_dir());
-        if !local.is_empty() {
-            local.extend(std::env::split_paths(path));
-            *path = std::env::join_paths(local)?.to_string_lossy().into_owned();
-        }
-    }
+    let task_environment = crate::task_environment::prepare(&config, &cwd)?;
     // Resolve once and fail closed if an explicitly protected configuration is
     // missing. Silently dropping it would turn its old location into writable data.
     let protected_paths = request.protected_paths.iter().map(|p| p.canonicalize()

@@ -1,15 +1,14 @@
 //! MCP tools `portal_subagent_*` — delegate work to the being's sub-agent.
 //!
-//! Five tools (PRD §6): `spawn` starts a task and returns immediately,
+//! `spawn` starts a task and returns immediately, `wait` collects completions,
 //! `status` shows what is happening, `log` is the pullable transcript,
 //! `control` steers, follows up, or cancels, and `setup` lets the being pick
 //! the sub-agent's LLM provider, model and key without touching the server.
 //!
-//! The being never receives a result here: completion arrives in their inbox
-//! through Portal's callback. That asymmetry is the whole point — the being
-//! and the sub-agent alternate instead of one blocking on the other.
+//! Completion arrives asynchronously through Portal's callback. When the
+//! current Being turn depends on the outcome, it can also wait for it directly.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -26,10 +25,14 @@ const MAX_TIMEOUT_SECS: u64 = 21_600;
 const MAX_MAX_CONTINUATIONS: u64 = u32::MAX as u64;
 /// `portal_process`-compatible long-poll cap.
 const MAX_LOG_TIMEOUT_MS: u64 = 300_000;
+const DEFAULT_WAIT_TIMEOUT_MS: u64 = 8_000;
+const MAX_WAIT_TIMEOUT_MS: u64 = 15_000;
+const MAX_WAIT_TASKS: usize = 16;
 
-pub const TOOL_NAMES: [&str; 5] = [
+pub const TOOL_NAMES: [&str; 6] = [
     "portal_subagent_spawn",
     "portal_subagent_status",
+    "portal_subagent_wait",
     "portal_subagent_log",
     "portal_subagent_control",
     "portal_subagent_setup",
@@ -55,17 +58,21 @@ pub fn list_tools() -> Vec<ToolInfo> {
     vec![
         ToolInfo {
             name: "portal_subagent_spawn".to_string(),
-            description: "Delegate a self-contained task to your sub-agent. Returns immediately with a task_id; when the task finishes Portal notifies you through your inbox with the result — let go of it instead of polling. In daemon mode, tasks in the same `session` share accumulated working memory; restricted client-model mode runs each task in a fresh process, while files remain shared. Use one session per project or scene when the selected runtime supports it. Use this for work that needs judgement and many steps; use portal_exec for a single command.".to_string(),
+            description: "Delegate a self-contained task to your subagent. Returns its task_id and session immediately. Launch independent tasks before waiting and use separate sessions. When the user expects a result in this chat, wait with portal_subagent_wait and report the result in the same turn. For explicitly background work, return the task_id and handle the inbox callback in its originating scene. The built-in desktop runtime creates a fresh conversation for independent tasks. Reuse the returned session in the same scene and working directory to continue with its prior messages and tool results. Use this for work that needs judgment and several steps; use portal_exec for a single command.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "brief": {
                         "type": "string",
-                        "description": "What to do. Self-contained; the sub-agent cannot ask you questions. State the deliverable and the evidence that counts as done. Only name tools known to be available to the child."
+                        "description": "What to do. Self-contained; the sub-agent cannot ask you questions. Identify existing input paths and the expected deliverable. Preserve supplied inputs when delegating a calculation or verification. If an input is missing, report it instead of inventing sample data. Only name tools known to be available to the child."
+                    },
+                    "request_id": {
+                        "type": "string",
+                        "description": "Optional launch ID for this chat. If the launch reply is lost, resubmit the same arguments and attachments with the same ID to recover the original task while it is retained. Use a new ID for a new task."
                     },
                     "session": {
                         "type": "string",
-                        "description": "Session key (e.g. scene or project id). Default \"default\". Same key ⇒ same accumulated working memory."
+                        "description": "Conversation key. Omit it to start an independent built-in desktop task, or reuse the returned key in the same scene and working directory to continue. An explicitly configured legacy runtime follows its own session behavior."
                     },
                     "workdir": {
                         "type": "string",
@@ -91,8 +98,8 @@ pub fn list_tools() -> Vec<ToolInfo> {
                         "enum": ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
                     },
                     "scene_id": {
-                        "type": "string",
-                        "description": "Opaque id echoed back in the callback as result.scene_id."
+                        "type": ["string", "null"],
+                        "description": "Use the exact scene_id from the current desktop chat notice. A relay that supplies the calling scene fills this automatically. Only use null for autonomous work with no originating chat."
                     }
                 },
                 "required": ["brief"]
@@ -100,7 +107,7 @@ pub fn list_tools() -> Vec<ToolInfo> {
         },
         ToolInfo {
             name: "portal_subagent_status".to_string(),
-            description: "What your sub-agent is doing: daemon health, sessions, running tasks (elapsed, turns, last tool) and recently finished ones. Omit task_id for the whole picture; pass one for the full row including the head of its result.".to_string(),
+            description: "What your sub-agent is doing: daemon health, sessions, running tasks (elapsed, turns, last tool) and recently finished ones. Omit task_id for the current chat’s tasks; pass one for the full row including the head of its result.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -110,12 +117,31 @@ pub fn list_tools() -> Vec<ToolInfo> {
             }),
         },
         ToolInfo {
+            name: "portal_subagent_wait".to_string(),
+            description: "Wait until at least one specified subagent task reaches a terminal state. In the Being act tool use: portal_subagent_wait task_ids=id1,id2 timeout_ms=15000. Returns completed tasks with status, result preview and callback state, plus pending_task_ids. Pass only pending_task_ids to a later wait. A wait timeout leaves the tasks running. For a full saved result use portal_subagent_log with stream=result. If callback is unconfirmed, Portal restarted before recording delivery. Read the saved result. The inbox callback may also arrive for the same task_id; process each outcome once.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "task_ids": {
+                        "description": "Comma-separated task IDs (no spaces in Being act), or an array of task IDs.",
+                        "anyOf": [
+                            {"type": "string", "minLength": 1},
+                            {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": MAX_WAIT_TASKS, "uniqueItems": true}
+                        ]
+                    },
+                    "timeout_ms": {"type": "integer", "minimum": 1, "maximum": MAX_WAIT_TIMEOUT_MS, "default": DEFAULT_WAIT_TIMEOUT_MS}
+                },
+                "required": ["task_ids"]
+            }),
+        },
+        ToolInfo {
             name: "portal_subagent_log".to_string(),
-            description: "Transcript of a task's session: tool calls, assistant messages, compactions. Same paging as portal_process — use the returned next_offset, and timeout_ms to wait for new lines. Optional: the result comes to your inbox on its own.".to_string(),
+            description: "Read a subagent's transcript, JSONL execution events, or saved final result. Use next_offset for the next page. Set stream=result to recover the full result after completion, even when inbox delivery failed.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "task_id": {"type": "string"},
+                    "stream": {"type": "string", "enum": ["transcript", "events", "result"], "default": "transcript", "description": "JSONL events are UTF-8 bytes. Concatenate pages before parsing any line split across pages."},
                     "offset": {
                         "type": "integer",
                         "minimum": 0,
@@ -147,7 +173,7 @@ pub fn list_tools() -> Vec<ToolInfo> {
                     "task_id": {"type": "string"},
                     "message": {
                         "type": "string",
-                        "description": "continue: new request for a finished task; steer: inject after the current turn; follow_up: run after the task would otherwise finish. Not used by cancel."
+                        "description": "continue: a new request in the latest finished task's conversation; steer: inject after the current turn; follow_up: run after the task would otherwise finish. Not used by cancel."
                     }
                 },
                 "required": ["action", "task_id"]
@@ -189,7 +215,7 @@ pub async fn handle(
     tool_name: &str,
     arguments: Value,
 ) -> Result<Value> {
-    handle_with_images(manager, tool_name, arguments, Vec::new(), false).await
+    handle_with_images(manager, tool_name, arguments, Vec::new(), false, None).await
 }
 
 pub(crate) async fn handle_with_images(
@@ -198,13 +224,22 @@ pub(crate) async fn handle_with_images(
     arguments: Value,
     images: Vec<crate::subagent::work::WorkImage>,
     defer_callback: bool,
+    scene: Option<&str>,
 ) -> Result<Value> {
     if tool_name == "portal_subagent_setup" && manager.inherits_model() && arguments.as_object().is_some_and(|a| !a.is_empty()) {
         return Ok(err("Subagent automatically inherits the Being model. Change the existing client model settings instead."));
     }
+    if matches!(tool_name, "portal_subagent_status" | "portal_subagent_log" | "portal_subagent_control") {
+        if let (Some(scene), Some(id)) = (scene, arguments["task_id"].as_str()) {
+            if !manager.task_in_scene(id, scene).await {
+                return Ok(err("当前聊天没有这个任务，请在任务所属的聊天中操作"));
+            }
+        }
+    }
     let result = match tool_name {
-        "portal_subagent_spawn" => spawn(manager, arguments, images, defer_callback).await,
-        "portal_subagent_status" => status(manager, arguments).await,
+        "portal_subagent_spawn" => spawn(manager, arguments, images, defer_callback, scene).await,
+        "portal_subagent_status" => status(manager, arguments, scene).await,
+        "portal_subagent_wait" => wait(manager, arguments, scene).await,
         "portal_subagent_log" => log(manager, arguments).await,
         "portal_subagent_control" => control(manager, arguments, images).await,
         "portal_subagent_setup" => setup(manager, arguments).await,
@@ -219,7 +254,7 @@ pub(crate) async fn handle_with_images(
     })
 }
 
-async fn spawn(manager: &Arc<SubagentManager>, arguments: Value, images: Vec<crate::subagent::work::WorkImage>, defer_callback: bool) -> Result<Value> {
+async fn spawn(manager: &Arc<SubagentManager>, arguments: Value, images: Vec<crate::subagent::work::WorkImage>, defer_callback: bool, scene: Option<&str>) -> Result<Value> {
     let brief = match arguments.get("brief") {
         Some(Value::String(value)) => value.clone(),
         Some(value) => anyhow::bail!("'brief' must be a string, got {value}"),
@@ -240,14 +275,51 @@ async fn spawn(manager: &Arc<SubagentManager>, arguments: Value, images: Vec<cra
         thinking: optional_string(&arguments, "thinking")?.map(|value| value.to_ascii_lowercase()),
         scene_id: optional_string(&arguments, "scene_id")?,
     };
+    if let Some(scene) = scene {
+        anyhow::ensure!(req.scene_id.as_deref() == Some(scene), "请省略 scene_id，Portal 会使用当前聊天");
+    }
 
-    Ok(manager.spawn_with_images(req, images, defer_callback).await?.to_json())
+    let launch = if let Some(id) = optional_string(&arguments, "request_id")? {
+        use sha2::{Digest, Sha256};
+        anyhow::ensure!(!id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b)),
+            "request_id 必须是 1–128 个字母、数字或 -_.: 字符");
+        anyhow::ensure!(scene.is_some(), "request_id 必须在当前聊天中使用");
+        let attachments: Vec<_> = images.iter().map(|image| image.submission_identity()).collect();
+        let mut identity = json!([arguments, attachments, defer_callback]);
+        identity.sort_all_objects();
+        Some((id, format!("{:x}", Sha256::digest(serde_json::to_vec(&identity)?))))
+    } else { None };
+    manager.spawn_with_images(req, images, defer_callback, launch).await
 }
 
-async fn status(manager: &Arc<SubagentManager>, arguments: Value) -> Result<Value> {
+async fn status(manager: &Arc<SubagentManager>, arguments: Value, scene: Option<&str>) -> Result<Value> {
     let task_id = arguments.get("task_id").and_then(|v| v.as_str());
     let session = arguments.get("session").and_then(|v| v.as_str());
-    manager.status(task_id, session).await
+    manager.status(task_id, session, scene).await
+}
+
+async fn wait(manager: &SubagentManager, arguments: Value, scene: Option<&str>) -> Result<Value> {
+    let task_ids: Vec<&str> = match arguments.get("task_ids") {
+        Some(Value::Array(ids)) => ids.iter().map(|id| id.as_str().context("task_ids must contain strings")).collect::<Result<_>>()?,
+        // Being's act bridge transports arguments as text, including array literals.
+        Some(Value::String(ids)) => {
+            let ids = ids.trim();
+            let list = ids.strip_prefix('[').and_then(|ids| ids.strip_suffix(']')).unwrap_or(ids);
+            list.split(',').take(MAX_WAIT_TASKS + 1).map(|id| id.trim().trim_matches('"')).collect()
+        }
+        _ => anyhow::bail!("task_ids must be a comma-separated string or an array"),
+    };
+    anyhow::ensure!((1..=MAX_WAIT_TASKS).contains(&task_ids.len()), "task_ids must contain 1–{MAX_WAIT_TASKS} task IDs");
+    for (index, id) in task_ids.iter().enumerate() {
+        anyhow::ensure!(!id.trim().is_empty(), "task_ids must contain nonempty strings");
+        anyhow::ensure!(!task_ids[..index].contains(id), "task_ids must be unique");
+    }
+    let timeout_ms = match arguments.get("timeout_ms") {
+        None => DEFAULT_WAIT_TIMEOUT_MS,
+        Some(value) => value_as_u64(value).filter(|ms| (1..=MAX_WAIT_TIMEOUT_MS).contains(ms))
+            .with_context(|| format!("timeout_ms must be an integer between 1 and {MAX_WAIT_TIMEOUT_MS}"))?,
+    };
+    manager.wait(&task_ids, std::time::Duration::from_millis(timeout_ms), scene).await
 }
 
 async fn log(manager: &Arc<SubagentManager>, arguments: Value) -> Result<Value> {
@@ -267,7 +339,11 @@ async fn log(manager: &Arc<SubagentManager>, arguments: Value) -> Result<Value> 
         .unwrap_or(0)
         .min(MAX_LOG_TIMEOUT_MS);
 
-    manager.log(task_id, offset, limit, timeout_ms).await
+    match optional_string(&arguments, "stream")?.as_deref() {
+        None | Some("transcript") => manager.log(task_id, offset, limit, timeout_ms).await,
+        Some(stream @ ("result" | "events")) => manager.read_saved_output(task_id, offset, limit, stream).await,
+        Some(_) => anyhow::bail!("stream must be transcript, events, or result"),
+    }
 }
 
 async fn control(manager: &Arc<SubagentManager>, arguments: Value, images: Vec<crate::subagent::work::WorkImage>) -> Result<Value> {
@@ -294,7 +370,7 @@ async fn control(manager: &Arc<SubagentManager>, arguments: Value, images: Vec<c
         "continue" => {
             let message = arguments.get("message").and_then(Value::as_str)
                 .ok_or_else(|| anyhow::anyhow!("Missing 'message' for continue"))?;
-            manager.continue_work_with_images(task_id, message, images).await
+            manager.continue_task_with_images(task_id, message, images).await
         }
         "retry" => manager.retry_work(task_id).await,
         "cancel" => manager.cancel(task_id).await,
@@ -497,7 +573,7 @@ mod tests {
     }
 
     #[test]
-    fn five_tools_are_declared_with_required_fields() {
+    fn tools_are_declared_with_required_fields() {
         let tools = list_tools();
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names, TOOL_NAMES.to_vec());
@@ -506,17 +582,18 @@ mod tests {
             assert!(!tool.description.is_empty());
             assert_eq!(tool.input_schema["type"], "object");
         }
-        let spawn = &tools[0];
+        let spawn = tools.iter().find(|tool| tool.name == "portal_subagent_spawn").unwrap();
         assert_eq!(spawn.input_schema["required"][0], "brief");
         assert!(spawn.description.contains("inbox"), "the being must be told where the result goes");
         assert_eq!(spawn.input_schema["properties"]["budget"]["properties"]["max_continuations"]["minimum"], 0);
-        let control = &tools[3];
+        let wait = tools.iter().find(|tool| tool.name == "portal_subagent_wait").unwrap();
+        assert_eq!(wait.input_schema["required"][0], "task_ids");
+        let control = tools.iter().find(|tool| tool.name == "portal_subagent_control").unwrap();
         let actions = control.input_schema["properties"]["action"]["enum"]
             .as_array()
             .unwrap();
         assert_eq!(actions, &vec![json!("steer"), json!("follow_up"), json!("continue"), json!("retry"), json!("cancel")]);
-        let setup = &tools[4];
-        assert_eq!(setup.name, "portal_subagent_setup");
+        let setup = tools.iter().find(|tool| tool.name == "portal_subagent_setup").unwrap();
         assert!(setup.input_schema.get("required").is_none(), "bare call shows status");
         for field in ["provider", "model", "api_key", "thinking"] {
             assert_eq!(setup.input_schema["properties"][field]["type"], "string", "{field}");

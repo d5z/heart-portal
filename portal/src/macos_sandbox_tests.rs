@@ -34,7 +34,7 @@ async fn workspace_shell_and_children_work_with_a_clean_environment() {
     assert!(text.starts_with("approved\n"));
     for line in text.lines().skip(1) {
         let key = line.split('=').next().unwrap();
-        assert!(crate::task_environment::prepare(&f.config).unwrap().variables.contains_key(key) || ["PWD", "SHLVL", "_"].contains(&key), "Unexpected inherited variable: {key}");
+        assert!(crate::task_environment::prepare(&f.config, &f.config.security.workspace_root).unwrap().variables.contains_key(key) || ["PWD", "SHLVL", "_"].contains(&key), "Unexpected inherited variable: {key}");
     }
 }
 

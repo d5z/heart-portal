@@ -41,11 +41,12 @@
 
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command as TokioCommand};
 use tokio::sync::mpsc;
 use tokio::sync::Mutex as AsyncMutex;
@@ -57,6 +58,7 @@ use super::pi_client::ConnectPolicy;
 use super::pi_client::{PiClient, DEFAULT_REQUEST_TIMEOUT};
 use super::protocol::{Command, StdioResult};
 use super::transcript;
+use super::TaskState;
 
 /// Candidate binaries, in resolution order, when `[subagent].command` is unset.
 const PI_BINARY_CANDIDATES: [&str; 2] = ["pi", "prime-agent"];
@@ -629,10 +631,14 @@ impl PiDaemon {
     /// future kills pi. Reported turns and tokens stop the process at the
     /// budget limit; the wall-clock timeout also bounds silent processes.
     pub async fn run_stdio_task(&self, task: StdioTask) -> Result<StdioRun> {
-        self.run_stdio_task_with_bridge(task, None, &[]).await
+        self.run_stdio_task_with_bridge(task, None, &[], None).await
     }
 
-    pub(super) async fn run_stdio_task_with_bridge(&self, task: StdioTask, bridge: Option<&super::tool_bridge::ToolBridge>, images: &[PathBuf]) -> Result<StdioRun> {
+    pub(super) fn has_builtin_runner(&self) -> bool {
+        matches!(self.config.command.as_slice(), [_, cli] if Path::new(cli).ends_with("node_modules/@mariozechner/pi-coding-agent/dist/cli.js"))
+    }
+
+    pub(super) async fn run_stdio_task_with_bridge(&self, task: StdioTask, bridge: Option<&super::tool_bridge::ToolBridge>, images: &[PathBuf], builtin: Option<BuiltinRun>) -> Result<StdioRun> {
         let argv = &self.config.command;
         if argv.is_empty() {
             anyhow::bail!("no pi command configured; set [subagent].command in portal.toml");
@@ -640,54 +646,57 @@ impl PiDaemon {
         self.prepare_dirs()?;
 
         let mut cmd = TokioCommand::new(&argv[0]);
-        cmd.args(&argv[1..]);
-        cmd.args(["--print", "--mode", "json"]);
-        if let Some(bridge) = bridge {
-            cmd.args(["--no-tools", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-session", "--extension"])
-                .arg(&bridge.extension);
-        }
-        if let Some(provider) = task.provider.as_deref() {
-            cmd.args(["--provider", provider]);
-        }
-        if let Some(model) = task.model.as_deref() {
-            cmd.args(["--model", model]);
-        }
-        if let Some(thinking) = task.thinking.as_deref() {
-            cmd.args(["--thinking", thinking]);
-        }
-        if task.provider.as_deref() != Some("portal-custom") {
-            if let Some(key) = task.api_key.as_deref() {
-                cmd.args(["--api-key", key]);
+        let start = if let Some(builtin) = &builtin {
+            let bridge = bridge.context("the built-in Pi runner requires the Portal broker")?;
+            cmd.args(["--input-type=module", "-e", include_str!("pi_task.mjs"), &argv[1]]);
+            Some(json!({
+                "prompt": task.prompt, "systemPrompt": task.append_system_prompt,
+                "provider": task.provider, "modelId": task.model, "thinkingLevel": task.thinking,
+                "extension": bridge.extension, "sessionFile": builtin.session_file, "imagePaths": images,
+            }).to_string() + "\n")
+        } else {
+            cmd.args(&argv[1..]);
+            cmd.args(["--print", "--mode", "json"]);
+            if let Some(bridge) = bridge {
+                cmd.args(["--no-tools", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-session", "--extension"])
+                    .arg(&bridge.extension);
             }
-        }
-        if let Some(prompt) = task.append_system_prompt.as_deref() {
-            cmd.args(["--append-system-prompt", prompt]);
-        }
-        for path in images {
-            let mut argument = std::ffi::OsString::from("@");
-            argument.push(path);
-            cmd.arg(argument);
-        }
-        cmd.arg(&task.prompt);
+            if let Some(provider) = task.provider.as_deref() { cmd.args(["--provider", provider]); }
+            if let Some(model) = task.model.as_deref() { cmd.args(["--model", model]); }
+            if let Some(thinking) = task.thinking.as_deref() { cmd.args(["--thinking", thinking]); }
+            if task.provider.as_deref() != Some("portal-custom") {
+                if let Some(key) = task.api_key.as_deref() { cmd.args(["--api-key", key]); }
+            }
+            if let Some(prompt) = task.append_system_prompt.as_deref() { cmd.args(["--append-system-prompt", prompt]); }
+            for path in images {
+                let mut argument = std::ffi::OsString::from("@");
+                argument.push(path);
+                cmd.arg(argument);
+            }
+            cmd.arg(&task.prompt);
+            None
+        };
 
         cmd.env_clear();
         cmd.envs(child_environment(&self.config.env_passthrough, |key| std::env::var_os(key))?);
         if let Some(bridge) = bridge {
             cmd.env("PORTAL_TOOL_PORT", bridge.port.to_string()).env("PORTAL_TOOL_TOKEN", &bridge.token);
         }
+        if let (Some(_), Some(key)) = (&builtin, &task.api_key) { cmd.env("PORTAL_SUBAGENT_TASK_KEY", key); }
         cmd.env("PI_CODING_AGENT_DIR", self.agent_dir())
             .env("PORTAL_SUBAGENT_API_KEY", task.api_key.as_deref().or(self.config.api_key.as_deref()).unwrap_or("portal-keyless"))
             .env("PRIME_AGENT_CODING_AGENT_DIR", self.agent_dir())
             .env("PRIME_AGENT_SESSION_DIR", self.sessions_dir())
             .env("PRIME_AGENT_HEADLESS", "1")
             .current_dir(&task.workdir)
-            .stdin(Stdio::null())
+            .stdin(if builtin.is_some() { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
         let (mut child, owner) = crate::mcp::ProcessOwner::spawn_exec(&mut cmd)
             .with_context(|| format!("spawning a pi task: {}", argv.join(" ")))?;
+        let mut stdin = child.stdin.take();
         let stdout = child
             .stdout
             .take()
@@ -711,14 +720,54 @@ impl PiDaemon {
             let mut result = StdioResult::default();
             let mut budget_limit = None;
             let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let previous_turns = result.turns;
-                result.fold_line(&line);
-                if let Some(file) = task.activity_file.as_ref() {
-                    if let Ok(event) = serde_json::from_str(&line) { super::activity::record(file, &event); }
+            if let (Some(start), Some(stdin)) = (start, stdin.as_mut()) {
+                // Startup failures still carry the child's diagnostic on stdout/stderr.
+                let _ = stdin.write_all(start.as_bytes()).await;
+            }
+            let mut builtin = builtin;
+            let mut pending = HashMap::new();
+            let mut sequence = 0u64;
+            let mut sent_abort = false;
+            let mut ready = false;
+            let mut streamed_text = String::new();
+            loop {
+                let line = if let (Some(builtin), Some(stdin)) = (builtin.as_mut(), stdin.as_mut()) {
+                    tokio::select! {
+                        line = lines.next_line() => line,
+                        Some(input) = builtin.input.recv(), if ready && !sent_abort => {
+                            if input.answer.is_closed() { continue; }
+                            sequence += 1;
+                            let request = json!({"id": sequence, "type": input.kind, "message": input.message}).to_string() + "\n";
+                            if stdin.write_all(request.as_bytes()).await.is_err() { break; }
+                            pending.insert(sequence, input.answer);
+                            continue;
+                        }
+                        _ = builtin.task.wait_for_stop(), if ready && !sent_abort => {
+                            sent_abort = true;
+                            let _ = stdin.write_all(b"{\"type\":\"abort\"}\n").await;
+                            continue;
+                        }
+                    }
+                } else { lines.next_line().await };
+                let Ok(Some(line)) = line else { break };
+                let Ok(event) = serde_json::from_str::<Value>(&line) else { continue };
+                if matches!(event["type"].as_str(), Some("agent_start" | "compaction_start")) { ready = true; }
+                if event["type"] == "control_result" {
+                    if let Some(answer) = event["id"].as_u64().and_then(|id| pending.remove(&id)) {
+                        let _ = answer.send(event["error"].as_str().map_or(Ok(()), |error| Err(error.to_owned())));
+                    }
+                    continue;
                 }
-                if let Some(tx) = task.transcript.as_ref() {
-                    if let Some(rendered) = render_stdio_line(&line) { let _ = tx.send(rendered); }
+                let previous_turns = result.turns;
+                result.fold_event(&event);
+                if let Some(builtin) = &builtin {
+                    builtin.task.record_stdio_progress(&event, &result, &mut streamed_text).await;
+                }
+                if let Ok(body) = serde_json::from_value(event) {
+                    if let Some(file) = task.activity_file.as_ref() { super::activity::record(file, &body); }
+                    if let Some(tx) = task.transcript.as_ref() {
+                        if let Some(rendered) = transcript::render(&body) { let _ = tx.send(rendered); }
+                    }
                 }
                 // Pi emits message_end before executing its requested tools.
                 // Let those tools finish and keep their results before stopping.
@@ -880,7 +929,7 @@ fn pi_command(program: &Path) -> Option<Vec<String>> {
     }
     // The pinned npm CLI must use the release-owned Node, even if an older
     // installation has a shebang pointing at a host Node that was removed.
-    if let Ok(Some(runtime)) = crate::task_environment::bundled_runtime() {
+    if let Some(runtime) = crate::task_environment::bundled_runtime().ok()? {
         let cli = program.canonicalize().ok()?;
         if cli.extension().is_some_and(|ext| ext == "js" || ext == "mjs") {
             return Some(vec![runtime.root.join(runtime.node.path).display().to_string(), cli.display().to_string()]);
@@ -1172,10 +1221,7 @@ fn child_environment(
     // lookup precedence. In managed packages a missing or invalid runtime is an
     // installation error; never silently fall back to a host interpreter.
     if let Some(runtime) = crate::task_environment::bundled_runtime()? {
-        let mut paths = vec![
-            runtime.root.join(&runtime.python.path).parent().unwrap().to_owned(),
-            runtime.root.join(&runtime.node.path).parent().unwrap().to_owned(),
-        ];
+        let mut paths = Vec::from(runtime.bin_paths());
         if let Some(existing) = environment.iter().find_map(|(key, value)| (key == "PATH").then_some(value)) {
             paths.extend(std::env::split_paths(existing));
         }
@@ -1212,6 +1258,18 @@ pub struct StdioTask {
     /// the sender is the reader's signal that the task is over.
     pub transcript: Option<mpsc::UnboundedSender<String>>,
     pub activity_file: Option<PathBuf>,
+}
+
+pub(super) struct TaskInput {
+    pub kind: &'static str,
+    pub message: String,
+    pub answer: tokio::sync::oneshot::Sender<Result<(), String>>,
+}
+
+pub(super) struct BuiltinRun {
+    pub task: Arc<TaskState>,
+    pub input: mpsc::Receiver<TaskInput>,
+    pub session_file: Option<PathBuf>,
 }
 
 /// What one `pi --print --mode json` run produced.
@@ -1255,13 +1313,6 @@ impl StdioRun {
             }),
         }
     }
-}
-
-/// pi's `--mode json` lines are shaped like daemon session events, so the
-/// transcript renderer works on them verbatim.
-fn render_stdio_line(line: &str) -> Option<String> {
-    let body = serde_json::from_str(line.trim()).ok()?;
-    transcript::render(&body)
 }
 
 /// Last `max` bytes of a child's stderr.

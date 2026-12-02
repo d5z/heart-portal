@@ -16,8 +16,6 @@ use tracing::{debug, info, warn};
 /// Tail of the output ring buffer attached to a callback payload.
 /// 200KB leaves ~56KB of headroom for the other payload fields (cap 256KB).
 pub const CALLBACK_OUTPUT_MAX_BYTES: usize = 200 * 1024;
-/// Smaller tail used when the JSON-escaped payload still exceeds the cap.
-pub const CALLBACK_OUTPUT_FALLBACK_BYTES: usize = 128 * 1024;
 /// Hard cap on the serialized callback payload.
 pub const CALLBACK_PAYLOAD_MAX_BYTES: usize = 256 * 1024;
 /// The command/brief is being-supplied and otherwise unbounded; keep it from
@@ -147,17 +145,14 @@ pub fn clamp_str_tail(s: &str, max: usize) -> String {
     format!("…[truncated]{}", &s[start..])
 }
 
-/// Reduce the output tail until the serialized body fits. If metadata alone
-/// exceeds the cap, delivery rejects it rather than sending an oversized body.
+/// Bound the serialized envelope, including escape sequences in the output.
 pub fn fit_payload(build: impl Fn(usize) -> Value) -> Value {
     let mut budget = CALLBACK_OUTPUT_MAX_BYTES;
     loop {
         let payload = build(budget);
-        let size = serde_json::to_vec(&payload).map(|b| b.len()).unwrap_or(usize::MAX);
-        if size <= CALLBACK_PAYLOAD_MAX_BYTES || budget == 0 {
-            return payload;
-        }
-        budget = if budget == CALLBACK_OUTPUT_MAX_BYTES { CALLBACK_OUTPUT_FALLBACK_BYTES } else { budget / 2 };
+        let size = serde_json::to_vec(&payload).expect("JSON value").len();
+        if size <= CALLBACK_PAYLOAD_MAX_BYTES || budget == 0 { return payload; }
+        budget /= 2;
     }
 }
 
@@ -168,7 +163,8 @@ pub fn should_retry_status(status: u16) -> bool {
 
 /// Retry transport failures that a later attempt may survive.
 pub fn should_retry_error(err: &reqwest::Error) -> bool {
-    err.is_connect() || err.is_timeout()
+    // The peer can accept the body and close before sending its HTTP response.
+    err.is_connect() || err.is_timeout() || err.is_request()
 }
 
 /// Strip the query string so a token can never reach the logs.
@@ -191,6 +187,7 @@ pub async fn deliver_callback(cfg: CallbackConfig, task_id: String, payload: Val
         }
     };
     let mut last_err = String::from("no attempt made");
+    let started = time::Instant::now();
     for attempt in 0..CALLBACK_ATTEMPTS {
         if attempt > 0 {
             time::sleep(CALLBACK_BACKOFF[attempt - 1]).await;
@@ -208,7 +205,7 @@ pub async fn deliver_callback(cfg: CallbackConfig, task_id: String, payload: Val
             Ok(resp) => {
                 let status = resp.status();
                 if status.is_success() {
-                    debug!("callback delivered for task {task_id} ({status})");
+                    info!(%task_id, %status, attempt = attempt + 1, elapsed_ms = started.elapsed().as_millis() as u64, "Heart accepted callback");
                     return true;
                 }
                 last_err = format!("HTTP {status}");
@@ -357,7 +354,7 @@ mod tests {
         let data = vec![0x01u8; CALLBACK_OUTPUT_MAX_BYTES + 10];
         let v = build_callback_payload(&task, "p", &data, data.len() as u64);
         let out = v["result"]["output"].as_str().unwrap();
-        assert!(out.len() < CALLBACK_OUTPUT_FALLBACK_BYTES);
+        assert!(!out.is_empty());
         assert!(serde_json::to_vec(&v).unwrap().len() <= CALLBACK_PAYLOAD_MAX_BYTES);
     }
 
