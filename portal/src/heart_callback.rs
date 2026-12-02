@@ -147,17 +147,18 @@ pub fn clamp_str_tail(s: &str, max: usize) -> String {
     format!("…[truncated]{}", &s[start..])
 }
 
-/// Build a payload that fits the wire cap: try the full 200KB output budget,
-/// fall back to 128KB when JSON escaping blows past [`CALLBACK_PAYLOAD_MAX_BYTES`].
+/// Reduce the output tail until the serialized body fits. If metadata alone
+/// exceeds the cap, delivery rejects it rather than sending an oversized body.
 pub fn fit_payload(build: impl Fn(usize) -> Value) -> Value {
-    let payload = build(CALLBACK_OUTPUT_MAX_BYTES);
-    let size = serde_json::to_vec(&payload)
-        .map(|b| b.len())
-        .unwrap_or(usize::MAX);
-    if size <= CALLBACK_PAYLOAD_MAX_BYTES {
-        return payload;
+    let mut budget = CALLBACK_OUTPUT_MAX_BYTES;
+    loop {
+        let payload = build(budget);
+        let size = serde_json::to_vec(&payload).map(|b| b.len()).unwrap_or(usize::MAX);
+        if size <= CALLBACK_PAYLOAD_MAX_BYTES || budget == 0 {
+            return payload;
+        }
+        budget = if budget == CALLBACK_OUTPUT_MAX_BYTES { CALLBACK_OUTPUT_FALLBACK_BYTES } else { budget / 2 };
     }
-    build(CALLBACK_OUTPUT_FALLBACK_BYTES)
 }
 
 /// Retry 5xx (Heart restarting / proxy hiccup); never retry 4xx (401, 413, …).
@@ -182,6 +183,13 @@ pub fn redact_url(url: &str) -> String {
 /// Never returns an error: a lost callback is a WARN, not a Portal failure
 /// (the being can still poll).
 pub async fn deliver_callback(cfg: CallbackConfig, task_id: String, payload: Value) -> bool {
+    let body = match serde_json::to_vec(&payload) {
+        Ok(body) if body.len() <= CALLBACK_PAYLOAD_MAX_BYTES => body,
+        _ => {
+            warn!("callback payload exceeds the wire cap for task {task_id}");
+            return false;
+        }
+    };
     let mut last_err = String::from("no attempt made");
     for attempt in 0..CALLBACK_ATTEMPTS {
         if attempt > 0 {
@@ -192,7 +200,8 @@ pub async fn deliver_callback(cfg: CallbackConfig, task_id: String, payload: Val
         match cfg
             .client
             .post(&url_with_token)
-            .json(&payload)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body.clone())
             .send()
             .await
         {
@@ -348,7 +357,32 @@ mod tests {
         let data = vec![0x01u8; CALLBACK_OUTPUT_MAX_BYTES + 10];
         let v = build_callback_payload(&task, "p", &data, data.len() as u64);
         let out = v["result"]["output"].as_str().unwrap();
-        assert_eq!(out.len(), CALLBACK_OUTPUT_FALLBACK_BYTES);
+        assert!(out.len() < CALLBACK_OUTPUT_FALLBACK_BYTES);
+        assert!(serde_json::to_vec(&v).unwrap().len() <= CALLBACK_PAYLOAD_MAX_BYTES);
+    }
+
+    #[test]
+    fn callback_payload_cap_preserves_utf8_tail_and_exit_code() {
+        for prefix in ["\u{1}", "\\", "\"", "中"] {
+            let data = format!("{}最后一行", prefix.repeat(CALLBACK_OUTPUT_MAX_BYTES));
+            let mut task = sample_task(); task.exit_code = 7;
+            let payload = build_callback_payload(&task, "p", data.as_bytes(), data.len() as u64);
+            assert!(serde_json::to_vec(&payload).unwrap().len() <= CALLBACK_PAYLOAD_MAX_BYTES);
+            assert!(payload["result"]["output"].as_str().unwrap().ends_with("最后一行"));
+            assert_eq!(payload["result"]["exit_code"], 7);
+            assert_eq!(payload["result"]["truncated"], true);
+            assert_eq!(payload["result"]["total_output_bytes"], data.len());
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_metadata_is_rejected_before_http_delivery() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cfg = CallbackConfig { url: format!("http://{}/api/callback", listener.local_addr().unwrap()),
+            token: "test".into(), portal_name: "p".into(), client: reqwest::Client::new() };
+        let payload = fit_payload(|_| serde_json::json!({"metadata": "x".repeat(CALLBACK_PAYLOAD_MAX_BYTES)}));
+        assert!(!deliver_callback(cfg, "test".into(), payload).await);
+        assert!(time::timeout(Duration::from_millis(50), listener.accept()).await.is_err());
     }
 
     #[test]

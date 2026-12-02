@@ -10,7 +10,7 @@
 //! ```text
 //! spawn  → returns {task_id} immediately  (the being releases)
 //! run    → prompt_and_wait on the session's socket
-//! finish → HeartCallback::deliver_detached  (the being is woken)
+//! finish → report_callback → deliver_callback  (record the HTTP delivery result)
 //! cancel → abort, no callback               (deliberate, like process kill)
 //! ```
 //!
@@ -210,6 +210,7 @@ impl TaskStatus {
 pub enum CallbackState {
     Pending,
     Sent,
+    Failed,
     Suppressed,
 }
 
@@ -218,6 +219,7 @@ impl CallbackState {
         match self {
             CallbackState::Pending => "pending",
             CallbackState::Sent => "sent",
+            CallbackState::Failed => "failed",
             CallbackState::Suppressed => "suppressed",
         }
     }
@@ -1941,7 +1943,7 @@ impl SubagentManager {
     /// Record the outcome, free the session, and wake the being — unless the
     /// task was cancelled, which is deliberate and stays silent.
     async fn finalize(
-        &self,
+        self: &Arc<Self>,
         session: &Arc<SessionState>,
         task: &Arc<TaskState>,
         status: TaskStatus,
@@ -2035,7 +2037,7 @@ impl SubagentManager {
             return;
         }
 
-        let Some(portal_name) = self.callback.portal_name() else {
+        let Some(callback) = self.callback.config() else {
             debug!(
                 "no callback configured; task {} finished {} silently",
                 task.task_id,
@@ -2046,16 +2048,25 @@ impl SubagentManager {
 
         let session_file = session.inner.lock().await.session_file.clone();
         let payload = self
-            .build_payload(task, status, &outcome, elapsed, turns, session_file, &portal_name)
+            .build_payload(task, status, &outcome, elapsed, turns, session_file, &callback.portal_name)
             .await;
-        {
-            let mut ledger = self.ledger.lock().await;
-            ledger.set_callback_state(&task.task_id, LedgerCallbackState::Sent);
+        self.report_callback(callback, task.task_id.clone(), payload);
+    }
+
+    /// Keep execution completion separate from HTTP acceptance. Both ordinary
+    /// completion and restart reconciliation persist the actual delivery result.
+    fn report_callback(self: &Arc<Self>, config: crate::heart_callback::CallbackConfig, task_id: String, payload: Value) {
+        let manager = Arc::clone(self);
+        tokio::spawn(async move {
+            let accepted = crate::heart_callback::deliver_callback(config, task_id.clone(), payload).await;
+            let task = manager.tasks.lock().await.get(&task_id).cloned();
+            if let Some(task) = task {
+                task.inner.lock().await.callback = if accepted { CallbackState::Sent } else { CallbackState::Failed };
+            }
+            let mut ledger = manager.ledger.lock().await;
+            ledger.set_callback_state(&task_id, if accepted { LedgerCallbackState::Sent } else { LedgerCallbackState::Failed });
             ledger.save_lossy();
-        }
-        task.inner.lock().await.callback = CallbackState::Sent;
-        self.callback
-            .deliver_detached(task.task_id.clone(), payload);
+        });
     }
 
     /// The envelope Heart already understands (`source:"portal"`), with
@@ -2078,7 +2089,7 @@ impl SubagentManager {
 
         fit_payload(|max_output| {
             let result = clamp_str_tail(&full, max_output);
-            let truncated = result.len() < full.len();
+            let truncated = full.len() > max_output;
             json!({
                 "source": "portal",
                 "task_id": task.task_id,
@@ -2474,7 +2485,7 @@ impl SubagentManager {
             changed
         };
 
-        let Some(portal_name) = self.callback.portal_name() else {
+        let Some(callback) = self.callback.config() else {
             return;
         };
         for record in changed {
@@ -2500,16 +2511,10 @@ impl SubagentManager {
                     "turns": record.turns,
                     "tokens": { "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "total": record.tokens_total },
                     "scene_id": record.scene_id,
-                    "portal_name": portal_name,
+                    "portal_name": callback.portal_name,
                 }
             });
-            {
-                let mut ledger = self.ledger.lock().await;
-                ledger.set_callback_state(&record.task_id, LedgerCallbackState::Sent);
-                ledger.save_lossy();
-            }
-            self.callback
-                .deliver_detached(record.task_id.clone(), payload);
+            self.report_callback(callback.clone(), record.task_id.clone(), payload);
         }
     }
 
@@ -3465,6 +3470,77 @@ exit /b 0
     }
 
     #[tokio::test]
+    async fn callback_state_tracks_http_acceptance_in_memory_and_on_disk() {
+        use axum::http::StatusCode;
+        for (reconcile, code) in [(false, StatusCode::OK), (false, StatusCode::UNAUTHORIZED),
+            (false, StatusCode::SERVICE_UNAVAILABLE), (true, StatusCode::OK), (true, StatusCode::UNAUTHORIZED)] {
+            let ws = temp_workspace("callback-state");
+            let ledger_path = ws.join("state/ledger.json");
+            std::fs::create_dir_all(ledger_path.parent().unwrap()).unwrap();
+            let mut ledger = Ledger::empty(ledger_path.clone());
+            ledger.upsert_session("scene", &ws.display().to_string(), None);
+            ledger.start_task("sub_result", "scene", "Report result", &ws.display().to_string(), None);
+            ledger.save().unwrap();
+            let received = Arc::new(tokio::sync::Notify::new());
+            let respond = Arc::new(tokio::sync::Notify::new());
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let app = axum::Router::new().route("/api/callback", axum::routing::post({
+                let received = received.clone(); let respond = respond.clone(); let calls = calls.clone();
+                move || {
+                    let received = received.clone(); let respond = respond.clone(); let calls = calls.clone();
+                    async move {
+                        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                            received.notify_one();
+                            respond.notified().await;
+                        }
+                        code
+                    }
+                }
+            }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+            let m = manager_for(&ws, |c| c.command = Some(test_shell_command()));
+            m.callback.set(format!("http://{addr}/api/callback"), "test-token".into(), "test-pc".into());
+            let task = if reconcile {
+                m.reconcile().await;
+                None
+            } else {
+                let req = SpawnRequest {brief: "Report result".into(), session: "scene".into(), workdir: None,
+                    budget: m.default_budget(), model: None, thinking: None, scene_id: None};
+                let task = m.register_task("sub_result".into(), "scene", &req.brief, &ws, &req, false).await;
+                let session = Arc::new(SessionState {
+                    key: "scene".into(), cwd: ws.clone(), transcript: Transcript::new(),
+                    inner: AsyncMutex::new(SessionInner { active_session_id: None, session_file: None, budget: None,
+                        session_usage: None, busy_task: Some(task.task_id.clone()), last_used: time::Instant::now(), tasks_total: 1, attached: false }),
+                });
+                m.finalize(&session, &task, TaskStatus::Done, TaskOutcome {text: Some("Result".into()), ..Default::default()}).await;
+                assert!(session.inner.lock().await.busy_task.is_none());
+                Some(task)
+            };
+            time::timeout(Duration::from_secs(5), received.notified()).await.unwrap();
+            assert_eq!(m.ledger.lock().await.task("sub_result").unwrap().callback, Some(LedgerCallbackState::Pending));
+            if let Some(task) = &task { assert_eq!(task.inner.lock().await.callback, CallbackState::Pending); }
+            respond.notify_one();
+            let expected = if code.is_success() { LedgerCallbackState::Sent } else { LedgerCallbackState::Failed };
+            time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if m.ledger.lock().await.task("sub_result").unwrap().callback == Some(expected) { break; }
+                    time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+            assert_eq!(Ledger::load(ledger_path).task("sub_result").unwrap().callback, Some(expected));
+            if let Some(task) = task {
+                assert_eq!(task.inner.lock().await.callback, if code.is_success() { CallbackState::Sent } else { CallbackState::Failed });
+                assert_eq!(task.inner.lock().await.status, TaskStatus::Done);
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), if code.is_server_error() { 3 } else { 1 });
+            server.abort();
+            std::fs::remove_dir_all(ws).unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn callback_payload_has_the_documented_subagent_shape() {
         let ws = temp_workspace("payload");
         let m = manager_for(&ws, |c| c.command = Some(test_shell_command()));
@@ -3578,6 +3654,7 @@ exit /b 0
             .await;
         let result = payload["result"]["result"].as_str().unwrap();
         assert!(result.starts_with("…[truncated]"), "the tail is what matters");
+        assert!(serde_json::to_vec(&payload).unwrap().len() <= crate::heart_callback::CALLBACK_PAYLOAD_MAX_BYTES);
         assert_eq!(payload["result"]["truncated"], true);
         assert!(payload["result"]["brief"]
             .as_str()
@@ -4135,8 +4212,16 @@ mod flow_tests {
             );
         }
 
-        // The finished task reads the same from status as a P3 one would.
-        let status = h.manager.status(Some(&receipt.task_id), None).await.unwrap();
+        // Receiving the request precedes the HTTP response and callback state update.
+        let status = time::timeout(Duration::from_secs(10), async {
+            loop {
+                let status = h.manager.status(Some(&receipt.task_id), None).await.unwrap();
+                if status["callback"] == "sent" {
+                    break status;
+                }
+                time::sleep(Duration::from_millis(25)).await;
+            }
+        }).await.expect("callback should be marked sent after HTTP acceptance");
         assert_eq!(status["status"], "done");
         assert_eq!(status["callback"], "sent");
         assert_eq!(status["result_head"], LEGACY_RESULT);
