@@ -138,7 +138,7 @@ fn parse_region(region: &str) -> Result<CaptureRegion> {
 
 #[cfg(target_os = "macos")]
 async fn run_capture(path: &Path, region: &CaptureRegion, display_idx: Option<u64>) -> Result<()> {
-    let mut command = Command::new("screencapture");
+    let mut command = Command::new("/usr/sbin/screencapture");
     command.arg("-x");
 
     if let Some(disp) = display_idx {

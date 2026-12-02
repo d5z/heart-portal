@@ -640,6 +640,8 @@ impl PromptComplete {
 /// did the work must not be reported as failed over a stray line.
 #[derive(Debug, Clone, Default)]
 pub struct StdioResult {
+    pub saved_files: std::collections::BTreeMap<String, u64>,
+    pub discard_final_text: bool,
     pub last_assistant_text: Option<String>,
     pub stop_reason: Option<String>,
     pub error_message: Option<String>,
@@ -684,6 +686,13 @@ impl StdioResult {
                 }
             }
             "turn_end" => self.turns = self.turns.saturating_add(1),
+            "tool_execution_end" => {
+                if let Some(file) = v.pointer("/result/details/saved_file") {
+                    if let (Some(path), Some(bytes)) = (file["path"].as_str(), file["bytes"].as_u64()) {
+                        self.saved_files.insert(path.to_owned(), bytes);
+                    }
+                }
+            }
             "agent_end" => {
                 // Belt and braces: a pi that emits no per-message events (or a
                 // capture we joined late) still carries everything here.
@@ -697,6 +706,7 @@ impl StdioResult {
                 }
             }
             "error" => {
+                self.discard_final_text = v["discard_final_text"] == true;
                 if let Some(msg) = ["message", "error", "errorMessage"]
                     .iter()
                     .find_map(|k| v.get(*k).and_then(|x| x.as_str()))

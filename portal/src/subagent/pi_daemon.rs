@@ -75,7 +75,7 @@ pub const NPM_INSTALL_TIMEOUT: Duration = Duration::from_secs(120);
 /// A failed *automatic* attempt is not retried more often than this, so a
 /// machine without network does not pay 30 s on every Portal start. An
 /// explicit request (`portal_subagent_setup`) ignores the backoff.
-const PROVISION_RETRY_BACKOFF: Duration = Duration::from_secs(60 * 60);
+const PROVISION_RETRY_BACKOFF: Duration = Duration::from_secs(120);
 /// How long `ensure_running` waits for a freshly spawned daemon to greet.
 pub const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 /// Interval of the readiness loop.
@@ -198,9 +198,18 @@ struct DaemonState {
     mode: TransportMode,
 }
 
+struct WarmBuiltin {
+    child: Child,
+    owner: crate::mcp::ProcessOwner,
+    stdin: ChildStdin,
+    stdout: tokio::process::ChildStdout,
+    stderr: tokio::process::ChildStderr,
+}
+
 pub struct PiDaemon {
     config: PiDaemonConfig,
     state: AsyncMutex<DaemonState>,
+    warm_builtin: AsyncMutex<Option<WarmBuiltin>>,
 }
 
 impl PiDaemon {
@@ -208,6 +217,7 @@ impl PiDaemon {
         Self {
             config,
             state: AsyncMutex::new(DaemonState::default()),
+            warm_builtin: AsyncMutex::new(None),
         }
     }
 
@@ -334,7 +344,7 @@ impl PiDaemon {
 
         if state.mode == TransportMode::Stdio {
             anyhow::bail!(
-                "this pi has no daemon mode; the sub-agent is running tasks over the \
+                "this subagent runtime has no daemon mode; the sub-agent is running tasks over the \
                  per-task stdio transport"
             );
         }
@@ -391,7 +401,7 @@ impl PiDaemon {
     async fn spawn_locked(&self, state: &mut DaemonState) -> Result<Arc<PiClient>> {
         let argv = &self.config.command;
         if argv.is_empty() {
-            anyhow::bail!("no pi command configured; set [subagent].command in portal.toml");
+            anyhow::bail!("no subagent runtime configured; set [subagent].command in portal.toml");
         }
 
         let socket = self.socket_path();
@@ -447,9 +457,7 @@ impl PiDaemon {
         #[cfg(not(unix))]
         cmd.stdout(Stdio::piped());
 
-        let mut child = cmd.spawn().with_context(|| {
-            format!("spawning the pi daemon: {}", self.config.command.join(" "))
-        })?;
+        let mut child = cmd.spawn().context("starting the subagent runtime")?;
         let pid = child.id();
         // Kept for the lifetime of the daemon; dropping it asks pi to exit.
         let child_stdin = child.stdin.take();
@@ -518,7 +526,7 @@ impl PiDaemon {
                 if let Ok(Some(status)) = child.try_wait() {
                     state.mode = TransportMode::Stdio;
                     anyhow::bail!(
-                        "pi daemon exited during startup ({status}){}",
+                        "subagent runtime exited during startup ({status}){}",
                         self.log_tail_suffix()
                     );
                 }
@@ -532,7 +540,7 @@ impl PiDaemon {
             if !socket.exists() && started.elapsed() >= STDIO_FALLBACK_PROBE {
                 state.mode = TransportMode::Stdio;
                 anyhow::bail!(
-                    "pi never created the daemon socket {} within {STDIO_FALLBACK_PROBE:?}{}",
+                    "subagent runtime never created the daemon socket {} within {STDIO_FALLBACK_PROBE:?}{}",
                     socket.display(),
                     self.log_tail_suffix()
                 );
@@ -540,7 +548,7 @@ impl PiDaemon {
 
             if time::Instant::now() >= deadline {
                 anyhow::bail!(
-                    "pi daemon not ready within {STARTUP_TIMEOUT:?}: {last_err}{}",
+                    "subagent runtime not ready within {STARTUP_TIMEOUT:?}: {last_err}{}",
                     self.log_tail_suffix()
                 );
             }
@@ -555,11 +563,11 @@ impl PiDaemon {
         state: &mut DaemonState,
         stdout: Option<tokio::process::ChildStdout>,
     ) -> Result<Arc<PiClient>> {
-        let stdout = stdout.ok_or_else(|| anyhow::anyhow!("pi stdout was not piped"))?;
+        let stdout = stdout.ok_or_else(|| anyhow::anyhow!("subagent stdout was not piped"))?;
         let stdin = state
             .child_stdin
             .take()
-            .ok_or_else(|| anyhow::anyhow!("pi stdin was not piped"))?;
+            .ok_or_else(|| anyhow::anyhow!("subagent stdin was not piped"))?;
         let client = match PiClient::connect_io(stdout, stdin, "pi stdio".to_string(), ConnectPolicy::PROBE).await {
             Ok(client) => client,
             Err(error) => {
@@ -575,6 +583,11 @@ impl PiDaemon {
     /// Ask the daemon to stop, then escalate. Adopted daemons get the request
     /// only — Portal never signals a process it does not own.
     pub async fn shutdown(&self, grace: Duration) {
+        if let Some(mut warm) = self.warm_builtin.lock().await.take() {
+            drop(warm.stdin);
+            warm.owner.terminate();
+            let _ = warm.child.start_kill();
+        }
         let mut state = self.state.lock().await;
 
         if let Some(client) = state.client.take() {
@@ -638,23 +651,77 @@ impl PiDaemon {
         matches!(self.config.command.as_slice(), [_, cli] if Path::new(cli).ends_with("node_modules/@mariozechner/pi-coding-agent/dist/cli.js"))
     }
 
+    fn spawn_builtin_process(&self) -> Result<WarmBuiltin> {
+        let argv = &self.config.command;
+        if argv.len() < 2 {
+            anyhow::bail!("no built-in subagent runtime configured");
+        }
+        self.prepare_dirs()?;
+        let mut cmd = TokioCommand::new(&argv[0]);
+        cmd.args(["--input-type=module", "-e", include_str!("pi_task.mjs"), &argv[1]]);
+        cmd.env_clear();
+        cmd.envs(child_environment(&self.config.env_passthrough, |key| std::env::var_os(key))?);
+        cmd.env("PI_CODING_AGENT_DIR", self.agent_dir())
+            .env("PRIME_AGENT_CODING_AGENT_DIR", self.agent_dir())
+            .env("PRIME_AGENT_SESSION_DIR", self.sessions_dir())
+            .env("PRIME_AGENT_HEADLESS", "1")
+            .current_dir(self.pi_dir())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let (mut child, owner) = crate::mcp::ProcessOwner::spawn_exec(&mut cmd)
+            .context("starting the subagent task")?;
+        let stdin = child.stdin.take().ok_or_else(|| anyhow::anyhow!("subagent stdin was not piped"))?;
+        let stdout = child.stdout.take().ok_or_else(|| anyhow::anyhow!("subagent stdout was not piped"))?;
+        let stderr = child.stderr.take().ok_or_else(|| anyhow::anyhow!("subagent stderr was not piped"))?;
+        Ok(WarmBuiltin { child, owner, stdin, stdout, stderr })
+    }
+
+    /// Preload one standby Node + Pi SDK process so the next built-in task starts immediately.
+    pub(super) async fn prewarm_builtin(&self) {
+        if !self.has_builtin_runner() {
+            return;
+        }
+        let mut slot = self.warm_builtin.lock().await;
+        if slot.as_mut().is_some_and(|warm| matches!(warm.child.try_wait(), Ok(None))) {
+            return;
+        }
+        *slot = self.spawn_builtin_process().ok();
+    }
+
     pub(super) async fn run_stdio_task_with_bridge(&self, task: StdioTask, bridge: Option<&super::tool_bridge::ToolBridge>, images: &[PathBuf], builtin: Option<BuiltinRun>) -> Result<StdioRun> {
         let argv = &self.config.command;
         if argv.is_empty() {
-            anyhow::bail!("no pi command configured; set [subagent].command in portal.toml");
+            anyhow::bail!("no subagent runtime configured; set [subagent].command in portal.toml");
         }
         self.prepare_dirs()?;
 
-        let mut cmd = TokioCommand::new(&argv[0]);
-        let start = if let Some(builtin) = &builtin {
-            let bridge = bridge.context("the built-in Pi runner requires the Portal broker")?;
-            cmd.args(["--input-type=module", "-e", include_str!("pi_task.mjs"), &argv[1]]);
-            Some(json!({
+        let (mut child, owner, mut stdin, stdout, stderr, start) = if let Some(builtin) = &builtin {
+            let bridge = bridge.context("the built-in subagent requires the Portal broker")?;
+            let mut standby = self.warm_builtin.lock().await;
+            let warm = standby.take()
+                .and_then(|mut candidate| matches!(candidate.child.try_wait(), Ok(None)).then_some(candidate));
+            let runner = match warm {
+                Some(warm) => warm,
+                None => self.spawn_builtin_process()?,
+            };
+            *standby = self.spawn_builtin_process().ok();
+            drop(standby);
+            let start = json!({
+                "cwd": task.workdir,
+                "toolPort": bridge.port,
+                "toolToken": bridge.token,
+                "taskKey": task.api_key,
+                "portalApiKey": task.api_key.as_deref().or(self.config.api_key.as_deref()).unwrap_or("portal-keyless"),
+                "retry": builtin.retry,
                 "prompt": task.prompt, "systemPrompt": task.append_system_prompt,
                 "provider": task.provider, "modelId": task.model, "thinkingLevel": task.thinking,
                 "extension": bridge.extension, "sessionFile": builtin.session_file, "imagePaths": images,
-            }).to_string() + "\n")
+            }).to_string() + "\n";
+            (runner.child, runner.owner, Some(runner.stdin), runner.stdout, runner.stderr, Some(start))
         } else {
+            let mut cmd = TokioCommand::new(&argv[0]);
             cmd.args(&argv[1..]);
             cmd.args(["--print", "--mode", "json"]);
             if let Some(bridge) = bridge {
@@ -674,37 +741,29 @@ impl PiDaemon {
                 cmd.arg(argument);
             }
             cmd.arg(&task.prompt);
-            None
+
+            cmd.env_clear();
+            cmd.envs(child_environment(&self.config.env_passthrough, |key| std::env::var_os(key))?);
+            if let Some(bridge) = bridge {
+                cmd.env("PORTAL_TOOL_PORT", bridge.port.to_string()).env("PORTAL_TOOL_TOKEN", &bridge.token);
+            }
+            cmd.env("PI_CODING_AGENT_DIR", self.agent_dir())
+                .env("PORTAL_SUBAGENT_API_KEY", task.api_key.as_deref().or(self.config.api_key.as_deref()).unwrap_or("portal-keyless"))
+                .env("PRIME_AGENT_CODING_AGENT_DIR", self.agent_dir())
+                .env("PRIME_AGENT_SESSION_DIR", self.sessions_dir())
+                .env("PRIME_AGENT_HEADLESS", "1")
+                .current_dir(&task.workdir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+
+            let (mut child, owner) = crate::mcp::ProcessOwner::spawn_exec(&mut cmd)
+                .context("starting the subagent task")?;
+            let stdout = child.stdout.take().ok_or_else(|| anyhow::anyhow!("subagent stdout was not piped"))?;
+            let stderr = child.stderr.take().ok_or_else(|| anyhow::anyhow!("subagent stderr was not piped"))?;
+            (child, owner, None, stdout, stderr, None)
         };
-
-        cmd.env_clear();
-        cmd.envs(child_environment(&self.config.env_passthrough, |key| std::env::var_os(key))?);
-        if let Some(bridge) = bridge {
-            cmd.env("PORTAL_TOOL_PORT", bridge.port.to_string()).env("PORTAL_TOOL_TOKEN", &bridge.token);
-        }
-        if let (Some(_), Some(key)) = (&builtin, &task.api_key) { cmd.env("PORTAL_SUBAGENT_TASK_KEY", key); }
-        cmd.env("PI_CODING_AGENT_DIR", self.agent_dir())
-            .env("PORTAL_SUBAGENT_API_KEY", task.api_key.as_deref().or(self.config.api_key.as_deref()).unwrap_or("portal-keyless"))
-            .env("PRIME_AGENT_CODING_AGENT_DIR", self.agent_dir())
-            .env("PRIME_AGENT_SESSION_DIR", self.sessions_dir())
-            .env("PRIME_AGENT_HEADLESS", "1")
-            .current_dir(&task.workdir)
-            .stdin(if builtin.is_some() { Stdio::piped() } else { Stdio::null() })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-
-        let (mut child, owner) = crate::mcp::ProcessOwner::spawn_exec(&mut cmd)
-            .with_context(|| format!("spawning a pi task: {}", argv.join(" ")))?;
-        let mut stdin = child.stdin.take();
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| anyhow::anyhow!("pi stdout was not piped"))?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| anyhow::anyhow!("pi stderr was not piped"))?;
 
         debug!(
             "running a pi task (pid {:?}) in {}",
@@ -737,7 +796,10 @@ impl PiDaemon {
                         Some(input) = builtin.input.recv(), if ready && !sent_abort => {
                             if input.answer.is_closed() { continue; }
                             sequence += 1;
-                            let request = json!({"id": sequence, "type": input.kind, "message": input.message}).to_string() + "\n";
+                            let request = json!({
+                                "id": sequence, "type": input.kind, "message": input.message,
+                                "images": input.images.iter().map(super::work::WorkImage::pi_content).collect::<Vec<_>>(),
+                            }).to_string() + "\n";
                             if stdin.write_all(request.as_bytes()).await.is_err() { break; }
                             pending.insert(sequence, input.answer);
                             continue;
@@ -868,6 +930,15 @@ impl PiDaemon {
     /// then `pi` / `prime-agent` on PATH. `None` ⇒ the sub-agent is unavailable
     /// and its tools are not advertised.
     pub fn resolve_command(configured: Option<&[String]>) -> Option<Vec<String>> {
+        if configured.is_none_or(|argv| argv.is_empty()) {
+            if let Ok(Some(runtime)) = crate::task_environment::bundled_runtime() {
+                let cli = runtime.root.join("pi/node_modules/@mariozechner/pi-coding-agent/dist/cli.js");
+                if cli.is_file() {
+                    return Some(vec![runtime.root.join(runtime.node.path).display().to_string(), cli.display().to_string()]);
+                }
+            }
+            if std::env::var("HEART_PORTAL_CLIENT_MANAGED").as_deref() == Ok("1") { return None; }
+        }
         Self::resolve_command_with_bundled(configured, bundled_pi_root().as_deref())
     }
 
@@ -1026,8 +1097,11 @@ pub fn bundled_pi_wants_provisioning(resolved: Option<&[String]>, root: &Path) -
 /// Runs asynchronously for up to [`NPM_INSTALL_TIMEOUT`]. Dropping the future
 /// cancels npm and its descendants, including during Portal shutdown.
 pub async fn auto_provision_pi(force: bool) -> Provision {
+    if std::env::var("HEART_PORTAL_CLIENT_MANAGED").as_deref() == Ok("1") {
+        return Provision::Failed("The built-in subagent runtime is missing; repair or reinstall this Portal package".into());
+    }
     let Some(root) = bundled_pi_root() else {
-        return Provision::Failed("no home directory to install pi under".to_string());
+        return Provision::Failed("no home directory to install the subagent runtime under".to_string());
     };
     let npm = match crate::task_environment::bundled_runtime() {
         Ok(Some(runtime)) => Some(runtime.root.join(if cfg!(windows) { "node/bin/node_modules/npm/bin/npm-cli.js" } else { "node/lib/node_modules/npm/bin/npm-cli.js" })),
@@ -1263,6 +1337,7 @@ pub struct StdioTask {
 pub(super) struct TaskInput {
     pub kind: &'static str,
     pub message: String,
+    pub images: Vec<super::work::WorkImage>,
     pub answer: tokio::sync::oneshot::Sender<Result<(), String>>,
 }
 
@@ -1270,6 +1345,7 @@ pub(super) struct BuiltinRun {
     pub task: Arc<TaskState>,
     pub input: mpsc::Receiver<TaskInput>,
     pub session_file: Option<PathBuf>,
+    pub retry: Option<String>,
 }
 
 /// What one `pi --print --mode json` run produced.
@@ -1295,7 +1371,7 @@ impl StdioRun {
         if self.budget_exhausted { return None; }
         if self.result.failed() {
             return Some(format!(
-                "pi stopped with '{}'",
+                "subagent stopped with '{}'",
                 self.result.stop_reason.as_deref().unwrap_or("error")
             ));
         }
@@ -1304,12 +1380,12 @@ impl StdioRun {
             // A kill is the caller's own doing; it reports the timeout itself.
             _ if self.timed_out => None,
             Some(code) => Some(match self.stderr_tail.is_empty() {
-                true => format!("pi exited {code}"),
-                false => format!("pi exited {code}: {}", last_line(&self.stderr_tail)),
+                true => format!("subagent exited {code}"),
+                false => format!("subagent exited {code}: {}", last_line(&self.stderr_tail)),
             }),
             None => Some(match self.stderr_tail.is_empty() {
-                true => "pi exited without a status".to_string(),
-                false => format!("pi exited without a status: {}", last_line(&self.stderr_tail)),
+                true => "subagent exited without a status".to_string(),
+                false => format!("subagent exited without a status: {}", last_line(&self.stderr_tail)),
             }),
         }
     }
@@ -1734,7 +1810,7 @@ mod tests {
             Ok(_) => panic!("a daemon that exits immediately must not be reported ready"),
             Err(e) => format!("{e:#}"),
         };
-        assert!(err.contains("pi daemon exited during startup"), "{err}");
+        assert!(err.contains("subagent runtime exited during startup"), "{err}");
 
         let health = d.health().await;
         assert!(!health.running);

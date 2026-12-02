@@ -88,7 +88,7 @@ const STDIO_CANCEL_POLL: Duration = Duration::from_millis(250);
 /// unload — is written against one.
 const STDIO_SESSION_PREFIX: &str = "stdio:";
 /// Why the session-level controls are unavailable in stdio mode.
-const STDIO_NO_SESSION: &str = "this pi has no daemon mode, so each task runs as its own \
+const STDIO_NO_SESSION: &str = "this subagent runtime has no daemon mode, so each task runs as its own \
      process: there is no live session to steer into. Cancel the task (which kills the \
      process) or spawn a new one with a fuller brief.";
 
@@ -106,15 +106,20 @@ Supported providers: anthropic, openrouter, openai, gemini, groq, xai";
 /// because the sub-agent cannot ask questions: it must decide, state its
 /// assumptions, verify, and report.
 const SUB_CONTRACT: &str = "\
-You are a sub-agent working for a principal who is not present. You cannot ask \
-questions; make reasonable assumptions, state them, and verify. Work only inside \
-the working directory given in the task. When finished, end your final message \
-with a `## Result` section: what you did, what changed (files), how you verified \
-it, and anything the principal must decide or check. Keep the result under ~2000 \
-words; put long output in files and reference them. Do not start unrelated work. \
-Read the supplied inputs before computing a result. If a required input is missing, report its path; never substitute sample data. Use the current working directory and workspace-relative paths where possible. \
-After a command or import fails, verify the shell or active interpreter and retry only after correcting the cause. \
-If you cannot finish within budget, stop and report exactly where you are.";
+You are the built-in subagent. You cannot ask questions. Work within the assigned workspace, \
+use workspace-relative paths, and state any assumption that changes the result. \
+Follow the requested deliverable, format and latest user instructions. Start with the inputs in the request. \
+Read referenced files. Explore other files only for a specific missing dependency. For independent work, \
+compute from the inputs or verify against primary evidence without consulting prior deliverables. \
+If a required input is missing, identify it and which part is blocked. \
+Use the available tools for the next outstanding question or action. Batch independent reads \
+in one turn and wait for dependencies before acting. Reuse confirmed results. After a failure, \
+inspect the error and correct its cause before retrying. Check the outcome of an ambiguous write \
+or command before repeating it. Verify the claims and behavior that matter to the request. \
+A successful save confirms the file was written. When the requested work and checks are complete, \
+deliver immediately. For a free-form handoff, use a `## Result` section with the answer, any \
+deliverable paths, checks performed, and material uncertainties. If blocked, report completed \
+work and the specific remaining gap.";
 
 // ── task and session state ──────────────────────────────────────────
 
@@ -251,6 +256,7 @@ pub struct TaskState {
     cancel_signal: Notify,
     input: Option<mpsc::Sender<TaskInput>>,
     builtin_session_file: Option<PathBuf>,
+    retry_run: Option<String>,
     transcript: Option<Transcript>,
     inner: AsyncMutex<TaskInner>,
 }
@@ -352,6 +358,7 @@ pub struct SpawnReceipt {
     pub session_file: Option<String>,
     pub workdir: PathBuf,
     pub budget: Budget,
+    delivery_note: &'static str,
 }
 
 impl SpawnReceipt {
@@ -364,7 +371,7 @@ impl SpawnReceipt {
             "session_file": self.session_file,
             "workdir": self.workdir.display().to_string(),
             "budget": self.budget.to_json(),
-            "note": "For background work, completion arrives in your inbox. For a dependent next step, call portal_subagent_wait. In Being act use task_ids=id1,id2 timeout_ms=15000.",
+            "note": self.delivery_note,
         })
     }
 }
@@ -615,18 +622,20 @@ impl SubagentManager {
 
     /// Optional installation runs after Portal becomes locally ready.
     pub async fn initialize(self: &Arc<Self>) {
-        if !self.config.enabled || self.config.command.is_some() || !self.config.auto_install { return; }
-        let _install = self.pi_install.lock().await;
-        let Some(root) = pi_daemon::bundled_pi_root() else {
-            return;
-        };
-        let resolved = self.command();
-        if !pi_daemon::bundled_pi_wants_provisioning(resolved.as_deref(), &root) {
-            return;
+        if !self.config.enabled { return; }
+        if self.config.command.is_none() && self.config.auto_install {
+            let _install = self.pi_install.lock().await;
+            if let Some(root) = pi_daemon::bundled_pi_root() {
+                let resolved = self.command();
+                if pi_daemon::bundled_pi_wants_provisioning(resolved.as_deref(), &root)
+                    && matches!(pi_daemon::auto_provision_pi(false).await, Provision::Ready(_))
+                {
+                    if let Some(command) = PiDaemon::resolve_command(None) { self.adopt_command(command).await; }
+                }
+            }
         }
-        let outcome = pi_daemon::auto_provision_pi(false).await;
-        if matches!(outcome, Provision::Ready(_)) {
-            if let Some(command) = PiDaemon::resolve_command(None) { self.adopt_command(command).await; }
+        if self.uses_task_bridge() {
+            self.daemon().prewarm_builtin().await;
         }
     }
 
@@ -683,8 +692,7 @@ impl SubagentManager {
         if !self.pi_installed() {
             crate::task_environment::bundled_runtime()?;
             anyhow::bail!(
-                "no pi binary found: run portal_subagent_setup to install it, put pi on \
-                 PATH, or set [subagent].command in portal.toml"
+                "subagent runtime not found: run portal_subagent_setup or set [subagent].command in portal.toml"
             );
         }
         Ok(())
@@ -710,10 +718,7 @@ impl SubagentManager {
         }
         if !self.config.auto_install {
             anyhow::bail!(
-                "no pi binary found and [subagent].auto_install is false; install pi \
-                 ({}@{}) yourself or set [subagent].command",
-                pi_daemon::PI_NPM_PACKAGE,
-                pi_daemon::PI_PINNED_VERSION
+                "subagent runtime not found and [subagent].auto_install is false; configure [subagent].command"
             );
         }
 
@@ -721,19 +726,18 @@ impl SubagentManager {
         match outcome {
             Provision::Ready(_) => {}
             Provision::NoNpm => anyhow::bail!(
-                "could not auto-install pi: npm is not on PATH. Install Node.js (which \
-                 brings npm) and call portal_subagent_setup again, or install pi \
-                 yourself and put it on PATH"
+                "could not install the subagent runtime: npm is not on PATH. Install Node.js (which \
+                 brings npm) and call portal_subagent_setup again"
             ),
-            Provision::Failed(reason) => anyhow::bail!("could not auto-install pi: {reason}"),
+            Provision::Failed(reason) => anyhow::bail!("could not install the subagent runtime: {reason}"),
             // `force` disables the backoff, so this cannot come back; treat it
             // like a failure rather than trusting that.
-            Provision::Deferred => anyhow::bail!("pi auto-install was deferred; try again"),
+            Provision::Deferred => anyhow::bail!("subagent runtime installation was deferred; try again"),
         }
 
         let Some(command) = PiDaemon::resolve_command(None) else {
             anyhow::bail!(
-                "pi was installed but still does not resolve; check ~/.heart-portal/pi/bin/pi"
+                "the subagent runtime was installed but its executable could not be found"
             );
         };
         self.adopt_command(command).await;
@@ -904,9 +908,9 @@ impl SubagentManager {
         let mut document: serde_json::Value = if path.exists() {
             serde_json::from_slice(&std::fs::read(&path)?)?
         } else { serde_json::json!({"providers": {}}) };
-        let root = document.as_object_mut().ok_or_else(|| anyhow::anyhow!("Invalid pi models.json"))?;
+        let root = document.as_object_mut().ok_or_else(|| anyhow::anyhow!("Invalid subagent models.json"))?;
         let providers = root.entry("providers").or_insert_with(|| serde_json::json!({})).as_object_mut()
-            .ok_or_else(|| anyhow::anyhow!("Invalid pi providers"))?;
+            .ok_or_else(|| anyhow::anyhow!("Invalid subagent providers"))?;
         providers.insert("portal-custom".into(), serde_json::json!({
             "baseUrl": model.base_url, "api": model.api,
             "apiKey": "PORTAL_SUBAGENT_API_KEY",
@@ -931,7 +935,7 @@ impl SubagentManager {
     }
 
     /// The transport for the next task: a connected daemon client, or the
-    /// per-task stdio fallback when this pi has no daemon mode. Also
+    /// per-task stdio fallback when this subagent runtime has no daemon mode. Also
     /// (re)starts the event pump when the client generation changes.
     async fn transport(self: &Arc<Self>) -> Result<Transport> {
         self.ensure_available()?;
@@ -948,7 +952,7 @@ impl SubagentManager {
         // that resurrects the very process we are tearing down (and outlives
         // us).
         if self.shutting_down.load(Ordering::SeqCst) {
-            anyhow::bail!("Portal is shutting down; the pi daemon will not be started again");
+            anyhow::bail!("Portal is shutting down; the subagent runtime will not be started again");
         }
         let transport = self.daemon().ensure_transport().await?;
         *self.last_activity.lock().await = time::Instant::now();
@@ -961,7 +965,7 @@ impl SubagentManager {
             && !client.hello().server_capabilities.is_empty()
         {
             warn!(
-                "pi daemon does not advertise {CAP_SESSION_INPUT_ADMISSION}; \
+                "subagent runtime does not advertise {CAP_SESSION_INPUT_ADMISSION}; \
                  prompts may be refused"
             );
         }
@@ -995,7 +999,7 @@ impl SubagentManager {
         ModelChoice {
             provider: model.provider,
             model: if self.config.inherit_model { model.model } else { req.model.clone().or(model.model) },
-            thinking: if self.config.inherit_model { model.thinking } else { req.thinking.clone().or(model.thinking) },
+            thinking: req.thinking.clone().or(model.thinking),
             api_key: model.api_key,
         }
     }
@@ -1156,37 +1160,41 @@ impl SubagentManager {
                     let mut receipt = launch.receipt.clone();
                     receipt["status"] = json!(task.status());
                     receipt["replayed"] = json!(true);
-                    receipt["note"] = json!("This request was already accepted. Use this task_id to check its status or read its result.");
+                    receipt["note"] = json!("Already accepted. Acknowledge the existing task_id and end the dispatch turn.");
                     return Ok(receipt);
                 }
             }
-            manager.spawn_run(req, None, images, defer_callback, false, Some((request_id, fingerprint)))
+            manager.spawn_run(req, None, images, defer_callback, false, false, Some((request_id, fingerprint)))
                 .await.map(|receipt| receipt.to_json())
         }).await.context("Could not register the subagent launch")?
     }
 
     async fn spawn_work(self: &Arc<Self>, req: SpawnRequest, continuation: Option<(&TaskRecord, &str)>, images: Vec<work::WorkImage>, defer_callback: bool) -> Result<SpawnReceipt> {
-        self.spawn_run(req, continuation, images, defer_callback, false, None).await
+        self.spawn_run(req, continuation, images, defer_callback, false, false, None).await
     }
 
     pub(crate) async fn continue_task_with_images(self: &Arc<Self>, id: &str, message: &str, images: Vec<work::WorkImage>) -> Result<Value> {
+        self.continue_or_retry_task(id, message, images, false).await
+    }
+
+    pub(crate) async fn continue_or_retry_task(self: &Arc<Self>, id: &str, message: &str, images: Vec<work::WorkImage>, retry: bool) -> Result<Value> {
         anyhow::ensure!(!message.trim().is_empty() && message.len() <= 16_000, "请输入 1–16000 字节的消息");
         let parent = self.ledger.lock().await.task(id).context("任务不存在或已过期")?.clone();
         let builtin = self.uses_task_bridge() && self.daemon().has_builtin_runner();
         if builtin
             && (parent.native_session || parent.parent_task_id.is_none())
-            && self.builtin_session_path(&parent.session, Path::new(&parent.workdir), parent.scene_id.as_deref()).is_some_and(|file| file.is_file())
+            && ((retry && parent.native_session) || self.builtin_session_path(&parent.session, Path::new(&parent.workdir), parent.scene_id.as_deref()).is_some_and(|file| file.is_file()))
         {
             let receipt = self.spawn_run(SpawnRequest {
                 brief: message.to_owned(), session: parent.session.clone(), workdir: Some(parent.workdir.clone()),
                 scene_id: parent.scene_id.clone(), budget: self.default_budget(), model: None, thinking: None,
-            }, Some((&parent, message)), images, false, true, None).await?;
+            }, Some((&parent, message)), images, false, true, retry, None).await?;
             return Ok(receipt.to_json());
         }
         self.continue_work_with_images(id, message, images).await
     }
 
-    async fn spawn_run(self: &Arc<Self>, mut req: SpawnRequest, continuation: Option<(&TaskRecord, &str)>, images: Vec<work::WorkImage>, defer_callback: bool, resume_native: bool, launch: Option<(String, String)>) -> Result<SpawnReceipt> {
+    async fn spawn_run(self: &Arc<Self>, mut req: SpawnRequest, continuation: Option<(&TaskRecord, &str)>, images: Vec<work::WorkImage>, defer_callback: bool, resume_native: bool, retry_run: bool, launch: Option<(String, String)>) -> Result<SpawnReceipt> {
         if let Some(thinking) = req.thinking.as_mut() {
             *thinking = thinking.to_ascii_lowercase();
         }
@@ -1246,11 +1254,11 @@ impl SubagentManager {
             self.builtin_session_path(key, &workdir, req.scene_id.as_deref())
         } else { None };
         if let Some((parent, _)) = continuation.filter(|_| resume_native) {
-            anyhow::ensure!(builtin_session_file.as_ref().is_some_and(|file| file.is_file()), "原任务的 Pi 会话已不可用");
+            anyhow::ensure!((retry_run && parent.native_session) || builtin_session_file.as_ref().is_some_and(|file| file.is_file()), "原任务的子代理会话已不可用");
             let ledger = self.ledger.lock().await;
             let latest = ledger.tasks.iter().rev().find(|task| task.session == *key && task.scene_id == parent.scene_id
                 && task.workdir == parent.workdir && (task.native_session || task.parent_task_id.is_none()))
-                .context("原任务的 Pi 会话已不可用")?;
+                .context("原任务的子代理会话已不可用")?;
             anyhow::ensure!(latest.task_id == parent.task_id, "该会话已有更新的任务，请从 {} 继续", latest.task_id);
             anyhow::ensure!(!latest.status().is_open(), "任务仍在执行，请等待完成后继续对话");
         }
@@ -1260,7 +1268,7 @@ impl SubagentManager {
             .try_acquire_owned()
             .map_err(|_| {
                 anyhow::anyhow!(
-                    "{}/{} sub-agent tasks already running; use portal_subagent_wait on your running task IDs before retrying",
+                    "{}/{} sub-agent tasks already running; retry after a running task completes",
                     self.config.max_concurrent,
                     self.config.max_concurrent
                 )
@@ -1287,7 +1295,7 @@ impl SubagentManager {
             let active_session_id = inner
                 .active_session_id
                 .clone()
-                .ok_or_else(|| anyhow::anyhow!("session '{key}' has no live pi session"))?;
+                .ok_or_else(|| anyhow::anyhow!("session '{key}' has no live subagent session"))?;
             let (image_paths, attachments) = work::store_images(&self.config.resolved_state_dir(), &task_id, images).await?;
             inner.busy_task = Some(task_id.clone());
             inner.tasks_total += 1;
@@ -1304,9 +1312,16 @@ impl SubagentManager {
         let receipt = SpawnReceipt {
             task_id: task_id.clone(), session: key.clone(), status: TaskStatus::Running,
             resumed, session_file, workdir: workdir.clone(), budget: req.budget,
+            delivery_note: if defer_callback {
+                "Acknowledge dispatch and end this turn now. Work will send the workflow outcome after review."
+            } else if self.callback.config().is_some() {
+                "Acknowledge dispatch and end this turn now. Portal will send the outcome to your inbox for a separate SBS reply."
+            } else {
+                "Acknowledge dispatch now. This Portal has no callback connection; retrieve the saved outcome by task_id."
+            },
         };
         let task = self
-            .register_task(task_id, &runtime_key, &brief, &workdir, &req, defer_callback, input, builtin_session_file)
+            .register_task(task_id, &runtime_key, &brief, &workdir, &req, defer_callback, input, builtin_session_file, continuation.filter(|_| retry_run).map(|(parent, _)| parent.task_id.clone()))
             .await;
         let mut started = json!({"kind":"started", "input":brief});
         if !attachments.is_null() { started["attachments"] = attachments; }
@@ -1397,6 +1412,7 @@ impl SubagentManager {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn register_task(
         &self,
         task_id: String,
@@ -1407,6 +1423,7 @@ impl SubagentManager {
         defer_callback: bool,
         input: Option<mpsc::Sender<TaskInput>>,
         builtin_session_file: Option<PathBuf>,
+        retry_run: Option<String>,
     ) -> Arc<TaskState> {
         let transcript = input.as_ref().map(|_| Transcript::for_task(
             self.config.resolved_state_dir().join(format!("task-{task_id}.log")),
@@ -1424,6 +1441,7 @@ impl SubagentManager {
             cancel_signal: Notify::new(),
             input,
             builtin_session_file,
+            retry_run,
             transcript,
             inner: AsyncMutex::new(TaskInner {
                 status: TaskStatus::Running,
@@ -1569,12 +1587,12 @@ impl SubagentManager {
                 DEFAULT_REQUEST_TIMEOUT,
             )
             .await
-            .with_context(|| format!("opening pi session '{}'", session.key))?;
+            .with_context(|| format!("opening subagent session '{}'", session.key))?;
 
         let summary: SessionSummary = serde_json::from_value(data.clone())
             .with_context(|| format!("unexpected create payload: {data}"))?;
         if summary.active_session_id.is_empty() {
-            anyhow::bail!("pi create returned no activeSessionId: {data}");
+            anyhow::bail!("subagent session creation returned no activeSessionId: {data}");
         }
 
         {
@@ -1693,9 +1711,8 @@ impl SubagentManager {
         if count == Some(0) {
             self.auth_checked.store(false, Ordering::SeqCst);
             anyhow::bail!(
-                "pi has no configured provider; run `PRIME_AGENT_CODING_AGENT_DIR={} pi login` \
-                 once, or pass an API key via [subagent].env_passthrough",
-                self.daemon().agent_dir().display()
+                "the subagent has no configured provider; configure the model via portal_subagent_setup \
+                 or pass an API key via [subagent].env_passthrough"
             );
         }
         Ok(())
@@ -1772,8 +1789,10 @@ impl SubagentManager {
         let handler = self.approval_handler.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let scene = task.scene_id.clone();
         let task_id = task.task_id.clone();
-        let research_id = self.session_scope(&task.session_key, &task.workdir, scene.as_deref());
-        let builtin = input.map(|input| BuiltinRun { task: task.clone(), input, session_file: task.builtin_session_file.clone() });
+        let research_id = scene.as_deref().and_then(|scene| self.session_scope(&task.session_key, &task.workdir, Some(scene)));
+        let builtin = input.map(|input| BuiltinRun {
+            task: task.clone(), input, session_file: task.builtin_session_file.clone(), retry: task.retry_run.clone(),
+        });
         let uses_task_bridge = self.uses_task_bridge();
         let starting_task = task.clone();
         let mut handle = tokio::spawn(async move {
@@ -1803,7 +1822,7 @@ impl SubagentManager {
             tokio::select! {
                 joined = &mut handle => {
                     break joined
-                        .map_err(|e| anyhow::anyhow!("the pi task panicked: {e}"))
+                        .map_err(|e| anyhow::anyhow!("the subagent task panicked: {e}"))
                         .and_then(|inner| inner);
                 }
                 _ = time::sleep(STDIO_CANCEL_POLL) => {
@@ -1811,12 +1830,12 @@ impl SubagentManager {
                         if task.input.is_some() {
                             task.cancel_signal.notify_one();
                             if let Ok(joined) = time::timeout(Duration::from_secs(2), &mut handle).await {
-                                break joined.map_err(|e| anyhow::anyhow!("the pi task panicked: {e}")).and_then(|inner| inner);
+                                break joined.map_err(|e| anyhow::anyhow!("the subagent task panicked: {e}")).and_then(|inner| inner);
                             }
                         }
                         handle.abort();
                         let _ = handle.await;
-                        break Err(anyhow::anyhow!("the pi task was stopped before it finished"));
+                        break Err(anyhow::anyhow!("the subagent task was stopped before it finished"));
                     }
                 }
             }
@@ -1864,13 +1883,23 @@ impl SubagentManager {
     /// finished prompt, so both produce the same callback shapes.
     async fn stdio_outcome(&self, task: &Arc<TaskState>, run: StdioRun) -> (TaskStatus, TaskOutcome) {
         let error = run.error();
+        let mut text = match &run.result.last_assistant_text {
+            _ if run.result.discard_final_text => None,
+            Some(text) => Some(text.clone()),
+            None => task.inner.lock().await.result_text.clone(),
+        };
+        if (error.is_some() || run.timed_out || run.budget_exhausted) && !run.result.saved_files.is_empty() {
+            let result = text.get_or_insert_with(String::new);
+            if !result.trim().is_empty() { result.push_str("\n\n"); }
+            result.push_str("Files saved before the task stopped (completion unverified):");
+            for (path, bytes) in &run.result.saved_files {
+                result.push_str(&format!("\n- {path} ({bytes} bytes)"));
+            }
+        }
         let outcome = TaskOutcome {
             status_override: error.is_some().then_some("failed"),
             budget_limit: run.budget_limit,
-            text: match run.result.last_assistant_text.clone() {
-                Some(text) => Some(text),
-                None => task.inner.lock().await.result_text.clone(),
-            },
+            text,
             error,
             usage: run.result.usage,
             turns: run.result.turns,
@@ -2113,7 +2142,7 @@ impl SubagentManager {
             TaskStatus::Interrupted,
             TaskOutcome {
                 error: Some(
-                    "the connection to the pi daemon was lost and could not be recovered"
+                    "the connection to the subagent runtime was lost and could not be recovered"
                         .to_string(),
                 ),
                 ..Default::default()
@@ -2280,9 +2309,8 @@ impl SubagentManager {
 
         let mut summary = format!("portal_subagent completed: '{}' ({}, {} turns, {} tok)",
             head(&task.brief, 120), status.as_str(), turns, usage.total);
-        if let Some(scene) = task.scene_id.as_deref() {
-            summary.push_str(&format!("\nOriginating chat: {scene}. Return the outcome to this chat if it has not already been reported."));
-        }
+        let lookup = format!("portal_subagent_log task_id={} stream=result", task.task_id);
+        summary.push_str(&crate::heart_callback::sbs_handoff(task.scene_id.as_deref(), &lookup));
         let preview = outcome.error.as_deref().unwrap_or(full);
         if !preview.is_empty() { summary.push_str(&format!("\nResult: {}", clamp_str_tail(preview, 1024))); }
 
@@ -2330,10 +2358,15 @@ impl SubagentManager {
     /// Inject a message into a running task: `steer` lands after the current
     /// turn, `follow_up` runs once the task would otherwise finish.
     pub async fn steer(self: &Arc<Self>, task_id: &str, message: &str, follow_up: bool) -> Result<()> {
+        self.steer_with_images(task_id, message, follow_up, Vec::new()).await
+    }
+
+    pub(crate) async fn steer_with_images(self: &Arc<Self>, task_id: &str, message: &str, follow_up: bool, images: Vec<work::WorkImage>) -> Result<()> {
         let message = message.trim();
-        if message.is_empty() {
+        if message.is_empty() && images.is_empty() {
             anyhow::bail!("message is empty");
         }
+        let message = if message.is_empty() { "请查看附图。" } else { message };
         anyhow::ensure!(message.len() <= MAX_BRIEF_BYTES, "message is too long");
         let (task, session) = self.task_and_session(task_id).await?;
         if task.status().await.is_finished() {
@@ -2345,13 +2378,14 @@ impl SubagentManager {
         let kind = if follow_up { "follow_up" } else { "steer" };
         if let Some(input) = &task.input {
             let (answer, confirmed) = tokio::sync::oneshot::channel();
-            input.try_send(TaskInput { kind, message: message.to_owned(), answer })
+            input.try_send(TaskInput { kind, message: message.to_owned(), images, answer })
                 .map_err(|_| anyhow::anyhow!("The subagent cannot accept another instruction right now"))?;
             time::timeout(Duration::from_secs(5), confirmed).await
                 .context("The subagent did not confirm the instruction")?
                 .context("The subagent ended before confirming the instruction")?
                 .map_err(anyhow::Error::msg)?;
         } else {
+            anyhow::ensure!(images.is_empty(), "当前内置运行方式不支持运行中附图");
             if self.uses_task_bridge() || self.daemon().transport_mode().await == TransportMode::Stdio {
                 anyhow::bail!("{STDIO_NO_SESSION}");
             }
@@ -2483,12 +2517,13 @@ impl SubagentManager {
 
     // ── status ──────────────────────────────────────────────────────
 
-    pub(crate) async fn wait(&self, task_ids: &[&str], timeout: Duration, scene: Option<&str>) -> Result<Value> {
+    pub(crate) async fn wait(&self, task_ids: &[&str], timeout: Duration, wait_all: bool, scene: Option<&str>) -> Result<Value> {
+        const WAIT_RESULT_BYTES: usize = 16 * 1024;
         let deadline = time::Instant::now() + timeout;
         // Subscribe before the first snapshot to catch completion during a read.
         let mut changes = self.task_finished.subscribe();
         loop {
-            let (completed, pending) = {
+            let (mut completed, pending) = {
                 let ledger = self.ledger.lock().await;
                 let mut completed = Vec::new();
                 let mut pending = Vec::new();
@@ -2512,8 +2547,19 @@ impl SubagentManager {
             };
             // Read once more after the timer fires so an outcome already
             // published at the deadline wins over a timeout.
-            let timed_out = completed.is_empty() && time::Instant::now() >= deadline;
-            if timed_out || !completed.is_empty() {
+            let satisfied = if wait_all { pending.is_empty() } else { !completed.is_empty() };
+            let timed_out = !satisfied && time::Instant::now() >= deadline;
+            if timed_out || satisfied {
+                for entry in &mut completed {
+                    let Some(id) = entry["task_id"].as_str() else { continue };
+                    let path = self.config.resolved_state_dir().join(format!("task-{id}.result"));
+                    if let Ok(page) = transcript::read_task_page(&path, 0, WAIT_RESULT_BYTES).await {
+                        if page.total_output_bytes > 0 {
+                            entry["result"] = json!(String::from_utf8_lossy(&page.output));
+                            entry["result_truncated"] = json!(page.next_offset < page.total_output_bytes);
+                        }
+                    }
+                }
                 return Ok(json!({"completed": completed, "pending_task_ids": pending, "timed_out": timed_out}));
             }
             let _ = time::timeout_at(deadline, changes.changed()).await;
@@ -2771,8 +2817,9 @@ impl SubagentManager {
                 "scene_id": record.scene_id,
                 "task_id": record.task_id,
                 "summary": format!(
-                    "portal_subagent interrupted: '{}' (Portal restarted)",
-                    record.brief_head
+                    "portal_subagent interrupted: '{}' (Portal restarted){}",
+                    record.brief_head,
+                    crate::heart_callback::sbs_handoff(record.scene_id.as_deref(), &format!("portal_subagent_status task_id={}", record.task_id))
                 ),
                 "result": {
                     "kind": "subagent",
@@ -2965,15 +3012,13 @@ impl SubagentManager {
 
     fn session_scope(&self, key: &str, workdir: &Path, scene: Option<&str>) -> Option<String> {
         use sha2::{Digest, Sha256};
-        scene.filter(|_| key != DEFAULT_SESSION_KEY).map(|scene| {
-            let scope = json!([self.config.resolved_state_dir(), workdir, key, scene]);
-            format!("{:x}", Sha256::digest(scope.to_string()))
-        })
+        if key == DEFAULT_SESSION_KEY { return None; }
+        let scope = json!([self.config.resolved_state_dir(), workdir, key, scene.unwrap_or("")]);
+        Some(format!("{:x}", Sha256::digest(scope.to_string())))
     }
 
     fn builtin_session_path(&self, key: &str, workdir: &Path, scene: Option<&str>) -> Option<PathBuf> {
-        self.session_scope(key, workdir, scene)
-            .map(|scope| self.daemon().sessions_dir().join(format!("desktop-{scope}.jsonl")))
+        self.session_scope(key, workdir, scene).map(|scope| self.daemon().sessions_dir().join(format!("desktop-{scope}.jsonl")))
     }
 
     fn system_prompts(&self) -> Vec<String> {
@@ -3449,7 +3494,7 @@ exit /b 0
     }
 
     #[tokio::test]
-    async fn inherited_model_reloads_without_restart_and_ignores_task_override() {
+    async fn inherited_model_reloads_and_allows_task_thinking() {
         let ws = temp_workspace("inherit");
         let path = write_config(&ws, "name = \"vale\"\n[subagent]\ninherit_model = true\n[subagent.model]\nprovider = \"openai\"\nmodel = \"first\"\n");
         let mut config = PortalConfig::load(path.to_str().unwrap()).unwrap();
@@ -3467,7 +3512,7 @@ exit /b 0
         let choice = m.model_choice(&SpawnRequest { brief: "test".into(), session: "test".into(),
             workdir: None, budget: m.default_budget(), model: Some("ignored".into()), thinking: Some("off".into()), scene_id: None });
         assert_eq!(choice.model.as_deref(), Some("second"));
-        assert_eq!(choice.thinking.as_deref(), Some("high"));
+        assert_eq!(choice.thinking.as_deref(), Some("off"));
         assert!(matches!(m.transport().await.unwrap(), Transport::Stdio));
         assert!(!m.status(None, None, None).await.unwrap().to_string().contains("fixture-key"));
         let _ = std::fs::remove_dir_all(ws);
@@ -3551,6 +3596,7 @@ exit /b 0
             cancel_signal: Notify::new(),
             input: None,
             builtin_session_file: None,
+            retry_run: None,
             transcript: None,
             inner: AsyncMutex::new(TaskInner {
                 status: TaskStatus::Running,
@@ -3606,7 +3652,7 @@ exit /b 0
         assert!(!m.is_available());
         assert!(!m.wants_eager_start());
         let err = m.ensure_available().unwrap_err().to_string();
-        assert!(err.contains("no pi binary found"), "{err}");
+        assert!(err.contains("subagent runtime not found"), "{err}");
         let _ = std::fs::remove_dir_all(ws);
     }
 
@@ -3782,6 +3828,7 @@ exit /b 0
             cancel_signal: Notify::new(),
             input: None,
             builtin_session_file: None,
+            retry_run: None,
             transcript: None,
             inner: AsyncMutex::new(TaskInner {
                 status: TaskStatus::Done,
@@ -3866,6 +3913,7 @@ exit /b 0
             cancel_signal: Notify::new(),
             input: None,
             builtin_session_file: None,
+            retry_run: None,
             transcript: None,
             inner: AsyncMutex::new(TaskInner {
                 status: TaskStatus::Done,
@@ -3918,6 +3966,7 @@ exit /b 0
             cancel_signal: Notify::new(),
             input: None,
             builtin_session_file: None,
+            retry_run: None,
             transcript: None,
             inner: AsyncMutex::new(TaskInner {
                 status: TaskStatus::Running,
