@@ -104,6 +104,7 @@ class RuntimeStatusTests(unittest.TestCase):
             f"name='configured-name'\nbind='127.0.0.1:{port}'\n"
             "workspace='./workspace'\nkits_dir='./kits'\nkits_enabled=false\n"
             "portal_mcp_token='private-config-token'\n" + extra +
+            "[subagent]\nenabled=false\nauto_install=false\n"
             "[tools]\nexec=false\nfile=false\ncustom_tools_enabled=false\n[security]\nexpose_host_details=true\n", encoding='utf-8')
         self.process = subprocess.Popen([str(self.binary), '--config', str(self.config), *args],
             cwd=self.root, env=self.env, stdout=self.log, stderr=self.log,
