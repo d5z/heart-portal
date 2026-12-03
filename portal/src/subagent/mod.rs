@@ -1174,11 +1174,12 @@ impl SubagentManager {
     }
 
     pub(crate) async fn continue_task_with_images(self: &Arc<Self>, id: &str, message: &str, images: Vec<work::WorkImage>) -> Result<Value> {
-        self.continue_or_retry_task(id, message, images, false).await
+        self.continue_or_retry_task(id, message, images, None).await
     }
 
-    pub(crate) async fn continue_or_retry_task(self: &Arc<Self>, id: &str, message: &str, images: Vec<work::WorkImage>, retry: bool) -> Result<Value> {
-        anyhow::ensure!(!message.trim().is_empty() && message.len() <= 16_000, "请输入 1–16000 字节的消息");
+    pub(crate) async fn continue_or_retry_task(self: &Arc<Self>, id: &str, message: &str, images: Vec<work::WorkImage>, original_brief: Option<&str>) -> Result<Value> {
+        let retry = original_brief.is_some();
+        if !retry { anyhow::ensure!(!message.trim().is_empty() && message.len() <= 16_000, "请输入 1–16000 字节的消息"); }
         let parent = self.ledger.lock().await.task(id).context("任务不存在或已过期")?.clone();
         let builtin = self.uses_task_bridge() && self.daemon().has_builtin_runner();
         if builtin
@@ -1189,6 +1190,14 @@ impl SubagentManager {
                 brief: message.to_owned(), session: parent.session.clone(), workdir: Some(parent.workdir.clone()),
                 scene_id: parent.scene_id.clone(), budget: self.default_budget(), model: None, thinking: None,
             }, Some((&parent, message)), images, false, true, retry, None).await?;
+            return Ok(receipt.to_json());
+        }
+        if let Some(brief) = original_brief {
+            // The saved brief already contains any history needed by the stateless runner.
+            let receipt = self.spawn_work(SpawnRequest {
+                brief: brief.to_owned(), session: parent.session.clone(), workdir: Some(parent.workdir.clone()),
+                scene_id: parent.scene_id.clone(), budget: self.default_budget(), model: None, thinking: None,
+            }, Some((&parent, message)), images, false).await?;
             return Ok(receipt.to_json());
         }
         self.continue_work_with_images(id, message, images).await
@@ -5321,6 +5330,30 @@ JSON
         restarted.shutdown().await;
         h.cleanup();
         std::fs::remove_dir_all(project).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stateless_retry_reuses_full_original_brief() {
+        let h = stdio_harness("long-retry", 0).await;
+        let brief = "文".repeat(MAX_BRIEF_BYTES / 3);
+        let id = "sub_failed";
+        let directory = h.workspace.join("proj").canonicalize().unwrap();
+        {
+            let mut ledger = h.manager.ledger.lock().await;
+            ledger.start_task(id, "scene-42", &brief, directory.to_str().unwrap(), Some("scene-main"));
+            ledger.finish_task(id, LedgerTaskStatus::Failed, 0, 0, None);
+        }
+        let state = h.manager.config.resolved_state_dir();
+        std::fs::create_dir_all(&state).unwrap();
+        activity::append(&state.join(format!("task-{id}.jsonl")), json!({"kind":"started","input":brief}));
+        let retry = h.manager.retry_work(id).await.unwrap();
+        let child = retry["task_id"].as_str().unwrap();
+        let activity = std::fs::read_to_string(state.join(format!("task-{child}.jsonl"))).unwrap();
+        let started: Value = serde_json::from_str(activity.lines().next().unwrap()).unwrap();
+        assert_eq!(started["input"].as_str(), Some(brief.as_str()));
+        assert_eq!(h.wait_for_status(child, "done", Duration::from_secs(20)).await, "done");
+        h.manager.shutdown().await;
+        h.cleanup();
     }
 
     #[tokio::test]

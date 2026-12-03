@@ -80,7 +80,8 @@ impl SubagentManager {
         let text = tokio::fs::read_to_string(file).await.context("无法读取原始运行指令")?;
         let original = text.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok())
             .find(|row| row["kind"] == "started").context("找不到原始运行指令")?;
-        let message = task.user_message.as_deref().or_else(|| original["input"].as_str()).context("找不到原始运行指令")?;
+        let brief = original["input"].as_str().context("找不到原始运行指令")?;
+        let message = task.user_message.as_deref().unwrap_or(brief);
         let mut images = Vec::new();
         if let Some(records) = original.get("attachments").filter(|value| !value.is_null()) {
             let directory = self.config.resolved_state_dir().join(format!("task-{id}-attachments"));
@@ -91,7 +92,7 @@ impl SubagentManager {
                 images.push(WorkImage { name, extension: extension.into(), bytes: tokio::fs::read(directory.join(file)).await.context("原始附图无法读取")? });
             }
         }
-        self.continue_or_retry_task(id, message, images, true).await
+        self.continue_or_retry_task(id, message, images, Some(brief)).await
     }
 
     pub async fn continue_work(self: &Arc<Self>, id: &str, message: &str) -> Result<Value> {
