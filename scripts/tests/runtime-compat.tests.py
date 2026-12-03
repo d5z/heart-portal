@@ -67,7 +67,8 @@ class RuntimeCompatibilityTests(unittest.TestCase):
             result = subprocess.run([str(download), '--config', str(self.config), *overrides],
                 env=self.env, cwd=self.root, text=True, capture_output=True, timeout=10)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(result.stdout.splitlines(), overrides + ['--config', str(self.config)])
+            forwarded = 'supervised' if mode == 'auto-review' else mode
+            self.assertEqual(result.stdout.splitlines(), overrides[:-1] + [forwarded, '--config', str(self.config)])
 
     def test_shutdown_cancels_installer_and_its_descendants(self):
         marker = self.root / 'installer-started'
