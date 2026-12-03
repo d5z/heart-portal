@@ -1,4 +1,5 @@
 # Run in Windows PowerShell 5.1. No Pester, relay, or real scheduled task needed.
+param([string]$Binary = (Join-Path $PSScriptRoot '..\..\target\release\heart-portal.exe'))
 $ErrorActionPreference = 'Stop'
 $previousConsoleEncoding = [Console]::OutputEncoding
 [Console]::OutputEncoding = [Text.Encoding]::GetEncoding(437)
@@ -74,6 +75,9 @@ if ((Get-FileHash -LiteralPath $PSCommandPath).Hash.Length -ne 64) { throw 'SHA2
         $probeProcess.Dispose()
     }
 
+    $launcher = Join-Path $testRoot 'scripts\portal-background-v1.exe'
+    & $Binary --export-windows-launcher $launcher | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot export the native background launcher fixture.' }
     $fixture = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'fake-portal.cs') -Raw
     Add-Type -TypeDefinition $fixture -OutputAssembly (Join-Path $testRoot 'target\release\heart-portal.exe') -OutputType ConsoleApplication
 
@@ -122,7 +126,7 @@ if ((Get-FileHash -LiteralPath $PSCommandPath).Hash.Length -ne 64) { throw 'SHA2
         Assert ((Get-Content (Join-Path $testRoot '.portal-name') -Raw) -eq 'first-name') 'reinstall preserves name'
         Assert ($global:PortalTestTasks.Count -eq 1 -and $global:PortalTestTasks.ContainsKey('CustomPortalTask')) 'reinstall preserves custom task'
         Assert ((Get-Content $fixtureConfig -Raw) -eq $config) 'reinstall preserves config'
-        Assert ($global:PortalTestTasks['CustomPortalTask'].Actions[0].Execute -like '*\wscript.exe') 'task is windowless'
+        Assert ($global:PortalTestTasks['CustomPortalTask'].Actions[0].Execute -eq $launcher) 'task uses the native background launcher'
         Assert ($global:PortalTestTasks['CustomPortalTask'].Settings.MultipleInstances -eq 'IgnoreNew') 'scheduler prevents duplicates'
         Assert ($global:PortalTestTasks['CustomPortalTask'].Principal.LogonType -eq 'Interactive') 'task uses installing user'
 
