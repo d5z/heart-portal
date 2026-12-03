@@ -113,8 +113,8 @@ pub(crate) fn prepare(config: &PortalConfig, cwd: &Path) -> Result<Environment> 
 
 /// Prefer tools installed in this command's project, without scanning parents.
 pub(crate) fn project_tool_paths(cwd: &Path) -> impl Iterator<Item = PathBuf> {
-    let venv = if cfg!(windows) { ".venv/Scripts" } else { ".venv/bin" };
-    [cwd.join(venv), cwd.join("node_modules/.bin")].into_iter().filter(|path| path.is_dir())
+    let venv_bin = if cfg!(windows) { "Scripts" } else { "bin" };
+    [cwd.join(".venv").join(venv_bin), cwd.join("node_modules").join(".bin")].into_iter().filter(|path| path.is_dir())
 }
 
 fn prepare_environment(
