@@ -13,6 +13,7 @@ $exe = Join-Path $download 'heart-portal.exe'
 $runtimeExe = Join-Path $app 'heart-portal.exe'
 $config = Join-Path $configDir 'portal.toml'
 $relay = $null; $reader = $null
+$testFailure = $null
 $utf8 = [Text.UTF8Encoding]::new($false)
 $script:pendingLine = $null
 function Assert([bool]$Value, [string]$Message) { if (-not $Value) { throw "Assertion failed: $Message" } }
@@ -61,13 +62,13 @@ try {
     Copy-Item -LiteralPath $Binary -Destination $exe
     $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
     $listener.Start(); $localPort=$listener.LocalEndpoint.Port; $listener.Stop()
-    $configText = 'name="name-from-config"' + "`n" + 'workspace="' + $workspace.Replace('\','/') + '"' + "`n" + "bind='127.0.0.1:$localPort'`nkits_enabled=false`n"
+    $configText = 'name="name-from-config"' + "`n" + 'workspace="' + $workspace.Replace('\','/') + '"' + "`n" + "bind='127.0.0.1:$localPort'`nkits_enabled=false`n[subagent]`nenabled=false`n"
     [IO.File]::WriteAllText($config,$configText,$utf8)
     [IO.File]::WriteAllText((Join-Path $workspace 'keep-me.txt'),'original workspace',$utf8)
     $initial = Run-Fixture $exe @('--config',$config,'--name','name-from-cli')
     $lines = $initial -split "`r?`n"
     $prompt = @($lines | Where-Object { $_.StartsWith('$beingLink = Read-Host ') })[0]
-    $stop = @($lines | Where-Object { $_.StartsWith('& ') -and $_.EndsWith(' stop') })[0]
+    $stop = @($lines | Where-Object { $_.StartsWith('& ') -and $_.EndsWith(' stop | Out-Host') })[0]
     $connect = @($lines | Where-Object { $_.StartsWith('& ') -and $_.Contains(' --connect $beingLink') })[0]
     Assert ($prompt -and $stop -and $connect) 'startup prints executable PowerShell guidance'
     $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
@@ -136,6 +137,10 @@ try {
     Assert (-not (Test-PortalReady $app)) 'stop terminates the adopted runtime'
     Assert (-not (Test-SavedSupervisor (Read-PortalJson (Join-Path $app '.portal-runtime.json')))) 'stop terminates the replacement guardian'
     Write-Output 'PASS: printed connection commands preserve settings; guardian failures retain the same connected Portal; logs, disconnect status and stop still work'
+} catch {
+    $testFailure = $_
+    Write-Output ("FAILED: " + $_.ToString() + "`n" + $_.ScriptStackTrace)
+    throw
 } finally {
     foreach ($process in @($reader,$relay)) { if ($process) { if (-not $process.HasExited) { $process.Kill(); [void]$process.WaitForExit(5000) }; $process.Dispose() } }
     $taskName=Get-PortalSavedValue $app '.portal-task-name'
@@ -143,5 +148,6 @@ try {
     Stop-PortalCheckoutProcesses $app
     $resolved=[IO.Path]::GetFullPath($root)
     if (-not $resolved.StartsWith([IO.Path]::GetFullPath($tempBase),[StringComparison]::OrdinalIgnoreCase) -or (Split-Path $resolved -Leaf) -notlike 'portal guidance test *') { throw 'Unsafe guidance fixture cleanup path.' }
-    Remove-Item -LiteralPath $resolved -Recurse -Force
+    if ($testFailure) { Write-Output "Failed guidance fixture retained for diagnosis: $resolved" }
+    else { Remove-Item -LiteralPath $resolved -Recurse -Force }
 }

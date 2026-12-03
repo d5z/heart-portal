@@ -33,8 +33,8 @@ function Show-ConnectionStatus([string]$State, $Launch) {
         $exeCommand = '& ' + (Quote-ConsoleArgument (Join-Path $Root $relative))
         Write-Output '请另开 PowerShell 窗口，依次执行下面三行（此日志窗口不接收命令）：'
         Write-Output '$beingLink = Read-Host ''请粘贴从 Beings 复制的完整连接链接（包含 token=）'''
-        Write-Output "$exeCommand stop"
-        Write-Output ($exeCommand + ' --config ' + (Quote-ConsoleArgument $Launch.arguments[1]) + ' --name ' + (Quote-ConsoleArgument $Launch.name) + ' --connect $beingLink')
+        Write-Output "$exeCommand stop | Out-Host"
+        Write-Output ($exeCommand + ' --config ' + (Quote-ConsoleArgument $Launch.arguments[1]) + ' --name ' + (Quote-ConsoleArgument $Launch.name) + ' --connect $beingLink | Out-Host')
         Write-Output '--connect 接收完整链接，不能只填写 token；以上命令保留当前配置和 Portal 名称。'
     } elseif ($State -eq 'connected') {
         Write-Output '连接握手成功，Being 现在可以通过此 Portal 调用本机工具。'

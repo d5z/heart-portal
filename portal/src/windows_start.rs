@@ -218,7 +218,7 @@ fn powershell_quote(value: &str) -> String {
 
 fn connect_command(launch: &Value, exe: &Path) -> String {
     format!(
-        "{} --config {} --name {} --connect $beingLink",
+        "{} --config {} --name {} --connect $beingLink | Out-Host",
         powershell_exe(exe),
         powershell_quote(launch["arguments"][1].as_str().unwrap_or("portal.toml")),
         powershell_quote(launch["name"].as_str().unwrap_or("portal")),
@@ -240,7 +240,8 @@ fn print_launch_summary(launch: &Value, exe: &Path) {
         println!("请在 PowerShell 中依次执行下面三行：");
         println!("$beingLink = Read-Host '请粘贴从 Beings 复制的完整连接链接（包含 token=）'");
         let command = powershell_exe(exe);
-        println!("{command} stop");
+        // PowerShell waits for the GUI-subsystem executable when it is in a pipeline.
+        println!("{command} stop | Out-Host");
         println!("{}", connect_command(launch, exe));
         println!("--connect 接收完整链接，不能只填写 token；以上命令保留当前配置和 Portal 名称。");
         println!("============================================================\n");
