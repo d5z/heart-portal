@@ -57,8 +57,8 @@ jobs:
         if: runner.os == 'Windows'
         shell: powershell
         run: |
-          .\scripts\tests\windows-lifecycle.tests.ps1
-          .\scripts\tests\windows-start-fallback.tests.ps1
+          .\scripts\tests\windows-lifecycle.tests.ps1 -Binary '.\target\debug\heart-portal.exe'
+          .\scripts\tests\windows-start-fallback.tests.ps1 -Binary '.\target\debug\heart-portal.exe'
           .\scripts\tests\windows-private-state.tests.ps1
           .\scripts\tests\windows-console.tests.ps1
       - name: Windows single-exe first launch and upgrade
