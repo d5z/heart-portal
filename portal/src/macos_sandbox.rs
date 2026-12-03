@@ -20,6 +20,7 @@ const POLICY: &str = r#"
     (subpath "/usr/lib") (subpath "/usr/libexec") (subpath "/usr/share")
     (subpath "/System/Library") (subpath "/Library/Apple")
     (subpath "/Library/Developer/CommandLineTools")
+    (subpath "/Library/Frameworks/Python.framework")
     (subpath "/private/var/db/dyld") (subpath "/private/var/db/timezone")
     (literal "/private/etc/localtime")
     ; Python mimetypes probes this public system table during pip/ensurepip.
