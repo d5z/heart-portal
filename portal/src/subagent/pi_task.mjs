@@ -33,7 +33,7 @@ try {
     AuthStorage, ModelRegistry, SettingsManager, DefaultResourceLoader, SessionManager,
     createAgentSession, loadSkills, formatSkillsForPrompt,
   } = await piPromise;
-  const cwd = process.cwd();
+  const cwd = await realpath(process.cwd());
   const agentDir = process.env.PI_CODING_AGENT_DIR;
   const authStorage = AuthStorage.create(join(agentDir, 'auth.json'));
   const runtimeKey = taskKey || process.env.PORTAL_SUBAGENT_TASK_KEY;

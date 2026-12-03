@@ -10,10 +10,11 @@ use windows_sys::Win32::{
     Security::{
         Authorization::{
             ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-            SetSecurityInfo, SE_FILE_OBJECT,
+            GetNamedSecurityInfoW, SetSecurityInfo, SE_FILE_OBJECT,
         },
-        GetSecurityDescriptorDacl, GetTokenInformation, TokenUser, DACL_SECURITY_INFORMATION,
-        PROTECTED_DACL_SECURITY_INFORMATION, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+        GetAce, GetSecurityDescriptorDacl, GetSidSubAuthority, GetTokenInformation, TokenUser,
+        DACL_SECURITY_INFORMATION, LABEL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+        SECURITY_ATTRIBUTES, SYSTEM_MANDATORY_LABEL_ACE, TOKEN_QUERY, TOKEN_USER,
     },
     Storage::FileSystem::{
         CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ,
@@ -28,6 +29,26 @@ impl Drop for LocalMemory {
         unsafe {
             LocalFree(self.0);
         }
+    }
+}
+
+pub(crate) fn has_low_integrity_label(path: &Path) -> Result<bool> {
+    use std::ptr::null_mut;
+    const LOW_INTEGRITY_RID: u32 = 0x1000;
+    let path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut descriptor = null_mut();
+    let mut label = null_mut();
+    unsafe {
+        let status = GetNamedSecurityInfoW(path.as_ptr(), SE_FILE_OBJECT, LABEL_SECURITY_INFORMATION,
+            null_mut(), null_mut(), null_mut(), &mut label, &mut descriptor);
+        if status != 0 { return Err(std::io::Error::from_raw_os_error(status as i32).into()); }
+        let _descriptor = LocalMemory(descriptor);
+        // The label-only query returns the mandatory integrity ACE, if present.
+        if label.is_null() || (*label).AceCount == 0 { return Ok(false); }
+        let mut ace = null_mut();
+        if GetAce(label, 0, &mut ace) == 0 { return Err(std::io::Error::last_os_error().into()); }
+        let sid = std::ptr::addr_of!((*ace.cast::<SYSTEM_MANDATORY_LABEL_ACE>()).SidStart);
+        Ok(*GetSidSubAuthority(sid.cast_mut().cast(), 0) == LOW_INTEGRITY_RID)
     }
 }
 

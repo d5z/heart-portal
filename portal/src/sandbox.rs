@@ -11,6 +11,8 @@ pub fn shell_command(config: &PortalConfig, source: &str, workdir: &str, shell: 
         let mut command = Command::new(shell.program());
         configure_shell_command(&mut command, source, config, workdir, shell);
         if let Some(runtime) = crate::task_environment::bundled_runtime()? {
+            #[cfg(windows)]
+            runtime.restore_venv_launchers(&directory)?;
             let mut paths: Vec<_> = crate::task_environment::project_tool_paths(&directory).collect();
             paths.extend(runtime.bin_paths());
             // Preserve the platform paths configure_shell_command already supplied.

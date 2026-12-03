@@ -36,6 +36,34 @@ impl Runtime {
             self.root.join(&interpreter.path).parent().unwrap().to_owned()
         })
     }
+
+    #[cfg(windows)]
+    pub(crate) fn restore_venv_launchers(&self, cwd: &Path) -> Result<()> {
+        use std::{fs, io::Write};
+        let scripts = cwd.join(".venv").join("Scripts");
+        if !scripts.is_dir() { return Ok(()); }
+        if scripts.canonicalize()? != cwd.canonicalize()?.join(".venv").join("Scripts") { return Ok(()); }
+        let templates = self.bin_paths()[0].join(r"Lib\venv\scripts\nt");
+        for name in ["python.exe", "pythonw.exe"] {
+            let launcher = scripts.join(name);
+            let Ok(metadata) = fs::symlink_metadata(&launcher) else { continue };
+            let template = templates.join(name);
+            if !metadata.is_file() || !template.is_file() || !crate::windows_private::has_low_integrity_label(&launcher)? { continue; }
+            let trusted = fs::read(template)?;
+            if metadata.len() != trusted.len() as u64 || fs::read(&launcher)? != trusted { continue; }
+
+            // AppContainer-created launchers can keep the host child at low integrity.
+            // Replace only an unmodified bundled redirector with fresh trusted bytes.
+            let temporary = scripts.join(format!(".portal-venv-{}.tmp", uuid::Uuid::new_v4()));
+            let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
+            let written = file.write_all(&trusted);
+            drop(file);
+            let result = written.and_then(|()| fs::rename(&temporary, &launcher));
+            if result.is_err() { let _ = fs::remove_file(&temporary); }
+            result.context("Restore bundled Python virtual environment launcher")?;
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn bundled_runtime() -> Result<Option<Runtime>> {
