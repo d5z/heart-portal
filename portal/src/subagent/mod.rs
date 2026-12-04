@@ -3116,15 +3116,17 @@ async fn classify(task: &Arc<TaskState>, outcome: &TaskOutcome, value: &Value) -
 fn requests_stop_on_error(brief: &str) -> bool {
     static DIRECTIVE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(concat!(
-            r"(?i)(?:^|[。！？.!?；;，,：:\n])\s*(?:",
-            r"(?:遇(?:到)?(?:错(?:误)?|(?:工具|执行)(?:错误|失败)|(?:HTTP\s*)?413(?:或执行错误)?)",
+            r"(?im)(?:^\s*(?:-\s+)?|[。！？.!?；;，,：:\n])\s*(?:",
+            r"(?:遇(?:到)?(?:错(?:误)?|(?:任何)?问题|(?:工具|执行)(?:错误|失败)|(?:HTTP\s*)?413(?:或执行错误)?)|任何报错",
             r"|(?:首次|首个)?工具(?:调用)?失败(?:\s*或\s*(?:HTTP\s*)?413)?(?:时)?)",
-            r"\s*[，,]?\s*(?:请)?(?:就|即|立即|立刻|必须)?(?:停止|停)(?:执行|任务)?(?:并(?:向用户)?(?:回报|报告))?",
+            r"\s*[，,]?\s*(?:请)?(?:就|即|立即|立刻|必须)?(?:停止|停)(?:执行|任务)?(?:问用户|并(?:向用户)?(?:回报|报告))?",
             r"|stop (?:immediately )?on (?:the |any )?(?:first )?(?:tool )?(?:error|failure)",
             r")(?:$|[。！？.!?；;，,\s])",
         )).expect("valid stop-on-error directive")
     });
-    DIRECTIVE.is_match(brief)
+    let end = ["\n本任务的历史记录（供本轮参考）\n", "\n以下原始任务和触发记录仅作背景。请按本轮指令执行。\n"]
+        .iter().filter_map(|heading| brief.find(heading)).min().unwrap_or(brief.len());
+    DIRECTIVE.is_match(&brief[..end])
 }
 
 /// The prompt a task becomes inside its session (PRD §7.1).
@@ -3320,10 +3322,18 @@ exit /b 0
     #[test]
     fn explicit_stop_directives_in_task_briefs() {
         for brief in ["首次工具失败或 413 就停止并回报", "读取文件，遇到错误立即停止并报告", "遇413或执行错误立即停止，不重试。",
-                      "首次工具调用失败时，请立即停止执行。", "Read it. Stop on the first tool failure."] {
+                      "首次工具调用失败时，请立即停止执行。", "Read it. Stop on the first tool failure.",
+                      "遇到问题立即停止，保留现场并提出明确问题等待用户，不擅自修复或重试破坏性动作。",
+                      "验收标准：\n- 核对证据\n- 遇到问题立即停止，保留现场",
+                      "再按原任务完整执行，遇任何问题立即停止问用户，不自动重试或续跑。",
+                      "避免多张全屏图累积引发413；任何报错立即停止。"] {
             assert!(requests_stop_on_error(brief), "{brief}");
         }
-        for brief in ["遇到错误不要停止，继续执行。", "Explain what stop on error means.", "验证错误报告"] {
+        for brief in ["遇到错误不要停止，继续执行。", "Explain what stop on error means.", "验证错误报告",
+                      "遇到问题不要立即停止。", "任何报错立即停止吗？",
+                      "验收标准：\n- 遇到问题不要立即停止。",
+                      "本轮继续执行。\n\n本任务的历史记录（供本轮参考）\n上轮要求：任何报错立即停止。",
+                      "请核对交付。\n\n以下原始任务和触发记录仅作背景。请按本轮指令执行。\n遇到问题立即停止。"] {
             assert!(!requests_stop_on_error(brief), "{brief}");
         }
     }
