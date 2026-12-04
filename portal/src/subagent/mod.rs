@@ -242,6 +242,7 @@ struct TaskInner {
 }
 
 pub struct TaskState {
+    stop_on_error: bool,
     pub task_id: String,
     pub session_key: String,
     runtime_session_key: String,
@@ -340,6 +341,7 @@ pub struct SessionState {
 /// What `spawn` hands back to the being.
 #[derive(Debug, Clone)]
 pub struct SpawnRequest {
+    pub stop_on_error: bool,
     pub brief: String,
     pub session: String,
     pub workdir: Option<String>,
@@ -1187,6 +1189,7 @@ impl SubagentManager {
             && ((retry && parent.native_session) || self.builtin_session_path(&parent.session, Path::new(&parent.workdir), parent.scene_id.as_deref()).is_some_and(|file| file.is_file()))
         {
             let receipt = self.spawn_run(SpawnRequest {
+                stop_on_error: parent.stop_on_error,
                 brief: message.to_owned(), session: parent.session.clone(), workdir: Some(parent.workdir.clone()),
                 scene_id: parent.scene_id.clone(), budget: self.default_budget(), model: None, thinking: None,
             }, Some((&parent, message)), images, false, true, retry, None).await?;
@@ -1195,6 +1198,7 @@ impl SubagentManager {
         if let Some(brief) = original_brief {
             // The saved brief already contains any history needed by the stateless runner.
             let receipt = self.spawn_work(SpawnRequest {
+                stop_on_error: parent.stop_on_error,
                 brief: brief.to_owned(), session: parent.session.clone(), workdir: Some(parent.workdir.clone()),
                 scene_id: parent.scene_id.clone(), budget: self.default_budget(), model: None, thinking: None,
             }, Some((&parent, message)), images, false).await?;
@@ -1244,6 +1248,11 @@ impl SubagentManager {
         req.session = normalize_session_key(&req.session)?;
         let task_id = format!("sub_{}", uuid::Uuid::new_v4());
         let builtin = self.uses_task_bridge() && self.daemon().has_builtin_runner();
+        // Older dispatchers only pass the task brief. Recognize explicit stop directives
+        // in the current request, without scanning prior task results on a continuation.
+        let instruction = continuation.map_or(brief.as_str(), |(_, message)| message);
+        req.stop_on_error |= requests_stop_on_error(instruction);
+        anyhow::ensure!(!req.stop_on_error || builtin, "Stopping on the first tool failure requires the built-in desktop subagent");
         if builtin && req.session == DEFAULT_SESSION_KEY && continuation.is_none() {
             req.session = task_id.clone();
         }
@@ -1348,6 +1357,7 @@ impl SubagentManager {
                 ledger.set_callback_state(&task.task_id, LedgerCallbackState::Suppressed);
             }
             let record = ledger.tasks.last_mut().expect("task was just inserted");
+            record.stop_on_error = req.stop_on_error;
             record.native_session = task.builtin_session_file.is_some();
             record.launch = launch.map(|(request_id, fingerprint)| RecordedLaunch { request_id, fingerprint, receipt: receipt.to_json() });
             let keyed = record.launch.is_some();
@@ -1438,6 +1448,7 @@ impl SubagentManager {
             self.config.resolved_state_dir().join(format!("task-{task_id}.log")),
         ));
         let task = Arc::new(TaskState {
+            stop_on_error: req.stop_on_error,
             task_id,
             session_key: req.session.clone(),
             runtime_session_key: key.to_owned(),
@@ -3102,6 +3113,20 @@ async fn classify(task: &Arc<TaskState>, outcome: &TaskOutcome, value: &Value) -
     TaskStatus::Done
 }
 
+fn requests_stop_on_error(brief: &str) -> bool {
+    static DIRECTIVE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?i)(?:^|[。！？.!?；;，,：:\n])\s*(?:",
+            r"(?:遇(?:到)?(?:错(?:误)?|(?:工具|执行)(?:错误|失败)|(?:HTTP\s*)?413(?:或执行错误)?)",
+            r"|(?:首次|首个)?工具(?:调用)?失败(?:\s*或\s*(?:HTTP\s*)?413)?(?:时)?)",
+            r"\s*[，,]?\s*(?:请)?(?:就|即|立即|立刻|必须)?(?:停止|停)(?:执行|任务)?(?:并(?:向用户)?(?:回报|报告))?",
+            r"|stop (?:immediately )?on (?:the |any )?(?:first )?(?:tool )?(?:error|failure)",
+            r")(?:$|[。！？.!?；;，,\s])",
+        )).expect("valid stop-on-error directive")
+    });
+    DIRECTIVE.is_match(brief)
+}
+
 /// The prompt a task becomes inside its session (PRD §7.1).
 fn render_prompt(task: &TaskState, brief: &str) -> String {
     let mut limits = Vec::new();
@@ -3223,7 +3248,7 @@ exit /b 0
             config.subagent.model.api_key = Some("test-key".into());
             config.prepare_workspace().unwrap();
             let manager = SubagentManager::new(&config, HeartCallback::new());
-            let mut request = SpawnRequest { brief: "Check launch policy".into(), session: "policy-test".into(),
+            let mut request = SpawnRequest { stop_on_error: false, brief: "Check launch policy".into(), session: "policy-test".into(),
                 workdir: None, budget: manager.default_budget(), model: None, thinking: None, scene_id: None };
             // Stock RPC waits for input without sending daemon_hello. Full access
             // must detect that before sending any daemon command; restricted
@@ -3293,6 +3318,17 @@ exit /b 0
     }
 
     #[test]
+    fn explicit_stop_directives_in_task_briefs() {
+        for brief in ["首次工具失败或 413 就停止并回报", "读取文件，遇到错误立即停止并报告", "遇413或执行错误立即停止，不重试。",
+                      "首次工具调用失败时，请立即停止执行。", "Read it. Stop on the first tool failure."] {
+            assert!(requests_stop_on_error(brief), "{brief}");
+        }
+        for brief in ["遇到错误不要停止，继续执行。", "Explain what stop on error means.", "验证错误报告"] {
+            assert!(!requests_stop_on_error(brief), "{brief}");
+        }
+    }
+
+    #[test]
     fn needs_setup_only_when_nothing_names_a_provider() {
         let ws = temp_workspace("needsetup");
         assert!(unconfigured_manager(&ws).needs_setup());
@@ -3324,6 +3360,7 @@ exit /b 0
         let ws = temp_workspace("guidance");
         let m = unconfigured_manager(&ws);
         let req = SpawnRequest {
+            stop_on_error: false,
             brief: "do the thing".to_string(),
             session: "s".to_string(),
             workdir: None,
@@ -3467,6 +3504,7 @@ exit /b 0
         assert_eq!(live.provider.as_deref(), Some("anthropic"));
         assert_eq!(live.api_key.as_deref(), Some("sk-ant-api03-configure-test-key"));
         let choice = m.model_choice(&SpawnRequest {
+            stop_on_error: false,
             brief: String::new(),
             session: String::new(),
             workdir: None,
@@ -3519,7 +3557,7 @@ exit /b 0
         m.reload_inherited_model().await.unwrap();
         assert_eq!(m.model_config(), next);
         assert_eq!(m.daemon().config().api_key.as_deref(), Some("fixture-key"));
-        let choice = m.model_choice(&SpawnRequest { brief: "test".into(), session: "test".into(),
+        let choice = m.model_choice(&SpawnRequest { stop_on_error: false, brief: "test".into(), session: "test".into(),
             workdir: None, budget: m.default_budget(), model: Some("ignored".into()), thinking: Some("off".into()), scene_id: None });
         assert_eq!(choice.model.as_deref(), Some("second"));
         assert_eq!(choice.thinking.as_deref(), Some("off"));
@@ -3588,6 +3626,7 @@ exit /b 0
     #[test]
     fn prompt_renders_the_task_header() {
         let task = TaskState {
+            stop_on_error: false,
             task_id: "sub_1".to_string(),
             session_key: "scene-42".to_string(),
             runtime_session_key: "scene-42".to_string(),
@@ -3718,6 +3757,7 @@ exit /b 0
         let m = manager_for(&ws, |c| c.command = Some(test_shell_command()));
 
         let base = SpawnRequest {
+            stop_on_error: false,
             brief: "   ".to_string(),
             session: DEFAULT_SESSION_KEY.to_string(),
             workdir: None,
@@ -3858,7 +3898,7 @@ exit /b 0
                 m.reconcile().await;
                 None
             } else {
-                let req = SpawnRequest {brief: "Report result".into(), session: "scene".into(), workdir: None,
+                let req = SpawnRequest { stop_on_error: false, brief: "Report result".into(), session: "scene".into(), workdir: None,
                     budget: m.default_budget(), model: None, thinking: None, scene_id: None};
                 let task = m.register_task("sub_result".into(), "scene", &req.brief, &ws, &req, false, None, None, None).await;
                 let session = Arc::new(SessionState {
@@ -3899,6 +3939,7 @@ exit /b 0
         let ws = temp_workspace("payload");
         let m = manager_for(&ws, |c| c.command = Some(test_shell_command()));
         let task = Arc::new(TaskState {
+            stop_on_error: false,
             task_id: "sub_3f9c".to_string(),
             session_key: "scene-42".to_string(),
             runtime_session_key: "scene-42".to_string(),
@@ -3983,6 +4024,7 @@ exit /b 0
         let ws = temp_workspace("cap");
         let m = manager_for(&ws, |c| c.command = Some(test_shell_command()));
         let task = Arc::new(TaskState {
+            stop_on_error: false,
             task_id: "sub_big".to_string(),
             session_key: "k".to_string(),
             runtime_session_key: "k".to_string(),
@@ -4032,6 +4074,7 @@ exit /b 0
     #[tokio::test]
     async fn classify_prefers_failure_then_budget_then_done() {
         let task = Arc::new(TaskState {
+            stop_on_error: false,
             task_id: "sub_1".to_string(),
             session_key: "k".to_string(),
             runtime_session_key: "k".to_string(),
@@ -4425,6 +4468,7 @@ mod flow_tests {
     impl Harness {
         fn request(&self, brief: &str) -> SpawnRequest {
             SpawnRequest {
+                stop_on_error: false,
                 brief: brief.to_string(),
                 session: "scene-42".to_string(),
                 workdir: Some("proj".to_string()),
@@ -5108,6 +5152,7 @@ mod flow_tests {
         let manager = SubagentManager::new(&config, callback);
 
         let request = |session: &str| SpawnRequest {
+            stop_on_error: false,
             brief: "work".to_string(),
             session: session.to_string(),
             workdir: Some("proj".to_string()),
@@ -5223,6 +5268,7 @@ JSON
     impl StdioHarness {
         fn request(&self, brief: &str) -> SpawnRequest {
             SpawnRequest {
+                stop_on_error: false,
                 brief: brief.to_string(),
                 session: "scene-42".to_string(),
                 workdir: Some("proj".to_string()),

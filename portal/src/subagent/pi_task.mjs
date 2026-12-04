@@ -21,7 +21,7 @@ const loadImages = paths => Promise.all((paths ?? []).map(async path => ({
 try {
   const [line] = await once(input, 'line');
   const {
-    cwd: targetCwd, toolPort, toolToken, taskKey, portalApiKey, retry,
+    cwd: targetCwd, toolPort, toolToken, taskKey, portalApiKey, retry, stopOnError,
     prompt, systemPrompt, provider, modelId, thinkingLevel, extension, sessionFile, imagePaths,
   } = JSON.parse(line);
   if (targetCwd) process.chdir(targetCwd);
@@ -67,7 +67,8 @@ try {
   // This self-hosted chat template returned printed tool calls with that role.
   if (loomFlash) model = { ...model, compat: { ...model.compat, supportsDeveloperRole: false } };
   let requireNativeTool = false;
-  let trimToolImages = false;
+  let stopFailure;
+  const skippedCalls = stopOnError ? new Set() : undefined;
   const containsToolImage = message => message.role === 'toolResult' && message.content.some(part => part.type === 'image');
   const printedProtocolTurns = new Set();
   function rememberPrintedProtocol(message) {
@@ -100,18 +101,20 @@ try {
     noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true,
     extensionFactories: [pi => {
       portalTools(pi, imageTools);
-      pi.on('tool_call', () => {
+      pi.on('tool_call', event => {
+        if (stopFailure) return { block: true, reason: 'Skipped because the task stopped at the first error.' };
         if (session.getSteeringMessages().length) {
+          skippedCalls?.add(event.toolCallId);
           return { block: true, reason: 'Skipped before execution because new user instructions are queued. Reconsider this operation with the updated request.' };
         }
       });
       pi.on('context', ({ messages }) => {
-        if (!printedProtocolTurns.size && !trimToolImages) return;
-        const latestImage = trimToolImages && messages.findLast(containsToolImage);
+        const latestImage = messages.findLast(containsToolImage)?.content.findLast(part => part.type === 'image');
+        if (!printedProtocolTurns.size && !latestImage) return;
         return {
           messages: messages.flatMap(m => {
-            if (latestImage && m !== latestImage && containsToolImage(m)) {
-              return [{ ...m, content: m.content.map(part => part.type === 'image'
+            if (latestImage && containsToolImage(m)) {
+              return [{ ...m, content: m.content.map(part => part.type === 'image' && part !== latestImage
                 ? { type: 'text', text: '[Earlier tool image omitted to fit the model request. The original remains in the session.]' }
                 : part) }];
             }
@@ -197,6 +200,49 @@ try {
   if (!session.model) throw new Error('No model is available for the subagent');
   await session.bindExtensions({ onError: ({ error }) => write({ type: 'extension_error', error }) });
 
+  if (stopOnError) {
+    // The SDK snapshots the execution mode per run. Serialize strict tasks so a
+    // sibling in the same model response cannot start before the failure receipt.
+    session.agent.toolExecution = 'sequential';
+    let lastCompleted;
+    const stop = reason => {
+      if (stopFailure) return;
+      stopFailure = 'Stopped on first error. Last completed tool: ' + (lastCompleted ?? 'none') +
+        '. Failure: ' + reason;
+      settingsManager.applyOverrides({ retry: { enabled: false }, compaction: { enabled: false } });
+      session.agent.abort();
+    };
+    session.agent.subscribe(event => {
+      // Pi validates arguments before its tool_call hook. A truncated call with
+      // missing arguments never reaches that hook and was never executed.
+      if (event.type === 'message_end' && event.message.role === 'assistant' && event.message.stopReason === 'length') {
+        for (const part of event.message.content) if (part.type === 'toolCall') skippedCalls.add(part.id);
+      }
+      if (event.type !== 'tool_execution_end' || stopFailure || skippedCalls.delete(event.toolCallId)) return;
+      if (event.isError) {
+        const detail = event.result.content.find(part => part.type === 'text')?.text || 'Tool failed';
+        stop(event.toolName + ': ' + detail);
+      } else {
+        lastCompleted = event.toolName + ' (' + event.toolCallId + ')';
+      }
+    });
+    // In this task-owned process Portal tools use the socket broker. Both Pi
+    // inference and preflight compaction use fetch, before provider error formatting.
+    const send = globalThis.fetch;
+    globalThis.fetch = async (...args) => {
+      if (stopFailure) throw new Error('Task stopped on first error');
+      const response = await send(...args);
+      if (response.status === 413) stop('HTTP 413 Request Entity Too Large');
+      return response;
+    };
+    // Pi normally requests another turn after a tool receipt, even on abort.
+    const streamModel = session.agent.streamFn;
+    session.agent.streamFn = (...args) => {
+      if (stopFailure) throw new Error('Task stopped on first error');
+      return streamModel(...args);
+    };
+  }
+
   for (const message of session.messages) rememberPrintedProtocol(message);
   const images = resumeRetry ? undefined : await loadImages(imagePaths);
 
@@ -259,9 +305,6 @@ try {
         }
       }
       modelError = last?.stopReason === 'error' ? last.errorMessage : undefined;
-      if (/^413\b/.test(modelError ?? '') && session.messages.filter(containsToolImage).length > 1) {
-        incompleteTurn = 'provider_image_history_size';
-      }
     }
     if (event.type === 'compaction_end') {
       // Pi can flag overflow from the usage of an already successful reply.
@@ -307,7 +350,7 @@ try {
   // The same task can first encounter a runaway web batch and later a
   // provider repetition stop. Recover once per cause, within its original deadline.
   const recoveredCauses = new Set();
-  while (!stopping) {
+  while (!stopping && !stopFailure) {
     const cause = oversizedWebBatch ? 'unexecuted_web_batch' : incompleteTurn ?? (
       /exact token repetition/i.test(modelError ?? '') ? 'provider_token_repetition' : undefined);
     if (!cause) break;
@@ -322,7 +365,6 @@ try {
       recoveredCauses.add(cause);
     }
     write({ type: 'model_recovery', reason: cause });
-    if (cause === 'provider_image_history_size') trimToolImages = true;
     if (oversizedWebBatch) {
       serialWebRecovery = true;
       // Some self-hosted servers accept parallel_tool_calls=false but keep streaming
@@ -380,15 +422,13 @@ try {
         ? 'The previous stream generated a large batch of unexecuted web calls. Request only the next necessary lookup, then inspect its result before proceeding. '
         : cause === 'provider_tool_protocol_text'
         ? 'The previous reply printed tool protocol or a tool error as text. No operation was executed by that reply. Use the declared tool schema and confirmed receipts to finish the assignment. '
-        : cause === 'provider_image_history_size'
-        ? 'The model endpoint rejected the request size. Earlier tool images have been omitted from this request. Use the latest image and existing tool receipts to finish the task. '
         : cause === 'provider_output_length'
         ? 'The provider exhausted its output allowance before completing the turn. Use the evidence already collected. Produce the requested deliverable concisely now, marking unresolved findings. '
         : 'The provider stopped a repetitive generation. Use the evidence already available and take one concise next step toward delivery. ') +
       'Confirmed file saves in this task: ' + JSON.stringify([...savedFiles.values()]) +
       '. Check what remains against the updated request. Preserve completed work. Verify the outcome of any ambiguous side effect before acting again. ' +
       'If the requested deliverable is ready, give a short final handoff with its actual path. Identify any unfinished work accurately.');
-    if (!stopping && serialWebRecovery && /parallel_tool_calls/i.test(modelError ?? '') &&
+    if (!stopping && !stopFailure && serialWebRecovery && /parallel_tool_calls/i.test(modelError ?? '') &&
         /unsupported|not supported|unknown|unrecognized|not permitted|not allowed|extra inputs/i.test(modelError)) {
       // Some compatible endpoints reject this optional protocol field before generation.
       serialWebRecovery = false;
@@ -398,6 +438,7 @@ try {
   if (oversizedWebBatch && !stopping) write({ type: 'error', message: 'The model again streamed an oversized batch of unexecuted web calls during serial recovery.' });
   if (incompleteTurn === 'provider_tool_protocol_text' && !stopping) write({ type: 'error', discard_final_text: true, message: 'The model returned tool protocol as final text again. The requested operation was not confirmed.' });
   if (incompleteTurn === 'provider_output_length' && !stopping) write({ type: 'error', message: 'The model reached its output limit again before completing the task.' });
+  if (stopFailure) write({ type: 'error', discard_final_text: true, message: stopFailure });
   finished = true;
   unsubscribe();
   session.dispose();
