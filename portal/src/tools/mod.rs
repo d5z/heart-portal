@@ -322,10 +322,23 @@ impl ToolHost {
             input_schema: serde_json::json!({"type": "object", "properties": {}, "additionalProperties": false}),
         }];
 
+        if self.config.tools.exec && self.client_handler.is_desktop() {
+            tools.push(ToolInfo {
+                name: "portal_client".into(),
+                description: "Discover or call a registered capability on the connected Desktop in the current scene. Pass no arguments for available capabilities. For Work, pass capability=work and omit operation to discover groups. Pass a group such as task for help, or an operation like task.list, task.get, run.start or delivery.accept. Use id for a resource lookup. For mutations, pass input_json as a string containing a JSON object, or input as an actual object if your caller supports nested arguments. Desktop applies the same authorization as its CLI commands.".into(),
+                input_schema: serde_json::json!({"type":"object", "properties":{
+                    "capability":{"type":"string","description":"Registered Desktop capability, currently work"},
+                    "operation":{"type":"string","description":"Group for help or group.action to call"},
+                    "id":{"type":"string","description":"Resource ID for a lookup"},
+                    "input_json":{"type":"string","description":"Arguments specified by the operation's help, encoded as one JSON object. Use this with act or other flat-parameter callers."},
+                    "input":{"type":"object","description":"Structured arguments for callers that can send objects. Omit when using input_json."}
+                },"additionalProperties":false}),
+            });
+        }
         if self.config.tools.exec {
             tools.push(ToolInfo {
                 name: "portal_exec".to_string(),
-                description: "Execute a shell command. Client releases bundle Python and Node on PATH; sandbox HOME, temp and caches are prepared automatically. Use python3/python or node directly without an environment setup tool. Or execute a client command: @context [scene_id] reads recent scene conversation history (defaults to the calling scene); @scenes lists available scenes. @work lists Work tasks and local projects; @work projects lists project directories; @work add-project {\"directory\":\"absolute path\"} asks the desktop user to select and register a project folder; @work project <project_id> reads project tasks. Use @work create for a tracked task, @work agents to choose an executor, and @work run to dispatch. Reply when dispatch starts. After a timeout use @work status <work_id> to check the original dispatch. In a later message in the same scene, use @work results <work_id> to collect the result. @work <task_id> reads the linked conversation and follow-ups. Client commands never run in a shell. With background=true it returns a session_id immediately and, when the task finishes, Portal notifies you automatically — you will be woken with the exit code and output, so you can let go of it instead of polling. Prefer background=true for anything slow (builds, tests, long downloads). On Windows, select shell='powershell' and pass the script directly for PowerShell; do not invoke powershell.exe from the default cmd shell.".to_string(),
+                description: "Execute a shell command. Client releases bundle Python and Node on PATH; sandbox HOME, temp and caches are prepared automatically. Use python3/python or node directly without an environment setup tool. Or execute a client command: @context [scene_id] reads recent scene conversation history (defaults to the calling scene); @scenes lists available scenes. Run heart-portal work --help to discover Work commands. Use project list to find registered directories, task create to record a task, run start to dispatch, and delivery get to read a specific result. These commands run through the authenticated Desktop connection of the calling scene. Legacy @work remains available. Client commands never run in a shell. With background=true it returns a session_id immediately and, when the task finishes, Portal notifies you automatically — you will be woken with the exit code and output, so you can let go of it instead of polling. Prefer background=true for anything slow (builds, tests, long downloads). On Windows, select shell='powershell' and pass the script directly for PowerShell; do not invoke powershell.exe from the default cmd shell.".to_string(),
                 input_schema: serde_json::json!({
                     "type": "object",
                     "properties": {
@@ -683,6 +696,15 @@ impl ToolHost {
         images: Vec<crate::subagent::work::WorkImage>,
         defer_callback: bool,
     ) -> Result<Value> {
+        let (tool_name, arguments) = if tool_name == "portal_client" {
+            anyhow::ensure!(self.config.tools.exec, "Desktop capability tools are disabled");
+            anyhow::ensure!(self.client_handler.is_desktop(), "Desktop client unavailable");
+            if arguments.as_object().is_some_and(|args| args.is_empty()) {
+                let result = serde_json::json!({"capabilities":client::CLIENT_CAPABILITIES});
+                return Ok(serde_json::json!({"content":[{"type":"text","text":result.to_string()}]}));
+            }
+            ("portal_exec", serde_json::json!({"command":client::capability_command(arguments)?}))
+        } else { (tool_name, arguments) };
         match tool_name {
             "portal_exec" | "portal_process" => anyhow::ensure!(self.config.tools.exec, "Execution tools are disabled"),
             "portal_file_read" | "portal_file_write" | "portal_file_edit" | "portal_file_list" | "portal_file_copy" => anyhow::ensure!(self.config.tools.file, "File tools are disabled"),
