@@ -24,25 +24,33 @@ pub fn parse_command(command: &str) -> Option<(&str, Cow<'_, str>)> {
     matches!(verb, "context" | "scenes" | "work" | "plugins" | "security-approve").then_some((verb, Cow::Borrowed(args.trim())))
 }
 
-pub(super) fn capability_command(arguments: serde_json::Value) -> Result<String> {
+pub(super) fn capability_command(arguments: serde_json::Value, fixed_capability: Option<&str>) -> Result<String> {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Call {
-        capability: String,
+        capability: Option<String>,
         operation: Option<String>,
         id: Option<String>,
         input: Option<serde_json::Map<String, serde_json::Value>>,
         input_json: Option<String>,
     }
     let call: Call = serde_json::from_value(arguments)?;
-    anyhow::ensure!(CLIENT_CAPABILITIES.contains(&call.capability.as_str()), "Unknown Desktop capability");
-    let mut command = format!("heart-portal {}", call.capability);
-    if let Some(operation) = call.operation {
-        let (group, action) = operation.split_once('.').unwrap_or((&operation, "--help"));
+    anyhow::ensure!(fixed_capability.is_none() || call.capability.is_none(), "portal_work does not take capability");
+    let capability = fixed_capability.or(call.capability.as_deref()).context("Missing Desktop capability")?;
+    anyhow::ensure!(CLIENT_CAPABILITIES.contains(&capability), "Unknown Desktop capability");
+    let help_operation = call.operation.as_deref().and_then(|operation| operation.strip_suffix(".help"));
+    if help_operation.is_some() {
+        anyhow::ensure!(call.id.is_none() && call.input.is_none() && call.input_json.is_none(),
+            "Pass only operation when requesting help");
+    }
+    let mut command = format!("heart-portal {capability}");
+    if let Some(operation) = help_operation.or(call.operation.as_deref()) {
+        let (group, action) = operation.split_once('.').unwrap_or((operation, "--help"));
         anyhow::ensure!(!group.is_empty() && group.bytes().all(|byte| byte.is_ascii_lowercase())
             && !action.is_empty() && action.bytes().all(|byte| byte.is_ascii_lowercase() || byte == b'-'),
             "Use a capability group or group.action");
         command.push_str(&format!(" {group} {action}"));
+        if help_operation.is_some() && action != "--help" { command.push_str(" --help"); }
     } else {
         command.push_str(" --help");
     }
@@ -256,6 +264,17 @@ mod tests {
             "_meta":{"scene_id":"scene-a"}}})).unwrap();
         let response = crate::handle_request(&request, &host, "test").await;
         assert_eq!(response.result.unwrap()["content"][0]["text"], "work|cli task create --input {\"title\":\"待处理\"}|scene-a");
+        for (args, expected) in [
+            (json!({}), "work|cli --help|scene-a"),
+            (json!({"operation":"task"}), "work|cli task --help|scene-a"),
+            (json!({"operation":"task.get.help"}), "work|cli task get --help|scene-a"),
+            (json!({"operation":"task.get","id":"work_example"}), "work|cli task get work_example|scene-a"),
+        ] {
+            let response = host.call_with_scene("portal_work", args, Some("scene-a")).await.unwrap();
+            assert_eq!(response["content"][0]["text"], expected);
+        }
+        assert!(host.call("portal_work", json!({"capability":"plugins"})).await.is_err());
+        assert!(host.call("portal_work", json!({"operation":"task.delete.help","id":"work_example"})).await.is_err());
         assert!(host.call("portal_client", json!({"capability":"plugins","operation":"task.list"})).await.is_err());
         assert!(host.call("portal_client", json!({"capability":"work","operation":"task.list && echo invalid"})).await.is_err());
 
@@ -263,6 +282,7 @@ mod tests {
         restricted.security.permission_mode = PermissionMode::ReadOnly;
         let host = ToolHost::new(&restricted).with_client_handler(Arc::new(Echo));
         assert!(host.call("portal_client", json!({"capability":"work","operation":"task.create","input":{"title":"Denied"}})).await.is_err());
+        assert!(host.call("portal_work", json!({"operation":"task.create","input":{"title":"Denied"}})).await.is_err());
     }
 
     #[tokio::test]
