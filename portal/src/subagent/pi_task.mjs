@@ -167,21 +167,49 @@ try {
   const resumeRetry = retry && sessionManager.getBranch().some(entry =>
     entry.type === 'message' && entry.message.role === 'user' &&
     (typeof entry.message.content === 'string' ? entry.message.content : entry.message.content[0]?.text)?.startsWith(`# Task ${retry} (session `));
-  // The same gateway routes short and long prompts to different request validators.
-  // Retry a schema rejection before the stream starts, preserving the exact turn and tool history.
-  if (loomFlash && thinkingLevel === 'medium') {
+  if (provider === 'portal-custom' && model?.api === 'openai-completions') {
     const endpoint = model.baseUrl.replace(/\/$/, '') + '/chat/completions';
     const send = globalThis.fetch;
+    let rejected;
+    let codec = imageTools;
     globalThis.fetch = async (target, init) => {
-      const response = await send(target, init);
-      if (response.status !== 400 || String(target) !== endpoint || typeof init?.body !== 'string') return response;
+      if (String(target) !== endpoint || typeof init?.body !== 'string') return send(target, init);
+      const original = init.body;
+      const body = await fitModelRequest(original, async (image, options) => {
+        codec ??= await import(new URL('./utils/image-resize.js', cli));
+        return codec.resizeImage(image, options);
+      });
+      const post = async requestBody => {
+        const bytes = Buffer.byteLength(requestBody);
+        if (requestBody !== original || bytes > MODEL_BODY_LIMIT) {
+          write({ type: 'model_request_budget', bytes_before: Buffer.byteLength(original), bytes_after: bytes, blocked: bytes > MODEL_BODY_LIMIT });
+        }
+        if (bytes > MODEL_BODY_LIMIT) return new Response('Local Pi request exceeds the 2 MiB model limit. Reduce the current prompt or tool arguments.', {
+          status: 413, headers: { 'content-type': 'text/plain', 'x-should-retry': 'false' },
+        });
+        if (rejected?.body === requestBody) return rejected.response.clone();
+        const headers = new Headers(init.headers);
+        if (original !== requestBody) headers.delete('content-length');
+        const response = await send(target, { ...init, body: requestBody, headers });
+        if (response.status !== 413) return response;
+        // Tell the HTTP SDK to stop retrying a rejected body. Keep the upstream
+        // status and response body so the actual provider error remains visible.
+        const replyHeaders = new Headers(response.headers);
+        replyHeaders.set('x-should-retry', 'false');
+        const reply = new Response(response.body, { status: response.status, statusText: response.statusText, headers: replyHeaders });
+        rejected = { body: requestBody, response: reply.clone() };
+        return reply;
+      };
+      const response = await post(body);
+      // The gateway can use different reasoning validators for short and long requests.
+      if (!loomFlash || thinkingLevel !== 'medium' || response.status !== 400) return response;
       const error = await response.clone().text();
-      const payload = JSON.parse(init.body);
+      const payload = JSON.parse(body);
       const wantsEnum = payload.reasoning_effort === 50 && /reasoning_effort: Invalid option: expected one of[^}]*medium/i.test(error);
       const wantsNumber = payload.reasoning_effort === 'medium' && /reasoning_effort must be low, high, max, or an integer/i.test(error);
       if (!wantsEnum && !wantsNumber) return response;
       const alternate = wantsEnum ? 'medium' : 50;
-      const next = await send(target, { ...init, body: JSON.stringify({ ...payload, reasoning_effort: alternate }) });
+      const next = await post(JSON.stringify({ ...payload, reasoning_effort: alternate }));
       if (next.ok) {
         mediumEffort = alternate;
         write({ type: 'model_recovery', reason: 'reasoning_effort_format' });
@@ -259,7 +287,7 @@ try {
         }
       }
       modelError = last?.stopReason === 'error' ? last.errorMessage : undefined;
-      if (/^413\b/.test(modelError ?? '') && session.messages.filter(containsToolImage).length > 1) {
+      if (/^413\b/.test(modelError ?? '') && !modelError.includes('Local Pi request') && session.messages.filter(containsToolImage).length > 1) {
         incompleteTurn = 'provider_image_history_size';
       }
     }

@@ -325,7 +325,7 @@ impl ToolHost {
         if self.config.tools.exec && self.client_handler.is_desktop() {
             tools.push(ToolInfo {
                 name: "portal_client".into(),
-                description: "Discover or call a registered capability on the connected Desktop in the current scene. Pass no arguments for available capabilities. For Work, pass capability=work and omit operation to discover groups. Pass a group such as task for help, or an operation like task.list, task.get, run.start or delivery.accept. Use id for a resource lookup. For mutations, pass input_json as a string containing a JSON object, or input as an actual object if your caller supports nested arguments. Desktop applies the same authorization as its CLI commands.".into(),
+                description: "Discover or call a registered Desktop capability. For Work, start with task.get and id when you know the task, or task.attention for decisions in the current scene. Read runs, deliveries, or logs only as needed with run.list, delivery.for-task, delivery.get, and run.history. To continue a page, pass next_cursor as cursor in input with the same resource arguments. Use input_json for flat callers. Pass a group such as task for help. Desktop applies the same authorization as its CLI commands.".into(),
                 input_schema: serde_json::json!({"type":"object", "properties":{
                     "capability":{"type":"string","description":"Registered Desktop capability, currently work"},
                     "operation":{"type":"string","description":"Group for help or group.action to call"},
