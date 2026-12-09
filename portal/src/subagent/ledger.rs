@@ -78,17 +78,6 @@ pub struct SessionRecord {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TaskRecord {
-    #[cfg(windows)]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub arco_window: Option<crate::tools::window_input::WindowTarget>,
-    #[cfg(windows)]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub has_window_history: Option<bool>,
-    #[cfg(windows)]
-    #[serde(skip)]
-    pub window_continuation: Option<WindowContinuation>,
-    pub stop_on_error: bool,
-    pub arco_ui_task: Option<bool>,
     pub task_id: String,
     pub parent_task_id: Option<String>,
     pub user_message: Option<String>,
@@ -108,10 +97,6 @@ pub struct TaskRecord {
     pub launch: Option<RecordedLaunch>,
 }
 
-#[cfg(windows)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WindowContinuation { Observe, Resume }
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecordedLaunch {
     pub request_id: String,
@@ -120,21 +105,6 @@ pub struct RecordedLaunch {
 }
 
 impl TaskRecord {
-    #[cfg(windows)]
-    pub fn has_window_history(&self, ledger: &Ledger) -> bool {
-        // Older report-only rows do not store whether an ancestor operated a window.
-        // If part of that older branch was pruned, only a fresh dispatch can pick a new target.
-        let mut row = self;
-        for _ in 0..=ledger.tasks.len() {
-            if let Some(known) = row.has_window_history { return known; }
-            if row.arco_window.is_some() || row.arco_ui_task.unwrap_or_else(|| super::arco_ui_round(&row.brief_head, false)) { return true; }
-            let Some(id) = &row.parent_task_id else { return false };
-            let Some(parent) = ledger.task(id) else { return true };
-            row = parent;
-        }
-        true
-    }
-
     pub fn status(&self) -> LedgerTaskStatus {
         self.status.unwrap_or(LedgerTaskStatus::Interrupted)
     }
@@ -434,22 +404,6 @@ mod tests {
         if let Some(dir) = path.parent() {
             let _ = std::fs::remove_dir_all(dir);
         }
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn report_only_history_survives_upgrade_and_reload() {
-        let mut ledger: Ledger = serde_json::from_value(serde_json::json!({"tasks":[
-            {"task_id":"ui", "arco_ui_task":true},
-            {"task_id":"report", "parent_task_id":"ui", "arco_ui_task":false},
-            {"task_id":"text", "arco_ui_task":false}
-        ]})).unwrap();
-        assert!(ledger.task("report").unwrap().has_window_history(&ledger));
-        assert!(!ledger.task("text").unwrap().has_window_history(&ledger));
-        ledger.tasks[1].has_window_history = Some(true);
-        ledger.tasks.remove(0);
-        let reloaded: Ledger = serde_json::from_slice(&serde_json::to_vec(&ledger).unwrap()).unwrap();
-        assert!(reloaded.task("report").unwrap().has_window_history(&reloaded));
     }
 
     #[test]

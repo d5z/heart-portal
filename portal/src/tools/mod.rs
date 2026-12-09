@@ -5,14 +5,11 @@ pub mod client;
 pub mod custom;
 mod exec;
 pub(crate) mod file;
-mod delivery;
 mod oauth;
 #[cfg(target_os = "macos")]
 mod permissions;
 mod process;
 mod screenshot;
-#[cfg(windows)]
-pub(crate) mod window_input;
 mod search;
 pub(crate) mod security;
 pub(crate) mod status;
@@ -42,24 +39,9 @@ pub struct ToolInfo {
     pub input_schema: Value,
 }
 
-pub(crate) fn unconfirmed_arco_window(observation: &str) -> Value {
-    serde_json::json!({"isError":true,"failure_code":"unconfirmed_foreground","content":[{"type":"text",
-        "text":format!("无法确认目标窗口是 Arco（{observation}）。如需恢复，请在 Portal 事项中点“继续”按钮（或在事项详细视图只输入“继续”），客户端会重新把前台交给原窗口并截图；发给 Being 的消息不会恢复窗口。")}]})
-}
-
-/// A call refused before any side effect, so a strict subagent run may correct
-/// and retry it. Codes: command_rejected, screenshot_required, input_rejected.
-pub(crate) fn rejected_call(code: &str, text: String) -> Value {
-    serde_json::json!({"isError":true,"failure_code":code,"content":[{"type":"text","text":text}]})
-}
-
 /// Hosts all available tools (built-in + custom + kit), dispatches calls
 #[derive(Clone)]
 pub struct ToolHost {
-    pub(crate) desktop_window_resume: bool,
-    pub(crate) delivery_run: Option<(String, u64)>,
-    #[cfg(windows)]
-    pub(crate) window_input: Option<Arc<window_input::WindowGuard>>,
     config: PortalConfig,
     client_handler: Arc<dyn client::ClientHandler>,
     custom: CustomToolHost,
@@ -105,10 +87,6 @@ impl ToolHost {
         let callback = HeartCallback::new();
 
         Self {
-            #[cfg(windows)]
-            window_input: None,
-            desktop_window_resume: false,
-            delivery_run: None,
             runtime: Arc::new(runtime),
             config: config.clone(),
             client_handler: Arc::new(client::NoClientHandler),
@@ -373,12 +351,12 @@ impl ToolHost {
                         "max_output_bytes": {"type":"integer","minimum":1,"maximum":100000,"description":"Foreground output budget in UTF-8 bytes (default 100000); use 16000 for routine checks. Pipes are drained with bounded memory. Exit status and duration are always returned separately."},
                         "command": {
                             "type": "string",
-                            "description": "Shell command to execute. With shell='powershell', pass PowerShell source directly. Invoke script files as & './tools/script.ps1' followed by arguments. For multiline Python, pipe a PowerShell here-string to python3 -. Do not wrap the script in powershell -Command or use Bash << heredocs."
+                            "description": "Shell command to execute. On Windows, PowerShell scripts require shell='powershell' and must be passed directly."
                         },
                         "shell": {
                             "type": "string",
                             "enum": ["default", "powershell"],
-                            "description": "default: cmd.exe on Windows, sh elsewhere. powershell: Windows PowerShell with UTF-8 output and text file defaults; pass PowerShell script directly. Works in foreground and background. Inside the sandbox the PowerShell location is the Workspace: drive mapped to the working directory, which .NET methods such as [IO.File] or [Drawing.Image]::FromFile cannot open; pass them relative paths or real paths from Convert-Path, $PWD.ProviderPath or (Resolve-Path x).ProviderPath, not Get-Location or Resolve-Path output."
+                            "description": "default: cmd.exe on Windows, sh elsewhere. powershell: Windows PowerShell with UTF-8 output and text file defaults; pass PowerShell script directly. Works in foreground and background."
                         },
                         "workdir": {
                             "type": "string",
@@ -400,7 +378,7 @@ impl ToolHost {
                         "output_encoding": {
                             "type": "string",
                             "enum": text::OutputEncoding::supported_values(),
-                            "description": "Source output decoding for the child pipes (default: auto). PowerShell stdout and non-Windows pipes default to UTF-8. PowerShell stderr and Windows cmd auto try UTF-8 then system OEM per line; non-ASCII lines may wait for newline/EOF (buffer capped at 64KiB). Use utf8 or oem for known encodings and immediate streaming; oem requires Windows. A mixed-encoding line is ambiguous. Responses are always UTF-8 text, including poll/log and callbacks. Kits that create their own child processes must decode those pipes themselves and emit valid UTF-8 MCP JSON."
+                            "description": "Source output decoding for the child pipe created by portal_exec (default: auto). PowerShell and non-Windows default to UTF-8. Windows cmd auto tries UTF-8 then system OEM per line; non-ASCII lines may wait for newline/EOF (buffer capped at 64KiB). Use utf8 or oem for known encodings and immediate streaming; oem requires Windows. A mixed-encoding line is ambiguous. Responses are always UTF-8 text, including poll/log and callbacks. Kits that create their own child processes must decode those pipes themselves and emit valid UTF-8 MCP JSON."
                         }
                     },
                     "required": ["command"]
@@ -664,21 +642,9 @@ impl ToolHost {
         if self.subagent.is_available() {
             // Connected desktop chats hand off to SBS. Keep the wait RPC callable
             // for existing synchronous clients without offering it to the chat model.
-            let desktop = self.client_handler.is_desktop();
-            let callback_chat = desktop && self.callback.config().is_some();
-            for mut tool in subagent::list_tools() {
-                if callback_chat && tool.name == "portal_subagent_wait" {
-                    continue;
-                }
-                if desktop && tool.name == "portal_subagent_spawn" {
-                    tool.description.push_str(" For a third-party connector operation, discover and call the authorized tool in the Being's own catalog. The built-in desktop child has no third-party connector tools. If the tool is missing, report the unavailable operation.");
-                    tool.input_schema["properties"]["required_connector_tool"] = serde_json::json!({
-                        "type": "string", "minLength": 1,
-                        "description": "When the delegated step itself requires a third-party connector, declare its required tool or operation here. Omit for local processing of data already retrieved by the Being."
-                    });
-                }
-                tools.push(tool);
-            }
+            let callback_chat = self.client_handler.is_desktop() && self.callback.config().is_some();
+            tools.extend(subagent::list_tools().into_iter().filter(|tool|
+                !callback_chat || tool.name != "portal_subagent_wait"));
         } else if self.subagent.setup_offered() {
             tools.push(subagent::setup_tool());
         }
@@ -746,27 +712,8 @@ impl ToolHost {
             let fixed_capability = (tool_name == "portal_work").then_some("work");
             ("portal_exec", serde_json::json!({"command":client::capability_command(arguments, fixed_capability)?}))
         } else { (tool_name, arguments) };
-        // UI tasks run commands only in the AppContainer sandbox, where Windows UIPI
-        // blocks window messages and injected input to the application under test.
-        #[cfg(windows)]
-        if self.window_input.is_some() && tool_name == "portal_exec" {
-            let escalated = arguments.get("sandbox_permissions").and_then(Value::as_str) == Some("require_escalated");
-            let background = arguments.get("background").and_then(value_as_bool).unwrap_or(false);
-            let client = arguments.get("command").and_then(Value::as_str).and_then(client::parse_command).is_some();
-            if self.delivery_run.is_some() && self.config.tools.file && delivery::legacy_archive_command(&arguments) {
-                return Ok(rejected_call("command_rejected", "The shell archive did not run. Use portal_archive_deliverables with the report and workspace-relative evidence paths. Portal preserves the previous manifest and publishes this run atomically.".into()));
-            }
-            if escalated || background || client {
-                return Ok(rejected_call("command_rejected", "This command did not run. In a window UI task, portal_exec runs foreground commands only inside the offline sandbox, which cannot reach any window; it cannot request escalation, run in the background or invoke client commands. Operate the window with portal_ui_input.".into()));
-            }
-        }
-        #[cfg(windows)]
-        if self.window_input.is_some() && tool_name == "portal_process" {
-            return Ok(rejected_call("command_rejected", "Background processes are unavailable in a window UI task. Run a foreground portal_exec instead.".into()));
-        }
         match tool_name {
-            "portal_exec" | "portal_process" | "portal_ui_input" => anyhow::ensure!(self.config.tools.exec, "Execution tools are disabled"),
-            "portal_archive_deliverables" => anyhow::ensure!(self.config.tools.file && self.delivery_run.is_some(), "Delivery archive unavailable"),
+            "portal_exec" | "portal_process" => anyhow::ensure!(self.config.tools.exec, "Execution tools are disabled"),
             "portal_file_read" | "portal_file_write" | "portal_file_edit" | "portal_file_list" | "portal_file_copy" => anyhow::ensure!(self.config.tools.file, "File tools are disabled"),
             "portal_search" => anyhow::ensure!(self.config.tools.search, "Search is disabled"),
             "portal_web_fetch" => anyhow::ensure!(self.config.tools.web_fetch, "Web fetch is disabled"),
@@ -790,15 +737,7 @@ impl ToolHost {
             security::Decision::Allow => {},
             security::Decision::Deny => anyhow::bail!("Tool denied by permission mode; change permissions in Desktop settings if intended"),
             security::Decision::Ask => {
-                // The approval authorizes this immutable invocation. Show all source paths
-                // and bind long Markdown to its digest without sending the entire report.
-                let approval_arguments = if tool_name == "portal_archive_deliverables" {
-                    use sha2::{Digest, Sha256};
-                    let report = arguments["report"].as_str().unwrap_or_default();
-                    serde_json::json!({"files": &arguments["files"], "report_preview": report.chars().take(256).collect::<String>(),
-                        "report_bytes": report.len(), "report_sha256": format!("{:x}", Sha256::digest(report.as_bytes()))})
-                } else { arguments.clone() };
-                let request = serde_json::json!({"tool": tool_name, "arguments": approval_arguments,
+                let request = serde_json::json!({"tool": tool_name, "arguments": &arguments,
                     "workspace": self.config.security.workspace_root,
                     "isolation": plan.isolation, "target": plan.file, "reason": plan.reason, "livePermissionMode": live_permission_mode});
                 let request = serde_json::to_string(&request)?;
@@ -851,24 +790,8 @@ impl ToolHost {
             }
         }
 
-        #[cfg(windows)]
-        if let Some(guard) = &self.window_input {
-            if tool_name == "portal_ui_input" {
-                return Ok(match guard.input(arguments) {
-                    Ok(()) => serde_json::json!({"content":[{"type":"text","text":"Input delivered. Capture and inspect the resulting UI before the next action."}]}),
-                    Err(error) => match error.downcast_ref::<window_input::InputNotSent>() {
-                        Some(rejected) if rejected.screenshot => rejected_call("screenshot_required", format!(
-                            "本次输入没有发送：{rejected}。请用 portal_screenshot 截取目标，再用 portal_file_read 查看，并使用返回的 screenshot_id。")),
-                        Some(rejected) => rejected_call("input_rejected", format!(
-                            "本次输入没有发送：{rejected}。已读截图仍然有效，请用同一个 screenshot_id 和修正后的参数操作。")),
-                        None => unconfirmed_arco_window(&error.to_string()),
-                    },
-                });
-            }
-        }
         // Built-in tools
         match tool_name {
-            "portal_archive_deliverables" => delivery::publish(&invocation_config, self.delivery_run.as_ref().unwrap(), arguments).await,
             "portal_file_copy" => file::copy(&invocation_config, arguments).await,
             "portal_exec" => {
                 if !self.config.tools.exec {
@@ -886,10 +809,6 @@ impl ToolHost {
                         .await?;
                     return Ok(serde_json::json!({"content": [{"type": "text", "text": text}]}));
                 }
-                #[cfg(windows)]
-                if self.window_input.is_some() {
-                    invocation_config.security.permission_mode = crate::config::PermissionMode::Supervised;
-                }
                 exec::execute(&invocation_config, &self.process_manager, arguments).await
             }
             "portal_process" => {
@@ -898,7 +817,7 @@ impl ToolHost {
                 }
                 process::handle(&self.process_manager, arguments).await
             }
-            "portal_file_read" => file::read(&invocation_config, arguments, #[cfg(windows)] self.window_input.as_deref()).await,
+            "portal_file_read" => file::read(&invocation_config, arguments).await,
             "portal_file_write" => file::write(&invocation_config, arguments).await,
             "portal_file_list" => file::list(&invocation_config, arguments).await,
             "portal_file_edit" => file::edit(&invocation_config, arguments).await,
@@ -906,20 +825,13 @@ impl ToolHost {
                 if !self.config.tools.screenshot {
                     anyhow::bail!("portal_screenshot is disabled in configuration");
                 }
-                screenshot::capture(&invocation_config, arguments, #[cfg(windows)] self.window_input.as_deref()).await
+                screenshot::capture(&invocation_config, arguments).await
             }
             "portal_search" => search::search(&invocation_config, arguments).await,
             "portal_web_fetch" => web::fetch(arguments).await,
             "portal_oauth_authorize" => oauth::authorize(arguments).await,
             name if subagent::is_subagent_tool(name) => {
                 if name == "portal_subagent_spawn" {
-                    if self.client_handler.is_desktop() && arguments.get("required_connector_tool").is_some() {
-                        let reason = match arguments["required_connector_tool"].as_str().map(str::trim) {
-                            Some(tool) if !tool.is_empty() => format!("任务未派发：内置子代理没有第三方连接器工具「{tool}」。请由 Being 在自己的工具目录中查找并调用；缺少时向用户报告该操作不可用。"),
-                            _ => "required_connector_tool 必须是所需连接器工具或操作的非空名称。".to_string(),
-                        };
-                        return Ok(serde_json::json!({"isError":true,"content":[{"type":"text","text":reason}]}));
-                    }
                     if let (Some(scene), Some(fields)) = (scene_id, arguments.as_object_mut()) {
                         fields.entry("scene_id").or_insert_with(|| Value::String(scene.to_owned()));
                     } else if self.client_handler.is_desktop() && !arguments.get("scene_id").is_some_and(|id|
@@ -927,7 +839,7 @@ impl ToolHost {
                         return Ok(serde_json::json!({"isError":true,"content":[{"type":"text","text":"任务尚未派发。请用原参数重试，并传入本轮客户端场景提示里的 scene_id。仅在确实没有发起聊天的自动任务中显式传 null。"}]}));
                     }
                 }
-                subagent::handle_with_images(&self.subagent, name, arguments, images, defer_callback, scene_id, self.desktop_window_resume).await
+                subagent::handle_with_images(&self.subagent, name, arguments, images, defer_callback, scene_id).await
             }
             "portal_tools_reload" => self.handle_tools_reload().await,
             "portal_kits_setup" => {
@@ -1335,30 +1247,6 @@ mod tests {
             assert!(names.contains(&expected.to_string()), "missing {expected} in {names:?}");
         }
         let _ = std::fs::remove_dir_all(ws);
-    }
-
-    #[tokio::test]
-    async fn desktop_rejects_declared_connector_dependencies_before_launch() {
-        let ws = temp_workspace("connector-dispatch");
-        let mut config = config_with_subagent(&ws, Some(test_shell_command()));
-        config.security.permission_mode = crate::config::PermissionMode::FullAccess;
-        let host = ToolHost::new(&config).with_client_handler(Arc::new(client::DesktopClientHandler {
-            file: ws.join("client.json"), endpoint: "fixture".into(), policy_key: None,
-        }));
-        let spawn = host.list_builtin_tools().into_iter().find(|t| t.name == "portal_subagent_spawn").unwrap();
-        assert_eq!(spawn.input_schema["properties"]["required_connector_tool"]["type"], "string");
-        for operation in ["documents.read", "calendar.list_events"] {
-            let result = host.call_with_scene("portal_subagent_spawn", serde_json::json!({
-                "brief": "Read the requested item", "required_connector_tool": operation
-            }), Some("fixture")).await.unwrap();
-            assert_eq!(result["isError"], true);
-            let message = result["content"][0]["text"].as_str().unwrap();
-            assert!(message.contains("任务未派发") && message.contains(operation), "{message}");
-        }
-        // A local-only step still reaches the normal spawn validation.
-        let local = host.call_with_scene("portal_subagent_spawn", serde_json::json!({}), Some("fixture")).await.unwrap();
-        assert_eq!(local["content"][0]["text"], "Missing 'brief'");
-        std::fs::remove_dir_all(ws).unwrap();
     }
 
     #[test]

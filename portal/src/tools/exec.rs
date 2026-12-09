@@ -23,11 +23,8 @@ pub async fn execute(
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("Missing 'command' argument"))?;
     let shell = ExecShell::parse(arguments.get("shell"))?;
-    let shell = match validate_shell_command(shell, command) {
-        Ok(shell) => shell,
-        Err(error) => return Ok(super::rejected_call("command_rejected", format!("This command did not run. {error}"))),
-    };
-    let output_encoding = OutputEncoding::parse(arguments.get("output_encoding"))?;
+    validate_shell_command(shell, command)?;
+    let output_encoding = OutputEncoding::parse(arguments.get("output_encoding"))?.for_shell(shell);
 
     let workdir = arguments
         .get("workdir")
@@ -120,11 +117,10 @@ pub async fn execute(
             }
         }
     };
-    let (stdout_encoding, stderr_encoding) = output_encoding.pipe_encodings(shell);
     let (status, stdout_capture, stderr_capture) = tokio::try_join!(
         wait,
-        capture(stdout_pipe, stdout_encoding, max_output_bytes),
-        capture(stderr_pipe, stderr_encoding, max_output_bytes)
+        capture(stdout_pipe, output_encoding, max_output_bytes),
+        capture(stderr_pipe, output_encoding, max_output_bytes)
     )
     .map_err(|e| anyhow::anyhow!("Failed to execute: {}", e))?;
     let timed_out = status.is_none();
@@ -133,47 +129,46 @@ pub async fn execute(
     let stderr_bytes = stderr_capture.total;
     let stdout = stdout_capture.render();
     let stderr = stderr_capture.render();
-    #[cfg(windows)]
-    let stderr = if shell == ExecShell::PowerShell { crate::exec_policy::readable_powershell_stderr(&stderr) } else { stderr };
 
-    let answered = exit_code.filter(|code| *code != 0 && stderr.trim().is_empty())
-        .and_then(|code| crate::exec_policy::informative_exit(shell, command, code));
-    let failed = timed_out || (exit_code != Some(0) && answered.is_none());
-    let status_line = if timed_out {
-        format!("\nCommand timed out after {}s; the process tree was terminated.", timeout_secs)
+    let mut text = format!(
+        "{}{}",
+        stdout,
+        if !stderr.is_empty() {
+            format!("\n--- stderr ---\n{}", stderr)
+        } else {
+            String::new()
+        },
+    );
+    if timed_out {
+        text.push_str(&format!("\nCommand timed out after {}s; the process tree was terminated.", timeout_secs));
     } else if let Some(exit_code) = exit_code.filter(|code| *code != 0) {
-        match answered {
-            Some(meaning) => format!("\n(exit code: {exit_code}，{meaning})"),
-            None => format!("\n(exit code: {})", exit_code),
-        }
-    } else { String::new() };
-    let marker = if stderr.is_empty() { "" } else { "\n--- stderr ---\n" };
-    // Keep each pipe's head and tail: trimming their concatenation could discard the first stderr error.
-    let budget = max_output_bytes.saturating_sub(marker.len() + status_line.len());
-    let stderr_budget = stderr.len().min(budget - stdout.len().min(budget / 2));
-    let truncated = stdout.len() + stderr.len() > budget || stdout_capture.omitted() > 0 || stderr_capture.omitted() > 0;
-    let bound = |text: String, limit| {
-        if text.len() <= limit { return text; }
-        let mut summary = OutputCapture::new(limit);
+        text.push_str(&format!("\n(exit code: {})", exit_code));
+    }
+
+    // Truncate large outputs to avoid flooding the being's context
+    let truncated = text.len() > max_output_bytes
+        || stdout_capture.omitted() > 0
+        || stderr_capture.omitted() > 0;
+    if text.len() > max_output_bytes {
+        let mut summary = OutputCapture::new(max_output_bytes);
         summary.push(&text);
-        summary.render()
-    };
-    let text = format!("{}{marker}{}{status_line}", bound(stdout, budget - stderr_budget), bound(stderr, stderr_budget));
+        text = summary.render();
+    }
 
     Ok(serde_json::json!({
         "content": [{ "type": "text", "text": text }],
-        "isError": failed,
-        "failure_code": if timed_out { Some("command_timeout") } else if matches!(exit_code, Some(127 | 9009)) { Some("command_not_found") } else if failed { Some("command_exit") } else { None },
+        "isError": timed_out || exit_code != Some(0),
+        "failure_code": if timed_out { Some("command_timeout") } else if matches!(exit_code, Some(127 | 9009)) { Some("command_not_found") } else if exit_code != Some(0) { Some("command_exit") } else { None },
         "next_action": if timed_out && arguments.get("sandbox_permissions").and_then(Value::as_str) == Some("require_escalated") {
             Some("查看已保留的输出，确认原因后调整 timeout_secs（最多 300 秒）；本次宿主授权只允许前台命令。不要原样反复重试。")
         } else if timed_out { Some("查看已保留的输出；长任务可使用 background=true，或在确认原因后调整 timeout_secs。不要原样反复重试。") }
             else if matches!(exit_code, Some(127 | 9009)) { Some("Python/Node 已由 Portal 内置；其他命令需确认项目依赖。内置解释器缺失时修复 Portal 安装，不要反复寻找宿主路径或生成启动器。") }
-            else if failed { Some("查看 stderr 和退出码，修正命令、输入文件或依赖后再试。") } else { None },
+            else if exit_code != Some(0) { Some("查看 stderr 和退出码，修正命令、输入文件或依赖后再试。") } else { None },
         "truncated": truncated,
         "exit_code": exit_code,
         "duration_ms": started.elapsed().as_millis(),
         "total_output_bytes": stdout_bytes.saturating_add(stderr_bytes),
-        "output_encoding": stdout_encoding.as_str()
+        "output_encoding": output_encoding.as_str()
     }))
 }
 

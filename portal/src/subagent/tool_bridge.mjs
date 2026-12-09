@@ -1,11 +1,8 @@
 import net from 'node:net';
 export const definitions = /*PORTAL_TOOL_DEFINITIONS*/[];
-// Self-hosted model gateways commonly cap a request body at 2 MiB. Keep one
-// base64 image within half of that so the conversation text still fits.
-const TOOL_IMAGE_MAX_BYTES = 1024 * 1024;
-export default function portalTools(pi, imageTools, onToolFailure, resumeTools, autoResize = true) {
+export default function portalTools(pi, imageTools) {
   const names = definitions.map(tool => tool.name);
-  const registered = definitions.map(tool => ({
+  for (const tool of definitions) pi.registerTool({
     name: tool.name, label: tool.name, description: tool.description,
     promptSnippet: tool.promptSnippet, promptGuidelines: tool.promptGuidelines,
     parameters: tool.inputSchema,
@@ -36,7 +33,6 @@ export default function portalTools(pi, imageTools, onToolFailure, resumeTools, 
       });
       if (value.isError) {
         const message = value.content?.filter(x => x.type === 'text').map(x => x.text).join('\n');
-        onToolFailure?.(_id, value.failure_code);
         throw new Error([
           message || 'Portal denied the operation',
           value.failure_code,
@@ -65,17 +61,15 @@ export default function portalTools(pi, imageTools, onToolFailure, resumeTools, 
           if (shortened) block.text = JSON.stringify(page);
         }
       }
-      if (tool.name === 'portal_file_read') {
+      if (imageTools && tool.name === 'portal_file_read') {
         const image = value.content.find(part => part.type === 'image');
-        if (image && (autoResize || image.data.length > TOOL_IMAGE_MAX_BYTES)) {
-          const resized = await imageTools?.resizeImage(image, { maxBytes: TOOL_IMAGE_MAX_BYTES });
+        if (image) {
+          const resized = await imageTools.resizeImage(image);
           if (resized?.wasResized) {
             image.data = resized.data;
             image.mimeType = resized.mimeType;
-            // A same-size re-encode keeps screenshot coordinates; only a smaller image needs the scale note.
-            if (resized.width !== resized.originalWidth) value.content.push({ type: 'text', text: imageTools.formatDimensionNote(resized) });
+            value.content.push({ type: 'text', text: imageTools.formatDimensionNote(resized) });
           }
-          if (image.data.length > TOOL_IMAGE_MAX_BYTES) throw new Error('图片超过 1 MiB，压缩失败。请改用较小的图片或截取目标区域。');
         }
       }
       if (tool.name === 'portal_search' && value.truncated) {
@@ -91,11 +85,7 @@ export default function portalTools(pi, imageTools, onToolFailure, resumeTools, 
       }
       return { content: value.content, details };
     }
-  }));
-  for (const tool of registered) {
-    pi.registerTool(tool);
-    if (resumeTools && ['portal_screenshot', 'portal_file_read'].includes(tool.name)) resumeTools.set(tool.name, tool);
-  }
+  });
   pi.on('session_start', () => pi.setActiveTools(names));
   let clippedReply = false;
   pi.on('message_end', ({ message }) => {

@@ -66,11 +66,6 @@ pub fn list_tools() -> Vec<ToolInfo> {
                         "type": "string",
                         "description": "What to do. Self-contained; the sub-agent cannot ask you questions. Identify existing input paths and the expected deliverable. Preserve supplied inputs when delegating a calculation or verification. If an input is missing, report it instead of inventing sample data. Only name tools known to be available to the child."
                     },
-                    "ui_target": {"type":"string","enum":["arco","none"],"description":"Target for this round of Windows UI interaction. Specify arco for an Arco UI task, none for a report-only round."},
-                    "stop_on_error": {
-                        "type": "boolean",
-                        "description": "Set true when the user explicitly asks to stop on error. The built-in desktop child stops and reports the first failed tool or HTTP 413 without retrying."
-                    },
                     "request_id": {
                         "type": "string",
                         "description": "Optional launch ID for this chat. If the launch reply is lost, resubmit the same arguments and attachments with the same ID to recover the original task while it is retained. Use a new ID for a new task."
@@ -177,7 +172,6 @@ pub fn list_tools() -> Vec<ToolInfo> {
                         "enum": ["steer", "follow_up", "continue", "retry", "cancel"]
                     },
                     "task_id": {"type": "string"},
-                    "ui_target": {"type":"string","enum":["arco","none"],"description":"Target for this round of Windows UI interaction. Specify arco for an Arco UI task, none for a report-only round."},
                     "message": {
                         "type": "string",
                         "description": "continue: a new request in the latest finished task's conversation; steer: inject after the current turn; follow_up: run after the task would otherwise finish. Not used by cancel."
@@ -222,7 +216,7 @@ pub async fn handle(
     tool_name: &str,
     arguments: Value,
 ) -> Result<Value> {
-    handle_with_images(manager, tool_name, arguments, Vec::new(), false, None, false).await
+    handle_with_images(manager, tool_name, arguments, Vec::new(), false, None).await
 }
 
 pub(crate) async fn handle_with_images(
@@ -232,7 +226,6 @@ pub(crate) async fn handle_with_images(
     images: Vec<crate::subagent::work::WorkImage>,
     defer_callback: bool,
     scene: Option<&str>,
-    desktop_window_resume: bool,
 ) -> Result<Value> {
     if tool_name == "portal_subagent_setup" && manager.inherits_model() && arguments.as_object().is_some_and(|a| !a.is_empty()) {
         return Ok(err("Subagent automatically inherits the Being model. Change the existing client model settings instead."));
@@ -249,7 +242,7 @@ pub(crate) async fn handle_with_images(
         "portal_subagent_status" => status(manager, arguments, scene).await,
         "portal_subagent_wait" => wait(manager, arguments, scene).await,
         "portal_subagent_log" => log(manager, arguments).await,
-        "portal_subagent_control" => control(manager, arguments, images, desktop_window_resume).await,
+        "portal_subagent_control" => control(manager, arguments, images).await,
         "portal_subagent_setup" => setup(manager, arguments).await,
         other => anyhow::bail!("Unknown tool: {other}"),
     };
@@ -275,9 +268,6 @@ async fn spawn(manager: &Arc<SubagentManager>, arguments: Value, images: Vec<cra
     let budget = parse_budget(manager.default_budget(), arguments.get("budget"))?;
 
     let req = SpawnRequest {
-        ui_target: serde_json::from_value(arguments["ui_target"].clone()).context("ui_target must be arco or none")?,
-        stop_on_error: arguments.get("stop_on_error").map(|value| value_as_bool(value)
-            .context("stop_on_error must be a boolean")).transpose()?.unwrap_or(false),
         brief,
         session,
         workdir,
@@ -361,7 +351,7 @@ async fn log(manager: &Arc<SubagentManager>, arguments: Value) -> Result<Value> 
     }
 }
 
-async fn control(manager: &Arc<SubagentManager>, arguments: Value, images: Vec<crate::subagent::work::WorkImage>, desktop_window_resume: bool) -> Result<Value> {
+async fn control(manager: &Arc<SubagentManager>, arguments: Value, images: Vec<crate::subagent::work::WorkImage>) -> Result<Value> {
     let action = arguments
         .get("action")
         .and_then(|v| v.as_str())
@@ -386,11 +376,9 @@ async fn control(manager: &Arc<SubagentManager>, arguments: Value, images: Vec<c
         "continue" => {
             let message = arguments.get("message").and_then(Value::as_str)
                 .ok_or_else(|| anyhow::anyhow!("Missing 'message' for continue"))?;
-            let target = if desktop_window_resume { Some(crate::subagent::UiTarget::DesktopContinue) }
-                else { serde_json::from_value(arguments["ui_target"].clone()).context("ui_target must be arco or none")? };
-            manager.continue_task_with_images(task_id, message, images, target).await
+            manager.continue_task_with_images(task_id, message, images).await
         }
-        "retry" => manager.retry_work(task_id, desktop_window_resume).await,
+        "retry" => manager.retry_work(task_id).await,
         "cancel" => manager.cancel(task_id).await,
         other => anyhow::bail!("Unknown action '{other}' (expected steer, follow_up, continue, retry or cancel)"),
     }

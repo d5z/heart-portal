@@ -73,7 +73,7 @@ pub(super) async fn store_images(state: &FsPath, id: &str, images: Vec<WorkImage
 }
 
 impl SubagentManager {
-    pub(crate) async fn retry_work(self: &Arc<Self>, id: &str, desktop_resume: bool) -> Result<Value> {
+    pub(crate) async fn retry_work(self: &Arc<Self>, id: &str) -> Result<Value> {
         let task = self.ledger.lock().await.task(id).context("任务不存在或已过期")?.clone();
         anyhow::ensure!(!task.status().is_open() && task.status() != LedgerTaskStatus::Done, "只能重试未成功结束的任务");
         let file = self.config.resolved_state_dir().join(format!("task-{id}.jsonl"));
@@ -92,23 +92,16 @@ impl SubagentManager {
                 images.push(WorkImage { name, extension: extension.into(), bytes: tokio::fs::read(directory.join(file)).await.context("原始附图无法读取")? });
             }
         }
-        let target = match task.arco_ui_task {
-            Some(true) => Some(super::UiTarget::WorkRetry { resume: desktop_resume }),
-            Some(false) => Some(super::UiTarget::None),
-            None if super::arco_ui_round(brief, false) => Some(super::UiTarget::WorkRetry { resume: desktop_resume }),
-            None => None,
-        };
-        self.continue_or_retry_task(id, message, images, Some(brief), target).await
+        self.continue_or_retry_task(id, message, images, Some(brief)).await
     }
 
     pub async fn continue_work(self: &Arc<Self>, id: &str, message: &str) -> Result<Value> {
-        self.continue_work_with_images(id, message, Vec::new(), None).await
+        self.continue_work_with_images(id, message, Vec::new()).await
     }
 
-    pub(crate) async fn continue_work_with_images(self: &Arc<Self>, id: &str, message: &str, images: Vec<WorkImage>, ui_target: Option<super::UiTarget>) -> Result<Value> {
+    pub(crate) async fn continue_work_with_images(self: &Arc<Self>, id: &str, message: &str, images: Vec<WorkImage>) -> Result<Value> {
         let (parent, brief) = self.continuation(id, message).await?;
         let receipt = self.spawn_work(super::SpawnRequest {
-            ui_target, stop_on_error: parent.stop_on_error,
             brief, session: parent.session.clone(), workdir: Some(parent.workdir.clone()), scene_id: parent.scene_id.clone(),
             budget: self.default_budget(), model: None, thinking: None,
         }, Some((&parent, message)), images, false).await?;
@@ -148,14 +141,11 @@ impl SubagentManager {
 struct WorkState { host: ToolHost, token: String }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct FollowUp { message: String, ui_target: Option<super::UiTarget>, #[serde(default)] resume_window: bool, #[serde(default)] attachments: Vec<SubmittedImage> }
+struct FollowUp { message: String, #[serde(default)] attachments: Vec<SubmittedImage> }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NewWork {
-    ui_target: Option<super::UiTarget>,
     brief: String,
-    #[serde(default)]
-    stop_on_error: bool,
     workdir: String,
     scene_id: String,
     #[serde(default)]
@@ -250,7 +240,7 @@ async fn create(State(state): State<WorkState>, headers: HeaderMap, Json(body): 
         }
         None => (uuid::Uuid::new_v4(), None),
     };
-    let reply = state.host.call_with_images("portal_subagent_spawn", json!({"brief":body.brief, "ui_target":body.ui_target, "stop_on_error":body.stop_on_error, "workdir":body.workdir, "scene_id":body.scene_id, "session":format!("work-{launch}")}), Some(&body.scene_id), images, body.defer_callback).await;
+    let reply = state.host.call_with_images("portal_subagent_spawn", json!({"brief":body.brief, "workdir":body.workdir, "scene_id":body.scene_id, "session":format!("work-{launch}")}), Some(&body.scene_id), images, body.defer_callback).await;
     let result = match reply {
         Ok(result) if result["isError"] != true => result,
         error => {
@@ -266,9 +256,7 @@ async fn create(State(state): State<WorkState>, headers: HeaderMap, Json(body): 
 async fn follow_up(State(state): State<WorkState>, Path(id): Path<String>, headers: HeaderMap, Json(body): Json<FollowUp>) -> WorkResult {
     authorize(&state, &headers)?;
     let images = image_bytes(body.attachments).map_err(|error| (StatusCode::BAD_REQUEST, Json(json!({"error":error.to_string()}))))?;
-    let mut host = state.host.clone();
-    host.desktop_window_resume = body.resume_window && body.ui_target.is_none();
-    let result = host.call_with_images("portal_subagent_control", json!({"action":"continue", "task_id":id, "ui_target":body.ui_target, "message":body.message}), None, images, false).await.map_err(failure)?;
+    let result = state.host.call_with_images("portal_subagent_control", json!({"action":"continue", "task_id":id, "message":body.message}), None, images, false).await.map_err(failure)?;
     if result["isError"] == true { return Err((StatusCode::CONFLICT, Json(result))); }
     let receipt: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap_or("")).map_err(failure)?;
     Ok(Json(receipt))
@@ -285,14 +273,9 @@ async fn steer(State(state): State<WorkState>, Path(id): Path<String>, headers: 
     let result = state.host.call_with_images("portal_subagent_control", json!({"action":"steer", "task_id":id, "message":body.message}), None, images, false).await.map_err(failure)?;
     if result["isError"] == true { Err((StatusCode::CONFLICT, Json(result))) } else { Ok(Json(result)) }
 }
-#[derive(Deserialize, Default)]
-struct RetryOptions { #[serde(default)] resume_window: bool }
-
-async fn retry(State(state): State<WorkState>, Path(id): Path<String>, headers: HeaderMap, body: Option<Json<RetryOptions>>) -> WorkResult {
+async fn retry(State(state): State<WorkState>, Path(id): Path<String>, headers: HeaderMap) -> WorkResult {
     authorize(&state, &headers)?;
-    let mut host = state.host.clone();
-    host.desktop_window_resume = body.is_some_and(|options| options.resume_window);
-    let result = host.call_with_scene("portal_subagent_control", json!({"action":"retry", "task_id":id}), None).await.map_err(failure)?;
+    let result = state.host.call_with_scene("portal_subagent_control", json!({"action":"retry", "task_id":id}), None).await.map_err(failure)?;
     if result["isError"] == true { Err((StatusCode::CONFLICT, Json(result))) } else { Ok(Json(result)) }
 }
 async fn publish_result(State(state): State<WorkState>, headers: HeaderMap, Json(body): Json<NativeResult>) -> WorkResult {
@@ -391,7 +374,7 @@ mod tests {
         for (index, brief) in ["First independent task", "Second independent task"].into_iter().enumerate() {
             if index == 1 { headers.insert("x-work-launch", launch.to_string().parse().unwrap()); }
             let attachments = if index == 0 { vec![SubmittedImage { name: "shot.png".into(), media_type: "image/png".into(), data: picture.into() }] } else { Vec::new() };
-            let Json(receipt) = create(State(state.clone()), headers.clone(), Json(NewWork { ui_target: None, stop_on_error: false, brief: brief.into(), workdir: root.display().to_string(), scene_id: "desktop-main".into(), attachments, defer_callback: index == 1 })).await.unwrap();
+            let Json(receipt) = create(State(state.clone()), headers.clone(), Json(NewWork { brief: brief.into(), workdir: root.display().to_string(), scene_id: "desktop-main".into(), attachments, defer_callback: index == 1 })).await.unwrap();
             let ledger = state.host.subagent.ledger.lock().await;
             let task = ledger.task(receipt["task_id"].as_str().unwrap()).unwrap();
             assert_eq!(task.scene_id.as_deref(), Some("desktop-main"));
@@ -414,7 +397,7 @@ mod tests {
         let repeat = |key: uuid::Uuid| {
             let mut headers = headers.clone();
             headers.insert("x-work-launch", key.to_string().parse().unwrap());
-            create(State(state.clone()), headers, Json(NewWork { ui_target: None, stop_on_error: false, brief: "Repeated dispatch".into(), workdir: root.display().to_string(), scene_id: "desktop-main".into(), attachments: Vec::new(), defer_callback: false }))
+            create(State(state.clone()), headers, Json(NewWork { brief: "Repeated dispatch".into(), workdir: root.display().to_string(), scene_id: "desktop-main".into(), attachments: Vec::new(), defer_callback: false }))
         };
         let Json(replayed) = repeat(launch).await.unwrap();
         assert_eq!(replayed["task_id"], accepted["task_id"]);

@@ -53,11 +53,6 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio::time;
 use tracing::{debug, info, warn};
 
-const TASK_RUNNER: &str = concat!(include_str!("pi_request_budget.mjs"), "\n", include_str!("pi_task.mjs"));
-/// Keeps process.argv[1] as the pi CLI path that the runner resolves.
-const TASK_RUNNER_LOADER: &str =
-    "import { pathToFileURL } from 'node:url'; await import(pathToFileURL(process.env.PORTAL_TASK_RUNNER).href);";
-
 #[cfg(not(unix))]
 use super::pi_client::ConnectPolicy;
 use super::pi_client::{PiClient, DEFAULT_REQUEST_TIMEOUT};
@@ -652,22 +647,6 @@ impl PiDaemon {
         self.run_stdio_task_with_bridge(task, None, &[], None).await
     }
 
-    /// The runner is too large to pass inline: Windows limits a whole command
-    /// line to 32767 UTF-16 units. Name it by content so an upgrading engine
-    /// never replaces the file a concurrently starting older engine imports.
-    fn task_runner(&self) -> Result<PathBuf> {
-        use sha2::{Digest, Sha256};
-        let digest = Sha256::digest(TASK_RUNNER.as_bytes());
-        let name: String = digest[..8].iter().map(|byte| format!("{byte:02x}")).collect();
-        let path = self.pi_dir().join(format!("pi_task-{name}.mjs"));
-        if std::fs::read(&path).ok().as_deref() != Some(TASK_RUNNER.as_bytes()) {
-            let staging = path.with_extension(format!("{}.tmp", std::process::id()));
-            std::fs::write(&staging, TASK_RUNNER).with_context(|| format!("writing {}", staging.display()))?;
-            std::fs::rename(&staging, &path).with_context(|| format!("installing {}", path.display()))?;
-        }
-        Ok(path)
-    }
-
     pub(super) fn has_builtin_runner(&self) -> bool {
         matches!(self.config.command.as_slice(), [_, cli] if Path::new(cli).ends_with("node_modules/@mariozechner/pi-coding-agent/dist/cli.js"))
     }
@@ -678,13 +657,12 @@ impl PiDaemon {
             anyhow::bail!("no built-in subagent runtime configured");
         }
         self.prepare_dirs()?;
-        let runner = self.task_runner()?;
         let mut cmd = TokioCommand::new(&argv[0]);
-        cmd.args(["--input-type=module", "-e", TASK_RUNNER_LOADER, &argv[1]]);
+        let runner = concat!(include_str!("pi_request_budget.mjs"), "\n", include_str!("pi_task.mjs"));
+        cmd.args(["--input-type=module", "-e", runner, &argv[1]]);
         cmd.env_clear();
         cmd.envs(child_environment(&self.config.env_passthrough, |key| std::env::var_os(key))?);
-        cmd.env("PORTAL_TASK_RUNNER", runner)
-            .env("PI_CODING_AGENT_DIR", self.agent_dir())
+        cmd.env("PI_CODING_AGENT_DIR", self.agent_dir())
             .env("PRIME_AGENT_CODING_AGENT_DIR", self.agent_dir())
             .env("PRIME_AGENT_SESSION_DIR", self.sessions_dir())
             .env("PRIME_AGENT_HEADLESS", "1")
@@ -733,12 +711,11 @@ impl PiDaemon {
             drop(standby);
             let start = json!({
                 "cwd": task.workdir,
-                "toolPort": bridge.port, "guardedUi": bridge.arco_ui_task,
-                "resumeScreenshot": bridge.resume_window.then(|| format!(".screenshots/resume-{}.png", builtin.task.task_id)),
+                "toolPort": bridge.port,
                 "toolToken": bridge.token,
                 "taskKey": task.api_key,
                 "portalApiKey": task.api_key.as_deref().or(self.config.api_key.as_deref()).unwrap_or("portal-keyless"),
-                "retry": builtin.retry, "stopOnError": builtin.task.stop_on_error,
+                "retry": builtin.retry,
                 "prompt": task.prompt, "systemPrompt": task.append_system_prompt,
                 "provider": task.provider, "modelId": task.model, "thinkingLevel": task.thinking,
                 "extension": bridge.extension, "sessionFile": builtin.session_file, "imagePaths": images,
@@ -1710,20 +1687,6 @@ mod tests {
         assert_eq!(d.sessions_dir(), PathBuf::from("/state/subagent/pi/sessions"));
         assert_eq!(d.socket_path(), PathBuf::from("/state/subagent/pi/daemon.sock"));
         assert_eq!(d.log_path(), PathBuf::from("/state/subagent/pi/daemon.log"));
-    }
-
-    #[test]
-    fn task_runner_is_installed_by_content_and_repaired() {
-        let root = temp_dir("runner");
-        let d = daemon_for(root.join("subagent"));
-        d.prepare_dirs().unwrap();
-        let path = d.task_runner().unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), TASK_RUNNER);
-        std::fs::write(&path, "tampered").unwrap();
-        assert_eq!(d.task_runner().unwrap(), path);
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), TASK_RUNNER);
-        assert!(TASK_RUNNER_LOADER.len() < 200, "only a short loader may travel on the command line");
-        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

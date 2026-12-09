@@ -170,33 +170,10 @@ impl SavedAcl {
         anyhow::ensure!(code == 0, "Apply sandbox ACL failed: {code}");
         Ok(())
     }
-    /// The captured DACL without entries for this SID. A stable workspace SID
-    /// may already hold an inherited grant from a standing cache created before
-    /// this path existed; it must not survive beside the entries applied now.
-    fn without_sid(&self, sid: *mut c_void) -> Result<Vec<u32>> {
-        let source_size = if self.dacl.is_null() { 0 } else { unsafe { (*self.dacl).AclSize as usize } };
-        let mut storage = vec![0u32; (source_size + 256).div_ceil(4)];
-        let acl = storage.as_mut_ptr().cast::<ACL>();
-        check(unsafe { InitializeAcl(acl, (storage.len() * 4) as u32, ACL_REVISION) }, "Initialize sandbox ACL")?;
-        let count = if self.dacl.is_null() { 0 } else { unsafe { (*self.dacl).AceCount } };
-        for index in 0..count {
-            let mut ace: *mut c_void = null_mut();
-            check(unsafe { GetAce(self.dacl, index as u32, &mut ace) }, "Read sandbox ACL entry")?;
-            let header = unsafe { &*(ace.cast::<ACE_HEADER>()) };
-            let same_sid = match header.AceType as u32 {
-                ACCESS_ALLOWED_ACE_TYPE => unsafe { EqualSid((&(*(ace.cast::<ACCESS_ALLOWED_ACE>())).SidStart as *const u32).cast_mut().cast(), sid) != 0 },
-                ACCESS_DENIED_ACE_TYPE => unsafe { EqualSid((&(*(ace.cast::<ACCESS_DENIED_ACE>())).SidStart as *const u32).cast_mut().cast(), sid) != 0 },
-                _ => false,
-            };
-            if !same_sid { check(unsafe { AddAce(acl, ACL_REVISION, u32::MAX, ace, header.AceSize as u32) }, "Copy sandbox ACL entry")?; }
-        }
-        Ok(storage)
-    }
     fn grant(&self, sid: *mut c_void, access: u32, inherit: bool) -> Result<()> {
-        // Replace this SID's entries instead of adding to them: preparation stays
-        // idempotent, and a broader inherited grant (such as DELETE on a newly
-        // protected ancestor) cannot outlive the narrower one applied now.
-        let mut base = self.without_sid(sid)?;
+        // Stable workspace SIDs make preparation idempotent after a deleted
+        // marker or an interrupted first run; do not accumulate duplicate ACEs.
+        if acl_has_grant(self.dacl, sid, access) { return Ok(()); }
         let entry = EXPLICIT_ACCESS_W { grfAccessPermissions: access, grfAccessMode: GRANT_ACCESS,
             grfInheritance: 0,
             Trustee: TRUSTEE_W { pMultipleTrustee: null_mut(), MultipleTrusteeOperation: 0,
@@ -212,14 +189,32 @@ impl SavedAcl {
             });
         }
         let mut new = null_mut();
-        let code = unsafe { SetEntriesInAclW(entries.len() as u32, entries.as_ptr(), base.as_mut_ptr().cast(), &mut new) };
+        let code = unsafe { SetEntriesInAclW(entries.len() as u32, entries.as_ptr(), self.dacl, &mut new) };
         anyhow::ensure!(code == 0, "Build sandbox ACL failed: {code}");
         let result = self.apply(new, PROTECTED_DACL_SECURITY_INFORMATION);
         unsafe { LocalFree(new.cast()); }
         result
     }
     fn deny(&self, sid: *mut c_void) -> Result<()> {
-        let mut base = self.without_sid(sid)?;
+        // A stable workspace SID may already have arrived through an
+        // inheritable grant before this path was created. Build a filtered ACL
+        // so inherited allow entries for that SID cannot survive alongside the
+        // boundary deny.
+        let source_size = unsafe { (*self.dacl).AclSize as usize };
+        let mut storage = vec![0u8; source_size + 256];
+        let acl = storage.as_mut_ptr().cast::<ACL>();
+        check(unsafe { InitializeAcl(acl, storage.len() as u32, ACL_REVISION) }, "Initialize boundary ACL")?;
+        for index in 0..unsafe { (*self.dacl).AceCount } {
+            let mut ace: *mut c_void = null_mut();
+            check(unsafe { GetAce(self.dacl, index as u32, &mut ace) }, "Read boundary ACL entry")?;
+            let header = unsafe { &*(ace.cast::<ACE_HEADER>()) };
+            let same_sid = match header.AceType as u32 {
+                ACCESS_ALLOWED_ACE_TYPE => unsafe { EqualSid((&(*(ace.cast::<ACCESS_ALLOWED_ACE>())).SidStart as *const u32).cast_mut().cast(), sid) != 0 },
+                ACCESS_DENIED_ACE_TYPE => unsafe { EqualSid((&(*(ace.cast::<ACCESS_DENIED_ACE>())).SidStart as *const u32).cast_mut().cast(), sid) != 0 },
+                _ => false,
+            };
+            if !same_sid { check(unsafe { AddAce(acl, ACL_REVISION, u32::MAX, ace, header.AceSize as u32) }, "Copy boundary ACL entry")?; }
+        }
         let deny = EXPLICIT_ACCESS_W {
             grfAccessPermissions: FILE_ALL_ACCESS,
             grfAccessMode: DENY_ACCESS,
@@ -228,7 +223,7 @@ impl SavedAcl {
                 TrusteeForm: TRUSTEE_IS_SID, TrusteeType: TRUSTEE_IS_UNKNOWN, ptstrName: sid.cast() },
         };
         let mut denied = null_mut();
-        let code = unsafe { SetEntriesInAclW(1, &deny, base.as_mut_ptr().cast(), &mut denied) };
+        let code = unsafe { SetEntriesInAclW(1, &deny, acl, &mut denied) };
         anyhow::ensure!(code == 0, "Add sandbox boundary deny failed: {code}");
         let result = self.apply(denied, PROTECTED_DACL_SECURITY_INFORMATION);
         unsafe { LocalFree(denied.cast()); }
@@ -411,7 +406,6 @@ pub fn run(request: &Request) -> Result<u32> {
     let mut objects = vec![(root.clone(), true, WORKSPACE_GRANT)]; // root cannot be moved
     let mut boundaries = protected_paths.clone();
     let mut secret_boundaries = Vec::new();
-    let prepared_now = !cache_ready;
     if !cache_ready {
       let mut directories = vec![(root.clone(), false)];
       while let Some((directory, protected)) = directories.pop() {
@@ -483,8 +477,7 @@ pub fn run(request: &Request) -> Result<u32> {
     let system = PathBuf::from(std::env::var_os("SystemRoot").context("SystemRoot unavailable")?);
     let exe = if request.powershell { system.join(r"System32\WindowsPowerShell\v1.0\powershell.exe") } else { system.join(r"System32\cmd.exe") };
     let source = if request.powershell {
-        let script = format!("try {{ Import-Module Microsoft.PowerShell.Management,Microsoft.PowerShell.Utility -ErrorAction Stop; New-PSDrive -Name Workspace -PSProvider FileSystem -Root '{}' -ErrorAction Stop | Out-Null; Set-Location Workspace:\\ -ErrorAction Stop }} catch {{ [Console]::Error.WriteLine($_.ToString()); exit 126 }}; {}{}", cwd_native.replace('\'', "''"),
-            crate::exec_policy::POWERSHELL_SOURCE_MARK, request.source);
+        let script = format!("try {{ Import-Module Microsoft.PowerShell.Management,Microsoft.PowerShell.Utility -ErrorAction Stop; New-PSDrive -Name Workspace -PSProvider FileSystem -Root '{}' -ErrorAction Stop | Out-Null; Set-Location Workspace:\\ -ErrorAction Stop }} catch {{ [Console]::Error.WriteLine($_.ToString()); exit 126 }};\n{}", cwd_native.replace('\'', "''"), request.source);
         format!("\"{}\" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {}", exe.display(),
             crate::exec_policy::powershell_encoded_command(&script))
     } else { format!("\"{}\" /D /S /C \"{}\"", exe.display(), request.source) };
@@ -533,19 +526,10 @@ pub fn run(request: &Request) -> Result<u32> {
     limits.BasicLimitInformation.ActiveProcessLimit = 32;
     check(unsafe { SetInformationJobObject(job.as_raw_handle(), JobObjectExtendedLimitInformation,
         (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(), std::mem::size_of_val(&limits) as u32) }, "Configure sandbox job")?;
-    // Like a cancellation, a first preparation whose process never ran must not
-    // leave standing grants behind; Profile then restores the captured descriptors.
-    let revoke_first_grant = |profile: &mut Profile| if prepared_now {
-        profile.standing = false;
-        let _ = std::fs::remove_file(cache_marker(&root));
-    };
     let mut info = PROCESS_INFORMATION::default();
-    if let Err(error) = check(unsafe { CreateProcessW(wide(&exe).as_ptr(), command.as_mut_ptr(), null(), null(), 1,
+    check(unsafe { CreateProcessW(wide(&exe).as_ptr(), command.as_mut_ptr(), null(), null(), 1,
         CREATE_NO_WINDOW | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
-        env.as_ptr().cast(), wide(cwd_native).as_ptr(), &startup.StartupInfo, &mut info) }, "Create AppContainer process") {
-        revoke_first_grant(&mut profile);
-        return Err(error);
-    }
+        env.as_ptr().cast(), wide(cwd_native).as_ptr(), &startup.StartupInfo, &mut info) }, "Create AppContainer process")?;
     let process = unsafe { OwnedHandle::from_raw_handle(info.hProcess) };
     let thread = unsafe { OwnedHandle::from_raw_handle(info.hThread) };
     let initialized = (|| -> Result<()> {
@@ -560,11 +544,7 @@ pub fn run(request: &Request) -> Result<u32> {
         anyhow::ensure!(unsafe { ResumeThread(thread.as_raw_handle()) } == 1, "Cannot resume sandbox process");
         Ok(())
     })();
-    if let Err(error) = initialized {
-        unsafe { TerminateProcess(process.as_raw_handle(), 126); }
-        revoke_first_grant(&mut profile);
-        return Err(error);
-    }
+    if let Err(error) = initialized { unsafe { TerminateProcess(process.as_raw_handle(), 126); } return Err(error); }
     let handles = [cancel.as_raw_handle(), process.as_raw_handle()];
     let completed = unsafe { WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, INFINITE) };
     if completed == WAIT_OBJECT_0 {

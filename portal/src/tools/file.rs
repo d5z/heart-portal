@@ -233,11 +233,11 @@ fn path_authorized(config: &PortalConfig, path: &Path, root: &Path) -> bool {
 }
 
 /// Resolve an approval target without granting access or performing any writes.
-pub(crate) fn approval_target(config: &PortalConfig, path: &str, allow_missing: bool) -> Result<PathBuf> {
+pub(crate) fn approval_target(config: &PortalConfig, path: &str, create: bool) -> Result<PathBuf> {
     let mut probe = config.clone();
     probe.security.permission_mode = crate::config::PermissionMode::FullAccess;
     probe.security.approved_file = None;
-    if allow_missing { resolve_write_path(&probe, path) } else { resolve_existing_path(&probe, path) }
+    if create { resolve_write_path(&probe, path) } else { resolve_existing_path(&probe, path) }
 }
 
 pub(crate) fn sensitive_read(config: &PortalConfig, path: &Path) -> Result<bool> {
@@ -351,24 +351,13 @@ fn image_mime_type(ext: &str) -> Option<&'static str> {
 /// Max image file size for base64 encoding (10MB — screenshots can be 4-6MB).
 const MAX_IMAGE_SIZE: usize = 10 * 1024 * 1024;
 
-pub(super) async fn image_bytes(config: &PortalConfig, path: &Path) -> Result<Vec<u8>> {
-    bounded_bytes(config, path, MAX_IMAGE_SIZE.min(config.security.max_file_size)).await
-}
-
-pub async fn read(config: &PortalConfig, arguments: Value, #[cfg(windows)] guard: Option<&super::window_input::WindowGuard>) -> Result<Value> {
+pub async fn read(config: &PortalConfig, arguments: Value) -> Result<Value> {
     let path_str = arguments
         .get("path")
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("Missing 'path' argument"))?;
 
-    // A missing file answers the request; access problems remain tool errors.
-    let path = resolve_write_path(config, path_str)?;
-    if !path.try_exists()? {
-        return Ok(serde_json::json!({
-            "content": [{ "type": "text", "text": format!("File does not exist: {path_str}") }],
-            "exists": false,
-        }));
-    }
+    let path = resolve_existing_path(config, path_str)?;
     debug!("file_read: {}", path.display());
 
     // Check if this is an image file
@@ -376,7 +365,7 @@ pub async fn read(config: &PortalConfig, arguments: Value, #[cfg(windows)] guard
     // SVG is text: apply the same output budget, partial reads and revision hash.
     if let Some(mime) = image_mime_type(ext).filter(|mime| *mime != "image/svg+xml") {
         // Binary read + base64 for images
-        let bytes = image_bytes(config, &path)
+        let bytes = bounded_bytes(config, &path, MAX_IMAGE_SIZE.min(config.security.max_file_size))
             .await
             .map_err(|e| anyhow::anyhow!("Failed to read {}: {}", path.display(), e))?;
 
@@ -396,19 +385,9 @@ pub async fn read(config: &PortalConfig, arguments: Value, #[cfg(windows)] guard
             mime,
             bytes.len()
         );
-        #[allow(unused_mut)]
-        let mut note = format!("[Image: {} ({} bytes)]", path.display(), bytes.len());
-        #[cfg(windows)]
-        if let Some(guard) = guard {
-            match guard.read_image(&path, &bytes) {
-                Ok(Some(id)) => note.push_str(&format!("\nscreenshot_id: {id}")),
-                Ok(None) => {},
-                Err(error) => return Ok(super::unconfirmed_arco_window(&error.to_string())),
-            }
-        }
         return Ok(serde_json::json!({
             "content": [
-                { "type": "text", "text": note },
+                { "type": "text", "text": format!("[Image: {} ({} bytes)]", path.display(), bytes.len()) },
                 { "type": "image", "data": b64, "mimeType": mime }
             ]
         }));
@@ -1023,24 +1002,12 @@ mod harness_tests {
     }
 
     #[tokio::test]
-    async fn missing_file_is_an_answer_but_a_directory_is_an_error() {
-        let (dir, config) = Workspace::new();
-        let result = read(&config, serde_json::json!({"path":"notes/missing.md"}), #[cfg(windows)] None).await.unwrap();
-        assert_eq!(result["isError"], serde_json::Value::Null);
-        assert_eq!(result["exists"], false);
-        assert_eq!(result["content"][0]["text"], "File does not exist: notes/missing.md");
-        std::fs::create_dir(dir.0.join("folder")).unwrap();
-        assert!(read(&config, serde_json::json!({"path":"folder"}), #[cfg(windows)] None).await.is_err());
-    }
-
-    #[tokio::test]
     async fn partial_read_obeys_budget_and_handles_large_offsets() {
         let (dir, config) = Workspace::new();
         std::fs::write(dir.0.join("large.html"), "中🙂".repeat(20_000)).unwrap();
         let result = read(
             &config,
             serde_json::json!({"path":"large.html","offset":0,"limit":1000,"max_bytes":1024}),
-            #[cfg(windows)] None,
         )
         .await
         .unwrap();
@@ -1050,7 +1017,6 @@ mod harness_tests {
         read(
             &config,
             serde_json::json!({"path":"large.html","offset":u64::MAX,"limit":u64::MAX}),
-            #[cfg(windows)] None,
         )
         .await
         .unwrap();
@@ -1058,7 +1024,6 @@ mod harness_tests {
         let result = read(
             &config,
             serde_json::json!({"path":"blank.txt","offset":0,"limit":3}),
-            #[cfg(windows)] None,
         )
         .await
         .unwrap();
@@ -1073,11 +1038,11 @@ mod harness_tests {
         let (dir, config) = Workspace::new();
         let svg = format!("<svg>\n{}\n</svg>", "中".repeat(10_000));
         std::fs::write(dir.0.join("chart.svg"), &svg).unwrap();
-        let result = read(&config, serde_json::json!({"path":"chart.svg","max_bytes":512}), #[cfg(windows)] None).await.unwrap();
+        let result = read(&config, serde_json::json!({"path":"chart.svg","max_bytes":512})).await.unwrap();
         assert_eq!(result["truncated"], true);
         assert!(result["content"][0]["text"].as_str().unwrap().len() < 800);
         assert_eq!(result["sha256"], checksum(svg.as_bytes()));
-        let partial = read(&config, serde_json::json!({"path":"chart.svg","offset":2,"limit":1,"max_bytes":512}), #[cfg(windows)] None).await.unwrap();
+        let partial = read(&config, serde_json::json!({"path":"chart.svg","offset":2,"limit":1,"max_bytes":512})).await.unwrap();
         assert!(partial["content"][0]["text"].as_str().unwrap().ends_with("</svg>"));
     }
 

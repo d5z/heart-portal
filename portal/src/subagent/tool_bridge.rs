@@ -8,7 +8,7 @@ use tokio::{io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader}, net::
 use crate::{config::PortalConfig, tools::{ToolHost, client::{ClientHandler, HOME_WEB_COMMAND}, security::{self, Decision}}};
 use subtle::ConstantTimeEq;
 
-const ALLOWED: &[&str] = &["portal_archive_deliverables", "portal_exec", "portal_process", "portal_ui_input", "portal_file_read", "portal_file_copy", "portal_file_write", "portal_file_edit", "portal_file_list", "portal_search", "portal_web_fetch", "portal_screenshot"];
+const ALLOWED: &[&str] = &["portal_exec", "portal_process", "portal_file_read", "portal_file_copy", "portal_file_write", "portal_file_edit", "portal_file_list", "portal_search", "portal_web_fetch", "portal_screenshot"];
 
 const MAX_CONCURRENT_TOOL_CALLS: usize = 32;
 // A single desktop Portal serves one Being. Home admission is shared by its tasks.
@@ -35,8 +35,7 @@ fn tool_prompt_metadata(name: &str) -> (Option<String>, Vec<String>) {
         "portal_file_list" => ("List directory entries with sizes and modification timestamps", &[]),
         "portal_file_read" => (
             "Read text or image files (use include_metadata=true for the text file sha256, offset/limit for line ranges)",
-            &["Read unfamiliar files before editing. For a file you just saved, use its returned sha256 and already-known text. Read only the needed lines if more context is missing.",
-              "To inspect a saved PNG, pass its path directly to portal_file_read. It returns the image for visual inspection; do not probe for, import or install Pillow (PIL) for this step."],
+            &["Read unfamiliar files before editing. For a file you just saved, use its returned sha256 and already-known text. Read only the needed lines if more context is missing."],
         ),
         "portal_file_edit" => (
             "Apply exact-text replacements (up to 64 batched edits in one atomic save)",
@@ -47,14 +46,11 @@ fn tool_prompt_metadata(name: &str) -> (Option<String>, Vec<String>) {
         "portal_file_copy" => ("Stage a local binary or large input file into the workspace without reading it into context", &[]),
         "portal_exec" => (
             "Execute shell commands (bundled Python 3 and Node.js are on PATH; supports background=true)",
-            &["Use python3 or node directly in portal_exec when computation or verification is needed; use background=true with portal_process for long-running servers or builds.",
-              "On Windows select shell='powershell' for PowerShell. To invoke a .ps1 file, pass the call itself, e.g. & './tools/activate.ps1' -ProcId 123. Omit the powershell -File or -Command wrapper. Keep variables and quotes as written.",
-              "For multiline Python in Windows PowerShell, pipe a literal here-string into the bundled interpreter. Put the opening and closing delimiters on separate lines as shown:\n@'\nprint(42)\n'@ | python3 -\nBash heredocs such as python3 - <<'PY' do not work in PowerShell."],
+            &["Use python3 or node directly in portal_exec when computation or verification is needed; use background=true with portal_process for long-running servers or builds."],
         ),
         "portal_process" => ("List, poll, read logs, write stdin, or kill background shell sessions", &[]),
         "portal_web_fetch" => ("Fetch text or JSON content from a specific URL", &[]),
-        "portal_screenshot" => ("Capture the screen or a rectangular region into the workspace",
-            &["Prefer portal_screenshot for UI evidence. Use region='x,y,w,h' to capture a detail directly or region='full' for the whole screen. Use the returned path with portal_file_read when available."]),
+        "portal_screenshot" => ("Capture the screen or a rectangular region into the workspace", &[]),
         "web_search" => ("Search public web pages by topic or keywords", &[]),
         "web_read" => ("Read and extract clean text from public URLs", &[]),
         "web_read_page" => ("Read subsequent pages of a webpage using next_cursor", &[]),
@@ -75,8 +71,6 @@ struct HomeWebCatalog {
 
 pub struct ToolBridge {
     pub port: u16,
-    pub arco_ui_task: bool,
-    pub resume_window: bool,
     pub token: String,
     pub extension: PathBuf,
     pub web_prompt: Option<String>,
@@ -84,19 +78,7 @@ pub struct ToolBridge {
     host: ToolHost,
 }
 impl ToolBridge {
-    #[cfg(windows)]
-    pub(super) fn confirmed_window(&self) -> Option<crate::tools::window_input::WindowTarget> {
-        self.host.window_input.as_ref()?.target.get().copied()
-    }
-
-    #[cfg(windows)]
-    pub(super) fn bind_window(&mut self, target: crate::tools::window_input::WindowTarget, mode: super::ledger::WindowContinuation) -> Result<()> {
-        let guard = self.host.window_input.as_ref().ok_or_else(|| anyhow::anyhow!("本轮缺少受保护窗口入口"))?;
-        self.resume_window = mode == super::ledger::WindowContinuation::Resume;
-        guard.bind_window(target, self.resume_window)?;
-        Ok(())
-    }
-    pub fn start(mut config: PortalConfig, handler: Arc<dyn ClientHandler>, scene: Option<String>, session_id: String, directory: PathBuf, research_id: Option<String>, guarded_start: Option<u64>)
+    pub fn start(mut config: PortalConfig, handler: Arc<dyn ClientHandler>, scene: Option<String>, session_id: String, directory: PathBuf, research_id: Option<String>)
         -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Self>> + Send>> {
       Box::pin(async move {
         config.subagent.enabled = false;
@@ -104,13 +86,7 @@ impl ToolBridge {
         config.kits_enabled = false;
         config.tools.custom_tools_enabled = false;
         let runtime = crate::tools::status::RuntimeStatus::for_bridge(&config);
-        let mut host = ToolHost::new_with_runtime(&config, runtime).with_client_handler(handler.clone());
-        let arco_ui_task = guarded_start.is_some();
-        host.delivery_run = guarded_start.map(|start| (session_id.clone(), start));
-        #[cfg(windows)]
-        if arco_ui_task {
-            host.window_input = Some(Arc::new(crate::tools::window_input::WindowGuard::new("arco.exe")));
-        }
+        let host = ToolHost::new_with_runtime(&config, runtime).with_client_handler(handler.clone());
         let mut definitions: Vec<_> = host.list_tools().await.into_iter()
             .filter(|tool| ALLOWED.contains(&tool.name.as_str())
                 && security::decide(config.security.permission_mode, &tool.name) != Decision::Deny)
@@ -138,45 +114,6 @@ impl ToolBridge {
             definitions.retain(|tool| tool.name != "portal_web_fetch");
         }
         let mut guidance = Vec::new();
-        if arco_ui_task {
-            definitions.retain(|t| t.name != "portal_process");
-            if definitions.iter().any(|t| t.name == "portal_file_write") {
-                definitions.push(ToolDefinition {
-                    name: "portal_archive_deliverables".into(),
-                    description: "Publish the run report, its manifest and verified copies of the listed workspace evidence as one delivery.".into(),
-                    input_schema: json!({"type":"object","properties":{
-                        "report":{"type":"string","description":"Markdown findings, without task ID or execution time; Portal fills these from the run."},
-                        "files":{"type":"array","items":{"type":"string"},"maxItems":16,"description":"Relative paths to this test's screenshots and measurement files."}
-                    },"required":["report","files"],"additionalProperties":false}),
-                    prompt_snippet: None, prompt_guidelines: vec![],
-                });
-                guidance.push("For a requested test report or evidence archive, submit the Markdown findings and the original workspace evidence paths together to portal_archive_deliverables. Portal copies the files, verifies hashes, preserves the old manifest and writes a dated report and this run's manifest. Do not assemble a delivery with shell cd, mkdir, copy or dir, or manually overwrite report.md/manifest.json. After the receipt, give the user the report and manifest links.");
-            }
-            if let Some(exec) = definitions.iter_mut().find(|t| t.name == "portal_exec") {
-                // Retain a terminal receipt for delayed calls from older transcripts.
-                exec.description = "In this UI task, runs a foreground command only inside an offline sandbox that cannot send input or messages to any window. Use it for local inspection or scripts; prefer portal_file_list and portal_file_read for files, and operate the application only with portal_ui_input.".into();
-                exec.prompt_snippet = Some(exec.description.clone());
-                exec.prompt_guidelines.clear();
-                #[cfg(windows)]
-                definitions.push(ToolDefinition {
-                    name: "portal_ui_input".into(),
-                    description: "Send a click, double_click, drag, key or text to the verified window. Coordinates are original screenshot pixels relative to its top-left, before any preview resizing. Use the screenshot_id returned with the PNG by portal_file_read; x,y are relative to that capture. Any screenshot captured and read since your last delivered input may authorize the next input, and each delivered input invalidates all of them. A refused input sends nothing and keeps them valid for a corrected call. To act on a point outside a capture, take a screenshot that covers it first. For keyboard input, x,y must identify the focused control.".into(),
-                    input_schema: crate::tools::window_input::schema(),
-                    prompt_snippet: None, prompt_guidelines: vec![],
-                });
-            }
-            definitions.push(ToolDefinition {
-                name: "report_uncertain_window".into(),
-                description: "Stop the task and ask the user to confirm the target window. Include the last verified UI state.".into(),
-                input_schema: json!({"type":"object","properties":{"observation":{"type":"string","minLength":1}},
-                    "required":["observation"],"additionalProperties":false}),
-                prompt_snippet: None, prompt_guidelines: vec![],
-            });
-            guidance.push("If the visible evidence does not confirm the intended Arco window and input location, immediately call report_uncertain_window with your observation. This ends the task and asks the user to confirm. Inspect each fresh portal_screenshot PNG via portal_file_read, then use its screenshot_id with portal_ui_input. After each delivered input, take and read a new screenshot before the next one. Do not batch input with visual inspection, use shell scripts for input, or infer success from delivery alone. portal_exec runs only in an offline sandbox that cannot reach any window, so it can never operate the application.");
-        }
-        if home_only {
-            guidance.push("If the task requires a third-party connector, report the missing connector operation to the Being immediately. Do not substitute public web tools, shell commands, credential or port discovery, or desktop automation for that connector. You may process inputs the Being has already retrieved.");
-        }
         for tool in &web.tools {
             match tool.name.as_str() {
                 "web_search" => guidance.push("For searches, prefer web_search: call it first when asked to find a source and no URL was supplied. For a focused lookup start with limit 3; broaden when the task needs more coverage. Use a returned URL for the next read. Use an authoritative overview for established facts, then verify the specific disputed claims against primary sources. Distinguish search highlights from pages actually read."),
@@ -235,16 +172,12 @@ impl ToolBridge {
                             if !bool::from(provided.as_bytes().ct_eq(token.as_bytes())) { return; }
                             let name = value["tool"].as_str().unwrap_or("");
                             let home_tool = web.tools.iter().any(|tool| tool.name == name);
-                            let uncertain_window = arco_ui_task && name == "report_uncertain_window";
-                            if (!home_tool && !uncertain_window && !ALLOWED.contains(&name)) || (home_only && name == "portal_web_fetch")
+                            if (!home_tool && !ALLOWED.contains(&name)) || (home_only && name == "portal_web_fetch")
                                 || !value["arguments"].is_object() { return; }
                             let mut closed = [0];
                             let result = tokio::select! {
                                 result = async {
-                                    if uncertain_window {
-                                        let observed = value["arguments"]["observation"].as_str().unwrap_or_default();
-                                        Ok(crate::tools::unconfirmed_arco_window(observed))
-                                    } else if home_tool {
+                                    if home_tool {
                                         let mut request = json!({"type":"call", "sessionId":session_id, "scope":web.scope, "name":name, "arguments":value["arguments"]});
                                         if let Some(id) = &research_id { request["researchId"] = json!(id); }
                                         let _slot = if matches!(name, "web_search" | "web_read") {
@@ -266,7 +199,7 @@ impl ToolBridge {
                 }
             }
         });
-        Ok(Self { port, arco_ui_task, resume_window: false, token, extension, web_prompt, task, host: cleanup_host })
+        Ok(Self { port, token, extension, web_prompt, task, host: cleanup_host })
       })
     }
 }
@@ -332,7 +265,7 @@ mod tests {
         config.security.workspace_root = root.join("workspace");
         config.prepare_workspace().unwrap();
         config.security.permission_mode = PermissionMode::Supervised;
-        let bridge = ToolBridge::start(config.clone(), Arc::new(NoClientHandler), Some("child-task".into()), "test-task".into(), root.join("bridge"), None, None).await.unwrap();
+        let bridge = ToolBridge::start(config.clone(), Arc::new(NoClientHandler), Some("child-task".into()), "test-task".into(), root.join("bridge"), None).await.unwrap();
         let extension_source = std::fs::read_to_string(&bridge.extension).unwrap();
         assert!(extension_source.contains("portal_screenshot"), "restricted child should receive the built-in screenshot tool");
         let args = json!({"path":"notes.txt", "content":"child"});
@@ -348,7 +281,7 @@ mod tests {
         let extension = bridge.extension.clone(); drop(bridge);
         assert!(!extension.exists());
         config.security.permission_mode = PermissionMode::ReadOnly;
-        let bridge = ToolBridge::start(config.clone(), Arc::new(NoClientHandler), None, "test-task".into(), root.join("bridge"), None, None).await.unwrap();
+        let bridge = ToolBridge::start(config.clone(), Arc::new(NoClientHandler), None, "test-task".into(), root.join("bridge"), None).await.unwrap();
         let extension_source = std::fs::read_to_string(&bridge.extension).unwrap();
         assert!(extension_source.contains(r#""name":"portal_file_read""#));
         assert!(!extension_source.contains(r#""name":"portal_exec""#));
@@ -368,7 +301,7 @@ mod tests {
         config.prepare_workspace().unwrap();
         let search = json!({"name":"web_search","description":"Search","inputSchema":{"type":"object"}});
         let handler = Arc::new(HomeClient { tools: vec![search], requests: Mutex::new(vec![]) });
-        let bridge = ToolBridge::start(config, handler.clone(), Some("child-task".into()), "slow-task".into(), root.join("bridge"), None, None).await.unwrap();
+        let bridge = ToolBridge::start(config, handler.clone(), Some("child-task".into()), "slow-task".into(), root.join("bridge"), None).await.unwrap();
         let (search, read) = tokio::join!(
             request(&bridge, &bridge.token, "web_search", json!({"query":"Rust docs"})),
             request(&bridge, &bridge.token, "web_read", json!({"urls":["https://example.com/"]})),
@@ -398,7 +331,7 @@ mod tests {
         let read = json!({"name":"web_read","description":"Read", "inputSchema":{"type":"object","properties":{"urls":{"type":"array","items":{"type":"string"}}},"required":["urls"]}});
         let unrelated = json!({"name":"publish","description":"Publish", "inputSchema":{"type":"object"}});
         let handler = Arc::new(HomeClient { tools: vec![search, read, unrelated], requests: Mutex::new(vec![]) });
-        let bridge = ToolBridge::start(config.clone(), handler.clone(), Some("child-task".into()), "first-task".into(), root.join("bridge"), None, None).await.unwrap();
+        let bridge = ToolBridge::start(config.clone(), handler.clone(), Some("child-task".into()), "first-task".into(), root.join("bridge"), None).await.unwrap();
         let extension_source = tokio::fs::read_to_string(&bridge.extension).await.unwrap();
         assert!(extension_source.contains(r#""required":["query"]"#));
         assert!(extension_source.contains(r#""required":["urls"]"#));
@@ -406,7 +339,6 @@ mod tests {
         assert!(!extension_source.contains(r#""name":"portal_web_fetch""#));
         assert!(request(&bridge, &bridge.token, "portal_web_fetch", json!({"url":"https://example.com"})).await.is_none());
         let guidance = bridge.web_prompt.as_deref().unwrap();
-        assert!(guidance.contains("report the missing connector operation to the Being"));
         assert!(guidance.contains("prefer web_search"));
         assert!(guidance.contains("prefer web_read"));
         let args = json!({"query":"Rust docs"});
@@ -430,7 +362,7 @@ mod tests {
 
         for mode in [PermissionMode::ReadOnly, PermissionMode::FullAccess] {
             config.security.permission_mode = mode;
-            let bridge = ToolBridge::start(config.clone(), handler.clone(), Some("child-task".into()), "second-task".into(), root.join("bridge"), None, None).await.unwrap();
+            let bridge = ToolBridge::start(config.clone(), handler.clone(), Some("child-task".into()), "second-task".into(), root.join("bridge"), None).await.unwrap();
             assert!(bridge.web_prompt.is_some());
             let result = request(&bridge, &bridge.token, "web_search", args.clone()).await.unwrap();
             assert_eq!(result["content"][0]["text"], "Rust Book — https://doc.rust-lang.org/book/");

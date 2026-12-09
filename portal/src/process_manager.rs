@@ -309,7 +309,7 @@ impl ProcessManager {
             workdir,
             extra_env,
             ExecShell::Default,
-            OutputEncoding::Auto,
+            OutputEncoding::Auto.for_shell(ExecShell::Default),
         )
         .await
     }
@@ -321,9 +321,8 @@ impl ProcessManager {
         workdir: &str,
         extra_env: &[(String, String)],
         shell: ExecShell,
-        requested_encoding: OutputEncoding,
+        output_encoding: OutputEncoding,
     ) -> Result<SessionInfo> {
-        let (output_encoding, stderr_encoding) = requested_encoding.pipe_encodings(shell);
         validate_exec_allowlist(command, &config.security.exec_allowlist)?;
 
         let running = {
@@ -381,7 +380,7 @@ impl ProcessManager {
         let out_b = Arc::clone(&output);
         let n_b = Arc::clone(&notify);
         let stderr_reader = tokio::spawn(async move {
-            read_into_buffer(stderr, out_b, n_b, stderr_encoding).await;
+            read_into_buffer(stderr, out_b, n_b, output_encoding).await;
         });
 
         let started_at = tokio::time::Instant::now();
