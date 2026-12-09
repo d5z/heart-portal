@@ -76,6 +76,32 @@ async fn execute_with_shell(
 
 #[tokio::test]
 #[cfg(windows)]
+async fn shell_selection_refuses_nested_assignment_and_mixed_cmd_before_execution() {
+    let workspace = Workspace::new();
+    let mut config = workspace.config();
+    config.kits_enabled = false;
+    let host = crate::tools::ToolHost::new(&config);
+    for args in [
+        serde_json::json!({"shell":"powershell", "command":r#"$value = powershell -NoProfile -Command "Set-Content nested.txt 1""#}),
+        serde_json::json!({"command":"dir a.txt & Get-Content a.txt"}),
+        serde_json::json!({"command":"echo left > left.txt & Set-Content right.txt right"}),
+    ] {
+        let result = host.call("portal_exec", args).await.unwrap();
+        assert_eq!(result["failure_code"], "command_rejected", "{result}");
+        assert!(result.get("exit_code").is_none());
+    }
+    for file in ["left.txt", "right.txt", "nested.txt"] {
+        assert!(!workspace.0.join(file).exists());
+    }
+    std::fs::write(workspace.0.join("literal.ps1"), "param($label) Write-Output $label").unwrap();
+    let script = r#"$literal = 'powershell -Command echo'; $value = & './literal.ps1' '-Command' 2>&1; Write-Output "$literal / $value""#;
+    let (failed, output) = execute_with_shell(&config, script, false, "powershell").await;
+    assert!(!failed && output.contains("powershell -Command echo / -Command"), "{output}");
+    assert!(validate_shell_command(ExecShell::PowerShell, "$value = powershell -File literal.ps1 -Command").is_ok());
+}
+
+#[tokio::test]
+#[cfg(windows)]
 async fn cmd_oem_chinese_output_is_decoded_in_both_modes() {
     if crate::tools::text::windows_oem_code_page() != 936 {
         // 中文 cannot be represented by every Windows OEM code page. The
@@ -228,4 +254,36 @@ async fn powershell_progress_is_quiet_but_errors_and_exit_codes_survive() {
         .await;
         assert!(failed && output.contains("real-error"), "{output}");
     }
+}
+
+#[tokio::test]
+#[cfg_attr(not(windows), ignore = "requires native Windows")]
+async fn a_search_without_matches_is_an_answer_not_a_failure() {
+    let workspace = Workspace::new();
+    std::fs::write(workspace.0.join("notes.txt"), "alpha\r\nbeta\r\n").unwrap();
+    let (failed, output) = execute(&workspace.config(), "findstr /n gamma notes.txt", false).await;
+    assert!(!failed && output.contains("没有找到匹配项"), "{output}");
+    let (failed, output) = execute(&workspace.config(), "findstr /n gamma missing.txt", false).await;
+    assert!(failed, "findstr also exits 1 when it cannot open its input: {output}");
+}
+
+#[tokio::test]
+#[cfg_attr(not(windows), ignore = "requires native Windows")]
+async fn powershell_errors_are_console_text_with_the_callers_line_numbers() {
+    let workspace = Workspace::new();
+    let (failed, output) = execute_with_shell(&workspace.config(),
+        "$a = 1\n$b = 2\nGet-Item -LiteralPath 'C:\\portal-missing-path'", false, "powershell").await;
+    assert!(failed, "{output}");
+    assert!(!output.contains("CLIXML") && !output.contains("_x000D_"), "{output}");
+    assert!(output.contains("行:3") || output.contains("line:3"), "{output}");
+    let (failed, output) = execute_with_shell(&workspace.config(), "ls -la", false, "powershell").await;
+    assert!(failed, "{output}");
+    assert!(output.lines().any(|line| line == "+ ls -la") && output.lines().any(|line| line == "+    ~~~"), "{output}");
+    assert!(output.contains("字符: 4") || output.contains("char:4"), "{output}");
+    let (failed, output) = execute_with_shell(&workspace.config(),
+        "Write-Warning 'careful'; Write-Error 'open file : access denied'; exit 7", false, "powershell").await;
+    assert!(failed, "{output}");
+    assert!(!output.contains("CLIXML") && !output.contains("$ProgressPreference"), "{output}");
+    assert!(output.contains("WARNING: careful"), "{output}");
+    assert!(output.lines().any(|line| line == "open file : access denied"), "{output}");
 }

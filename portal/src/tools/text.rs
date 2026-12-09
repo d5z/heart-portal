@@ -48,22 +48,22 @@ impl OutputEncoding {
         }
     }
 
-    /// PowerShell is configured for UTF-8; Unix output retains the UTF-8
-    /// default. cmd.exe built-ins may instead write the system OEM encoding.
-    pub(crate) fn for_shell(self, shell: ExecShell) -> Self {
+    /// PowerShell configures UTF-8 only after parsing its script. Syntax
+    /// diagnostics on stderr can still use the system OEM code page.
+    pub(crate) fn pipe_encodings(self, shell: ExecShell) -> (Self, Self) {
         if self != Self::Auto {
-            return self;
+            return (self, self);
         }
         #[cfg(windows)]
-        if shell == ExecShell::PowerShell {
-            return Self::Utf8;
+        match shell {
+            ExecShell::PowerShell => (Self::Utf8, Self::Auto),
+            ExecShell::Default => (Self::Auto, Self::Auto),
         }
         #[cfg(not(windows))]
-        let _ = shell;
-        #[cfg(windows)]
-        return Self::Auto;
-        #[cfg(not(windows))]
-        return Self::Utf8;
+        {
+            let _ = shell;
+            (Self::Utf8, Self::Utf8)
+        }
     }
 
     pub(crate) fn as_str(self) -> &'static str {
@@ -320,8 +320,8 @@ mod tests {
     #[test]
     fn non_windows_auto_is_utf8_and_does_not_advertise_oem() {
         assert_eq!(
-            OutputEncoding::Auto.for_shell(ExecShell::Default),
-            OutputEncoding::Utf8
+            OutputEncoding::Auto.pipe_encodings(ExecShell::Default),
+            (OutputEncoding::Utf8, OutputEncoding::Utf8)
         );
         assert_eq!(OutputEncoding::supported_values(), &["auto", "utf8"]);
         assert!(OutputEncoding::parse(Some(&serde_json::json!("oem"))).is_err());
@@ -330,10 +330,15 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn auto_decodes_utf8_and_cp936_lines_independently() {
+        let (stdout, stderr) = OutputEncoding::Auto.pipe_encodings(ExecShell::PowerShell);
+        assert_eq!(stdout, OutputEncoding::Utf8);
+        for explicit in [OutputEncoding::Utf8, OutputEncoding::Oem] {
+            assert_eq!(explicit.pipe_encodings(ExecShell::PowerShell), (explicit, explicit));
+        }
         let mut bytes = "Node 中文🙂\r\n".as_bytes().to_vec();
         bytes.extend_from_slice(b"cmd \xd6\xd0\xce\xc4\r\n");
         for size in 1..=bytes.len() {
-            let mut decoder = OutputDecoder::new(OutputEncoding::Auto);
+            let mut decoder = OutputDecoder::new(stderr);
             decoder.code_page = 936;
             let mut text = String::new();
             for part in bytes.chunks(size) {

@@ -22,7 +22,26 @@ enum CaptureRegion {
     },
 }
 
-pub async fn capture(config: &PortalConfig, arguments: Value) -> Result<Value> {
+#[cfg(windows)]
+impl CaptureRegion {
+    fn monitor(bounds: windows_sys::Win32::Foundation::RECT) -> Self {
+        Self::Rect {
+            x: bounds.left,
+            y: bounds.top,
+            width: bounds.right - bounds.left,
+            height: bounds.bottom - bounds.top,
+        }
+    }
+
+    fn origin(&self) -> (i32, i32) {
+        match *self {
+            Self::Full => (0, 0),
+            Self::Rect { x, y, .. } => (x, y),
+        }
+    }
+}
+
+pub async fn capture(config: &PortalConfig, arguments: Value, #[cfg(windows)] guard: Option<&super::window_input::WindowGuard>) -> Result<Value> {
     let path_str = arguments
         .get("path")
         .and_then(|v| v.as_str())
@@ -36,13 +55,14 @@ pub async fn capture(config: &PortalConfig, arguments: Value) -> Result<Value> {
         .and_then(|v| v.as_str())
         .unwrap_or("full")
         .trim();
-    let region = parse_region(region_str)?;
+    let region = match parse_region(region_str) {
+        Ok(region) => region,
+        Err(error) => return Ok(super::rejected_call("input_rejected", format!("No screenshot was taken. {error}"))),
+    };
 
-    let display_idx = match arguments.get("display") {
-        Some(value) => Some(
-            super::value_as_u64(value)
-                .ok_or_else(|| anyhow::anyhow!("'display' must be a non-negative integer"))?,
-        ),
+    let display_idx = match arguments.get("display").map(super::value_as_u64) {
+        Some(Some(index)) => Some(index),
+        Some(None) => return Ok(super::rejected_call("input_rejected", "No screenshot was taken. 'display' must be a non-negative integer".into())),
         None => None,
     };
 
@@ -60,7 +80,22 @@ pub async fn capture(config: &PortalConfig, arguments: Value) -> Result<Value> {
         &display_idx
     );
 
-    run_capture(&path, &region, display_idx).await?;
+    #[cfg(windows)]
+    let observed = if let Some(guard) = guard {
+        match guard.begin_capture().await {
+            Ok(window) => Some(window),
+            Err(error) => return Ok(super::unconfirmed_arco_window(&error.to_string())),
+        }
+    } else { None };
+    #[cfg(windows)]
+    let region = match (&region, observed) {
+        (CaptureRegion::Full, Some(window)) => match window.monitor_bounds() {
+            Ok(bounds) => CaptureRegion::monitor(bounds),
+            Err(error) => return Ok(super::unconfirmed_arco_window(&error.to_string())),
+        },
+        _ => region,
+    };
+    run_capture(&path, &region, display_idx, #[cfg(windows)] guard.is_some()).await?;
 
     let meta = tokio::fs::metadata(&path)
         .await
@@ -79,6 +114,18 @@ pub async fn capture(config: &PortalConfig, arguments: Value) -> Result<Value> {
         "size_bytes": meta.len(),
         "dimensions": dimensions_value,
     });
+
+    #[cfg(windows)]
+    if let (Some(guard), Some(window)) = (guard, observed) {
+        if guard.foreground().ok() != Some(window) {
+            return Ok(super::unconfirmed_arco_window("截图期间窗口或键盘焦点发生了变化"));
+        }
+        let (w, h) = dimensions.ok_or_else(|| anyhow::anyhow!("Invalid screenshot dimensions"))?;
+        let bytes = super::file::image_bytes(config, &path).await?;
+        if let Err(error) = guard.remember(window, region.origin(), (w, h), tokio::fs::canonicalize(&path).await?, &bytes) {
+            return Ok(super::unconfirmed_arco_window(&error.to_string()));
+        }
+    }
 
     Ok(serde_json::json!({
         "content": [{ "type": "text", "text": serde_json::to_string(&summary)? }],
@@ -251,19 +298,24 @@ async fn run_linux_scrot(path: &Path, region: &CaptureRegion) -> Result<()> {
 }
 
 #[cfg(target_os = "windows")]
-async fn run_capture(path: &Path, region: &CaptureRegion, display_idx: Option<u64>) -> Result<()> {
+async fn run_capture(path: &Path, region: &CaptureRegion, display_idx: Option<u64>, physical_coordinates: bool) -> Result<()> {
     if display_idx.is_some() {
         anyhow::bail!(
             "display selection is not supported by portal_screenshot on Windows; omit 'display'"
         );
     }
 
-    let script = powershell_capture_script(path, region);
+    let mut script = powershell_capture_script(path, region);
+    if physical_coordinates {
+        // Match WindowFromPhysicalPoint on mixed-DPI desktops.
+        script.insert_str(0, r#"$ErrorActionPreference='Stop'; Add-Type -Namespace Portal -Name Dpi -MemberDefinition '[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern System.IntPtr SetThreadDpiAwarenessContext(System.IntPtr context);'; if ([Portal.Dpi]::SetThreadDpiAwarenessContext([IntPtr](-4)) -eq [IntPtr]::Zero) { throw 'Cannot establish physical screenshot coordinates' }; "#);
+    }
     // The desktop client deliberately launches Portal with a restricted PATH.
     // Resolve the inbox PowerShell executable absolutely so screenshots do not
     // depend on PATH containing System32.
     let powershell = powershell_executable()?;
     let mut command = Command::new(&powershell);
+    command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
     command.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
     run_command(powershell.to_string_lossy().as_ref(), command).await.map_err(|e| {
         if e.to_string().contains("not found") {
@@ -557,6 +609,19 @@ mod tests {
         assert!(script.contains("[System.Drawing.Imaging.ImageFormat]::Png"));
         assert!(script.contains("$ErrorActionPreference = 'Stop'"));
         assert!(script.contains("finally"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn guarded_full_capture_uses_the_target_monitor_for_pixels_and_input_origin() {
+        use windows_sys::Win32::Foundation::RECT;
+        for (left, top) in [(-1920, -240), (2560, 180)] {
+            let region = CaptureRegion::monitor(RECT { left, top, right: left + 1920, bottom: top + 1080 });
+            let script = powershell_capture_script(Path::new("guarded.png"), &region);
+            assert!(script.contains(&format!("CopyFromScreen({left}, {top}, 0, 0")));
+            assert!(script.contains("System.Drawing.Size(1920, 1080)"));
+            assert_eq!(region.origin(), (left, top));
+        }
     }
 
     #[test]
