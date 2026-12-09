@@ -2,16 +2,74 @@
 use anyhow::{Context, Result};
 use base64::Engine as _;
 use crate::config::PermissionMode;
-use std::{future::Future, path::PathBuf, pin::Pin};
+use std::{borrow::Cow, future::Future, path::PathBuf, pin::Pin};
 
 pub const HOME_WEB_COMMAND: &str = "home-web";
+pub(super) const CLIENT_CAPABILITIES: &[&str] = &["work"];
 
 // Reserve only the desktop protocol verbs. Other @ prefixes are shell syntax
 // (cmd's @echo, PowerShell arrays/hashtables), including in client-managed runs.
-pub fn parse_command(command: &str) -> Option<(&str, &str)> {
-    let command = command.trim_start().strip_prefix('@')?;
+pub fn parse_command(command: &str) -> Option<(&str, Cow<'_, str>)> {
+    let command = command.trim();
+    if let Some(command) = command.strip_prefix("heart-portal ") {
+        let command = command.trim_start();
+        let (capability, args) = command.split_once(char::is_whitespace).unwrap_or((command, ""));
+        if CLIENT_CAPABILITIES.contains(&capability) {
+            return Some((capability, if args.is_empty() { Cow::Borrowed("cli") }
+                else { Cow::Owned(format!("cli {}", args.trim_start())) }));
+        }
+    }
+    let command = command.strip_prefix('@')?;
     let (verb, args) = command.split_once(char::is_whitespace).unwrap_or((command, ""));
-    matches!(verb, "context" | "scenes" | "work" | "plugins" | "security-approve").then_some((verb, args.trim()))
+    matches!(verb, "context" | "scenes" | "work" | "plugins" | "security-approve").then_some((verb, Cow::Borrowed(args.trim())))
+}
+
+pub(super) fn capability_command(arguments: serde_json::Value, fixed_capability: Option<&str>) -> Result<String> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Call {
+        capability: Option<String>,
+        operation: Option<String>,
+        id: Option<String>,
+        input: Option<serde_json::Map<String, serde_json::Value>>,
+        input_json: Option<String>,
+    }
+    let call: Call = serde_json::from_value(arguments)?;
+    anyhow::ensure!(fixed_capability.is_none() || call.capability.is_none(), "portal_work does not take capability");
+    let capability = fixed_capability.or(call.capability.as_deref()).context("Missing Desktop capability")?;
+    anyhow::ensure!(CLIENT_CAPABILITIES.contains(&capability), "Unknown Desktop capability");
+    let help_operation = call.operation.as_deref().and_then(|operation| operation.strip_suffix(".help"));
+    if help_operation.is_some() {
+        anyhow::ensure!(call.id.is_none() && call.input.is_none() && call.input_json.is_none(),
+            "Pass only operation when requesting help");
+    }
+    let mut command = format!("heart-portal {capability}");
+    if let Some(operation) = help_operation.or(call.operation.as_deref()) {
+        let (group, action) = operation.split_once('.').unwrap_or((operation, "--help"));
+        anyhow::ensure!(!group.is_empty() && group.bytes().all(|byte| byte.is_ascii_lowercase())
+            && !action.is_empty() && action.bytes().all(|byte| byte.is_ascii_lowercase() || byte == b'-'),
+            "Use a capability group or group.action");
+        command.push_str(&format!(" {group} {action}"));
+        if help_operation.is_some() && action != "--help" { command.push_str(" --help"); }
+    } else {
+        command.push_str(" --help");
+    }
+    let input = match (call.input, call.input_json) {
+        (Some(input), None) => Some(input),
+        (None, Some(json)) => Some(serde_json::from_str(&json).context("input_json must contain a JSON object")?),
+        (None, None) => None,
+        _ => anyhow::bail!("Pass input_json or input, not both"),
+    };
+    match (call.id, input) {
+        (Some(id), None) if !id.is_empty() && !id.chars().any(char::is_whitespace) => {
+            command.push(' ');
+            command.push_str(&id);
+        }
+        (None, Some(input)) => command.push_str(&format!(" --input {}", serde_json::Value::Object(input))),
+        (None, None) => {},
+        _ => anyhow::bail!("Pass one resource ID or one input object"),
+    }
+    Ok(command)
 }
 
 pub trait ClientHandler: Send + Sync {
@@ -144,6 +202,8 @@ mod tests {
 
     struct Echo;
     impl ClientHandler for Echo {
+        fn is_desktop(&self) -> bool { true }
+
         fn handle_client_command<'a>(
             &'a self,
             verb: &'a str,
@@ -184,6 +244,9 @@ mod tests {
             ("  @context\t scene-b  ", "context|scene-b|scene-a"),
             ("@scenes", "scenes||scene-a"),
             ("@work sub_one", "work|sub_one|scene-a"),
+            ("heart-portal work --help", "work|cli --help|scene-a"),
+            ("heart-portal work task list", "work|cli task list|scene-a"),
+            ("heart-portal work", "work|cli|scene-a"),
             ("@context", "context||scene-a"),
             (
                 "@plugins ; echo forbidden",
@@ -195,6 +258,31 @@ mod tests {
             let response = crate::handle_request(&request, &host, "test").await;
             assert_eq!(response.result.unwrap()["content"][0]["text"], expected);
         }
+
+        let request = serde_json::from_value(json!({"jsonrpc":"2.0", "id":2, "method":"tools/call",
+            "params":{"name":"portal_client", "arguments":{"capability":"work","operation":"task.create","input":{"title":"待处理"}},
+            "_meta":{"scene_id":"scene-a"}}})).unwrap();
+        let response = crate::handle_request(&request, &host, "test").await;
+        assert_eq!(response.result.unwrap()["content"][0]["text"], "work|cli task create --input {\"title\":\"待处理\"}|scene-a");
+        for (args, expected) in [
+            (json!({}), "work|cli --help|scene-a"),
+            (json!({"operation":"task"}), "work|cli task --help|scene-a"),
+            (json!({"operation":"task.get.help"}), "work|cli task get --help|scene-a"),
+            (json!({"operation":"task.get","id":"work_example"}), "work|cli task get work_example|scene-a"),
+        ] {
+            let response = host.call_with_scene("portal_work", args, Some("scene-a")).await.unwrap();
+            assert_eq!(response["content"][0]["text"], expected);
+        }
+        assert!(host.call("portal_work", json!({"capability":"plugins"})).await.is_err());
+        assert!(host.call("portal_work", json!({"operation":"task.delete.help","id":"work_example"})).await.is_err());
+        assert!(host.call("portal_client", json!({"capability":"plugins","operation":"task.list"})).await.is_err());
+        assert!(host.call("portal_client", json!({"capability":"work","operation":"task.list && echo invalid"})).await.is_err());
+
+        let mut restricted = PortalConfig::default();
+        restricted.security.permission_mode = PermissionMode::ReadOnly;
+        let host = ToolHost::new(&restricted).with_client_handler(Arc::new(Echo));
+        assert!(host.call("portal_client", json!({"capability":"work","operation":"task.create","input":{"title":"Denied"}})).await.is_err());
+        assert!(host.call("portal_work", json!({"operation":"task.create","input":{"title":"Denied"}})).await.is_err());
     }
 
     #[tokio::test]

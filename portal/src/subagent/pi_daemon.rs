@@ -658,7 +658,8 @@ impl PiDaemon {
         }
         self.prepare_dirs()?;
         let mut cmd = TokioCommand::new(&argv[0]);
-        cmd.args(["--input-type=module", "-e", include_str!("pi_task.mjs"), &argv[1]]);
+        let runner = concat!(include_str!("pi_request_budget.mjs"), "\n", include_str!("pi_task.mjs"));
+        cmd.args(["--input-type=module", "-e", runner, &argv[1]]);
         cmd.env_clear();
         cmd.envs(child_environment(&self.config.env_passthrough, |key| std::env::var_os(key))?);
         cmd.env("PI_CODING_AGENT_DIR", self.agent_dir())

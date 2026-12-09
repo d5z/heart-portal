@@ -322,10 +322,29 @@ impl ToolHost {
             input_schema: serde_json::json!({"type": "object", "properties": {}, "additionalProperties": false}),
         }];
 
+        if self.config.tools.exec && self.client_handler.is_desktop() {
+            let mut work_schema = serde_json::json!({"type":"object", "properties":{
+                "operation":{"type":"string","description":"Omit for the Work catalog. Use a group (goal, project, task, run, delivery) to list its actions, group.action.help for one action's purpose and arguments, or group.action to execute it."},
+                "id":{"type":"string","description":"Resource ID for an ID-only lookup. For extra fields such as cursor, put the resource ID and all fields in input or input_json instead."},
+                "input_json":{"type":"string","description":"Operation arguments encoded as one JSON object. Use with act or other flat-parameter callers."},
+                "input":{"type":"object","description":"Operation arguments as an object. Use only one of id, input, or input_json."}
+            },"additionalProperties":false});
+            tools.push(ToolInfo {
+                name: "portal_work".into(),
+                description: "Manage goals, projects, tasks, runs, and deliveries on the connected Desktop. Call with {} for the catalog, operation=task for task help, or operation=task.get.help for exact fields. Start with task.get for a known task ID or task.attention for the current scene. Use project.list to find a directory, task.create to save a to-do, run.executors to check availability, and run.start to dispatch when asked. Read run.list, run.history, delivery.for-task, and delivery.get only as needed. Continue a page with next_cursor as cursor in the same operation. Desktop applies current permissions and scene rules.".into(),
+                input_schema: work_schema.clone(),
+            });
+            work_schema["properties"]["capability"] = serde_json::json!({"type":"string","description":"Registered Desktop capability, currently work. For Work calls, prefer portal_work."});
+            tools.push(ToolInfo {
+                name: "portal_client".into(),
+                description: "Discover registered Desktop capabilities with {} or call a capability with capability and operation. Existing Work calls remain supported. Prefer portal_work for Work discovery and operations.".into(),
+                input_schema: work_schema,
+            });
+        }
         if self.config.tools.exec {
             tools.push(ToolInfo {
                 name: "portal_exec".to_string(),
-                description: "Execute a shell command. Client releases bundle Python and Node on PATH; sandbox HOME, temp and caches are prepared automatically. Use python3/python or node directly without an environment setup tool. Or execute a client command: @context [scene_id] reads recent scene conversation history (defaults to the calling scene); @scenes lists available scenes. @work lists Work tasks and local projects; @work projects lists project directories; @work add-project {\"directory\":\"absolute path\"} asks the desktop user to select and register a project folder; @work project <project_id> reads project tasks. Use @work create for a tracked task, @work agents to choose an executor, and @work run to dispatch. Reply when dispatch starts. After a timeout use @work status <work_id> to check the original dispatch. In a later message in the same scene, use @work results <work_id> to collect the result. @work <task_id> reads the linked conversation and follow-ups. Client commands never run in a shell. With background=true it returns a session_id immediately and, when the task finishes, Portal notifies you automatically — you will be woken with the exit code and output, so you can let go of it instead of polling. Prefer background=true for anything slow (builds, tests, long downloads). On Windows, select shell='powershell' and pass the script directly for PowerShell; do not invoke powershell.exe from the default cmd shell.".to_string(),
+                description: "Execute a shell command. Client releases bundle Python and Node on PATH; sandbox HOME, temp and caches are prepared automatically. Use python3/python or node directly without an environment setup tool. Or execute a client command: @context [scene_id] reads recent scene conversation history (defaults to the calling scene); @scenes lists available scenes. Run heart-portal work --help to discover Work commands. Use project list to find registered directories, task create to record a task, run start to dispatch, and delivery get to read a specific result. These commands run through the authenticated Desktop connection of the calling scene. Legacy @work remains available. Client commands never run in a shell. With background=true it returns a session_id immediately and, when the task finishes, Portal notifies you automatically — you will be woken with the exit code and output, so you can let go of it instead of polling. Prefer background=true for anything slow (builds, tests, long downloads). On Windows, select shell='powershell' and pass the script directly for PowerShell; do not invoke powershell.exe from the default cmd shell.".to_string(),
                 input_schema: serde_json::json!({
                     "type": "object",
                     "properties": {
@@ -695,6 +714,16 @@ impl ToolHost {
         images: Vec<crate::subagent::work::WorkImage>,
         defer_callback: bool,
     ) -> Result<Value> {
+        let (tool_name, arguments) = if matches!(tool_name, "portal_client" | "portal_work") {
+            anyhow::ensure!(self.config.tools.exec, "Desktop capability tools are disabled");
+            anyhow::ensure!(self.client_handler.is_desktop(), "Desktop client unavailable");
+            if tool_name == "portal_client" && arguments.as_object().is_some_and(|args| args.is_empty()) {
+                let result = serde_json::json!({"capabilities":client::CLIENT_CAPABILITIES});
+                return Ok(serde_json::json!({"content":[{"type":"text","text":result.to_string()}]}));
+            }
+            let fixed_capability = (tool_name == "portal_work").then_some("work");
+            ("portal_exec", serde_json::json!({"command":client::capability_command(arguments, fixed_capability)?}))
+        } else { (tool_name, arguments) };
         match tool_name {
             "portal_exec" | "portal_process" => anyhow::ensure!(self.config.tools.exec, "Execution tools are disabled"),
             "portal_file_read" | "portal_file_write" | "portal_file_edit" | "portal_file_list" | "portal_file_copy" => anyhow::ensure!(self.config.tools.file, "File tools are disabled"),

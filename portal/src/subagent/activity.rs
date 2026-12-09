@@ -70,6 +70,12 @@ pub fn record(file: &Path, event: &SessionEventBody) {
             "tokens_before":event.rest.get("result").and_then(|result| result.get("tokensBefore")),
             "aborted":event.rest.get("aborted"),
         }),
+        "model_request_budget" => json!({
+            "kind":"model-request-budget",
+            "bytes_before":event.rest.get("bytes_before"),
+            "bytes_after":event.rest.get("bytes_after"),
+            "blocked":event.rest.get("blocked"),
+        }),
         _ => return,
     };
     append(file, value);
