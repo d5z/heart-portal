@@ -66,6 +66,10 @@ pub fn list_tools() -> Vec<ToolInfo> {
                         "type": "string",
                         "description": "What to do. Self-contained; the sub-agent cannot ask you questions. Identify existing input paths and the expected deliverable. Preserve supplied inputs when delegating a calculation or verification. If an input is missing, report it instead of inventing sample data. Only name tools known to be available to the child."
                     },
+                    "stop_on_error": {
+                        "type": "boolean",
+                        "description": "Set true when the user explicitly asks to stop on error. The built-in desktop child stops and reports the first failed tool or HTTP 413 without retrying."
+                    },
                     "request_id": {
                         "type": "string",
                         "description": "Optional launch ID for this chat. If the launch reply is lost, resubmit the same arguments and attachments with the same ID to recover the original task while it is retained. Use a new ID for a new task."
@@ -268,6 +272,8 @@ async fn spawn(manager: &Arc<SubagentManager>, arguments: Value, images: Vec<cra
     let budget = parse_budget(manager.default_budget(), arguments.get("budget"))?;
 
     let req = SpawnRequest {
+        stop_on_error: arguments.get("stop_on_error").map(|value| value_as_bool(value)
+            .context("stop_on_error must be a boolean")).transpose()?.unwrap_or(false),
         brief,
         session,
         workdir,

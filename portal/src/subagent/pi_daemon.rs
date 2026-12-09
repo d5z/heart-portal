@@ -715,7 +715,7 @@ impl PiDaemon {
                 "toolToken": bridge.token,
                 "taskKey": task.api_key,
                 "portalApiKey": task.api_key.as_deref().or(self.config.api_key.as_deref()).unwrap_or("portal-keyless"),
-                "retry": builtin.retry,
+                "retry": builtin.retry, "stopOnError": builtin.task.stop_on_error,
                 "prompt": task.prompt, "systemPrompt": task.append_system_prompt,
                 "provider": task.provider, "modelId": task.model, "thinkingLevel": task.thinking,
                 "extension": bridge.extension, "sessionFile": builtin.session_file, "imagePaths": images,

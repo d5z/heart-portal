@@ -102,6 +102,7 @@ impl SubagentManager {
     pub(crate) async fn continue_work_with_images(self: &Arc<Self>, id: &str, message: &str, images: Vec<WorkImage>) -> Result<Value> {
         let (parent, brief) = self.continuation(id, message).await?;
         let receipt = self.spawn_work(super::SpawnRequest {
+            stop_on_error: parent.stop_on_error,
             brief, session: parent.session.clone(), workdir: Some(parent.workdir.clone()), scene_id: parent.scene_id.clone(),
             budget: self.default_budget(), model: None, thinking: None,
         }, Some((&parent, message)), images, false).await?;
@@ -146,6 +147,8 @@ struct FollowUp { message: String, #[serde(default)] attachments: Vec<SubmittedI
 #[serde(deny_unknown_fields)]
 struct NewWork {
     brief: String,
+    #[serde(default)]
+    stop_on_error: bool,
     workdir: String,
     scene_id: String,
     #[serde(default)]
@@ -240,7 +243,7 @@ async fn create(State(state): State<WorkState>, headers: HeaderMap, Json(body): 
         }
         None => (uuid::Uuid::new_v4(), None),
     };
-    let reply = state.host.call_with_images("portal_subagent_spawn", json!({"brief":body.brief, "workdir":body.workdir, "scene_id":body.scene_id, "session":format!("work-{launch}")}), Some(&body.scene_id), images, body.defer_callback).await;
+    let reply = state.host.call_with_images("portal_subagent_spawn", json!({"brief":body.brief, "stop_on_error":body.stop_on_error, "workdir":body.workdir, "scene_id":body.scene_id, "session":format!("work-{launch}")}), Some(&body.scene_id), images, body.defer_callback).await;
     let result = match reply {
         Ok(result) if result["isError"] != true => result,
         error => {
@@ -374,7 +377,7 @@ mod tests {
         for (index, brief) in ["First independent task", "Second independent task"].into_iter().enumerate() {
             if index == 1 { headers.insert("x-work-launch", launch.to_string().parse().unwrap()); }
             let attachments = if index == 0 { vec![SubmittedImage { name: "shot.png".into(), media_type: "image/png".into(), data: picture.into() }] } else { Vec::new() };
-            let Json(receipt) = create(State(state.clone()), headers.clone(), Json(NewWork { brief: brief.into(), workdir: root.display().to_string(), scene_id: "desktop-main".into(), attachments, defer_callback: index == 1 })).await.unwrap();
+            let Json(receipt) = create(State(state.clone()), headers.clone(), Json(NewWork { stop_on_error: false, brief: brief.into(), workdir: root.display().to_string(), scene_id: "desktop-main".into(), attachments, defer_callback: index == 1 })).await.unwrap();
             let ledger = state.host.subagent.ledger.lock().await;
             let task = ledger.task(receipt["task_id"].as_str().unwrap()).unwrap();
             assert_eq!(task.scene_id.as_deref(), Some("desktop-main"));
@@ -397,7 +400,7 @@ mod tests {
         let repeat = |key: uuid::Uuid| {
             let mut headers = headers.clone();
             headers.insert("x-work-launch", key.to_string().parse().unwrap());
-            create(State(state.clone()), headers, Json(NewWork { brief: "Repeated dispatch".into(), workdir: root.display().to_string(), scene_id: "desktop-main".into(), attachments: Vec::new(), defer_callback: false }))
+            create(State(state.clone()), headers, Json(NewWork { stop_on_error: false, brief: "Repeated dispatch".into(), workdir: root.display().to_string(), scene_id: "desktop-main".into(), attachments: Vec::new(), defer_callback: false }))
         };
         let Json(replayed) = repeat(launch).await.unwrap();
         assert_eq!(replayed["task_id"], accepted["task_id"]);

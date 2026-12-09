@@ -78,6 +78,7 @@ pub struct SessionRecord {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TaskRecord {
+    pub stop_on_error: bool,
     pub task_id: String,
     pub parent_task_id: Option<String>,
     pub user_message: Option<String>,
