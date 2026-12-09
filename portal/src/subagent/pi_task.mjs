@@ -204,7 +204,7 @@ try {
       const body = await fitModelRequest(original, async (image, options) => {
         codec ??= await import(new URL('./utils/image-resize.js', cli));
         return codec.resizeImage(image, options);
-      });
+      }, resumeEvidence?.find(part => part.type === 'image'));
       const post = async requestBody => {
         const bytes = Buffer.byteLength(requestBody);
         if (requestBody !== original || bytes > MODEL_BODY_LIMIT) {

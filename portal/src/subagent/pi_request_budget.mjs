@@ -67,7 +67,7 @@ function compactRequestHistory(payload) {
   if (jsonBytes(compacted) < jsonBytes(messages)) payload.messages = compacted;
 }
 
-async function fitModelRequest(body, resizeImage) {
+async function fitModelRequest(body, resizeImage, resumeImage) {
   if (Buffer.byteLength(body) <= MODEL_TOOL_TEXT_LIMIT) return body;
   const payload = JSON.parse(body);
   const pagedReads = new Set(payload.messages.flatMap(message => (message.tool_calls || [])
@@ -93,7 +93,8 @@ async function fitModelRequest(body, resizeImage) {
       if (part.type !== 'image_url') continue;
       const url = part.image_url.url;
       const size = Buffer.byteLength(url);
-      if (part === observation && size <= 1024 * 1024 + 64) continue;
+      const verifiedResume = resumeImage && url === 'data:' + resumeImage.mimeType + ';base64,' + resumeImage.data;
+      if ((part === observation || verifiedResume) && size <= 1024 * 1024 + 64) continue;
       const maxBytes = Math.min(imageBytes, MODEL_IMAGE_LIMIT);
       if (size <= maxBytes) { imageBytes -= size; continue; }
       const match = /^data:(image\/[^;,]+);base64,/.exec(url);
