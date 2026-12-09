@@ -14,6 +14,9 @@ const cli = pathToFileURL(process.argv[1]);
 const piPromise = import(new URL('./index.js', cli));
 const imageTypes = { '.jpg': 'image/jpeg', '.png': 'image/png', '.gif': 'image/gif', '.webp': 'image/webp' };
 const webLookups = new Set(['web_search', 'web_read', 'web_read_page']);
+// A tool refused three times without succeeding in between stops the run, so a
+// confused model cannot loop while occasional corrected mistakes do not add up.
+const REJECTED_CALL_LIMIT = 3;
 const loadImages = paths => Promise.all((paths ?? []).map(async path => ({
   type: 'image', data: (await readFile(path)).toString('base64'), mimeType: imageTypes[extname(path)],
 })));
@@ -21,8 +24,8 @@ const loadImages = paths => Promise.all((paths ?? []).map(async path => ({
 try {
   const [line] = await once(input, 'line');
   const {
-    cwd: targetCwd, toolPort, toolToken, taskKey, portalApiKey, retry, stopOnError,
-    prompt, systemPrompt, provider, modelId, thinkingLevel, extension, sessionFile, imagePaths,
+    cwd: targetCwd, toolPort, toolToken, taskKey, portalApiKey, retry, stopOnError, guardedUi,
+    prompt, systemPrompt, provider, modelId, thinkingLevel, extension, sessionFile, imagePaths, resumeScreenshot,
   } = JSON.parse(line);
   if (targetCwd) process.chdir(targetCwd);
   if (toolPort) process.env.PORTAL_TOOL_PORT = String(toolPort);
@@ -42,7 +45,7 @@ try {
   }
   const modelRegistry = ModelRegistry.create(authStorage, join(agentDir, 'models.json'));
   const settingsManager = SettingsManager.create(cwd, agentDir);
-  const imageTools = settingsManager.getImageAutoResize() ? await import(new URL('./utils/image-resize.js', cli)) : undefined;
+  const imageTools = await import(new URL('./utils/image-resize.js', cli));
   const { default: portalTools, definitions } = await import(pathToFileURL(extension));
   const skillPaths = [];
   if (definitions.some(tool => tool.name === 'portal_file_read')) {
@@ -68,7 +71,11 @@ try {
   if (loomFlash) model = { ...model, compat: { ...model.compat, supportsDeveloperRole: false } };
   let requireNativeTool = false;
   let stopFailure;
-  const skippedCalls = stopOnError ? new Set() : undefined;
+  const resumeTools = resumeScreenshot ? new Map() : undefined;
+  let resumeEvidence, priorImages, lastCompleted;
+  let lastToolFailure, rejectedCommandBatch = false;
+  const rejectedCalls = new Map();
+  const skippedCalls = stopOnError || guardedUi ? new Set() : undefined;
   const containsToolImage = message => message.role === 'toolResult' && message.content.some(part => part.type === 'image');
   const printedProtocolTurns = new Set();
   function rememberPrintedProtocol(message) {
@@ -100,20 +107,30 @@ try {
       formatSkillsForPrompt(skills).replace('Use the read tool to load', 'Use portal_file_read to load'),
     noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true,
     extensionFactories: [pi => {
-      portalTools(pi, imageTools);
+      portalTools(pi, imageTools, (id, code) => { lastToolFailure = { id, code }; }, resumeTools, settingsManager.getImageAutoResize());
       pi.on('tool_call', event => {
         if (stopFailure) return { block: true, reason: 'Skipped because the task stopped at the first error.' };
+        if (rejectedCommandBatch) {
+          skippedCalls.add(event.toolCallId);
+          return { block: true, reason: 'Skipped before execution because an earlier operation in this batch did not run. Correct that call first, then reconsider this operation.' };
+        }
         if (session.getSteeringMessages().length) {
           skippedCalls?.add(event.toolCallId);
           return { block: true, reason: 'Skipped before execution because new user instructions are queued. Reconsider this operation with the updated request.' };
         }
       });
       pi.on('context', ({ messages }) => {
-        const latestImage = messages.findLast(containsToolImage)?.content.findLast(part => part.type === 'image');
-        if (!printedProtocolTurns.size && !latestImage) return;
+        const latestImage = messages.findLast(m => containsToolImage(m) && !priorImages?.has(m.toolCallId))?.content.findLast(part => part.type === 'image');
+        if (latestImage) resumeEvidence = undefined;
+        if (!printedProtocolTurns.size && !latestImage && !priorImages) return;
+        const resumeMessage = resumeEvidence && !latestImage ? messages.findLast(m => m.role === 'user') : undefined;
         return {
           messages: messages.flatMap(m => {
-            if (latestImage && containsToolImage(m)) {
+            if (m === resumeMessage) {
+              const content = typeof m.content === 'string' ? [{ type: 'text', text: m.content }] : m.content;
+              return [{ ...m, content: [...content, ...resumeEvidence] }];
+            }
+            if (containsToolImage(m)) {
               return [{ ...m, content: m.content.map(part => part.type === 'image' && part !== latestImage
                 ? { type: 'text', text: '[Earlier tool image omitted to fit the model request. The original remains in the session.]' }
                 : part) }];
@@ -165,9 +182,15 @@ try {
     else sessionManager.resetLeaf();
     leaf = sessionManager.getLeafEntry();
   }
-  // Only resume a prompt actually persisted by the failed run. A failed launch
-  // can leave the preceding successful task at the tip of this same session.
-  const resumeRetry = retry && sessionManager.getBranch().some(entry =>
+  // Keep the recovery boundary in the native session. Later turns can retain original
+  // user attachments while omitting tool pictures from before that observation.
+  if (resumeTools) sessionManager.appendCustomEntry('portal-window-resume');
+  const branch = sessionManager.getBranch();
+  const boundary = branch.findLastIndex(entry => entry.type === 'custom' && entry.customType === 'portal-window-resume');
+  if (boundary >= 0) priorImages = new Set(branch.slice(0, boundary)
+    .filter(entry => entry.type === 'message' && containsToolImage(entry.message)).map(entry => entry.message.toolCallId));
+  // A failed launch can leave a preceding successful task at the tip of this session.
+  const resumeRetry = retry && branch.some(entry =>
     entry.type === 'message' && entry.message.role === 'user' &&
     (typeof entry.message.content === 'string' ? entry.message.content : entry.message.content[0]?.text)?.startsWith(`# Task ${retry} (session `));
   // The same gateway routes short and long prompts to different request validators.
@@ -198,13 +221,16 @@ try {
     thinkingLevel: thinkingLevel === 'max' ? 'xhigh' : thinkingLevel ?? undefined, tools: [],
   });
   if (!session.model) throw new Error('No model is available for the subagent');
+  if (guardedUi && !session.model.input?.includes('image')) {
+    session.dispose();
+    throw new Error('当前执行模型不支持读取截图，无法确认目标窗口。请切换到支持图片输入的模型后再继续，可以吗？\nunconfirmed_foreground');
+  }
   await session.bindExtensions({ onError: ({ error }) => write({ type: 'extension_error', error }) });
 
-  if (stopOnError) {
+  if (stopOnError || guardedUi) {
     // The SDK snapshots the execution mode per run. Serialize strict tasks so a
     // sibling in the same model response cannot start before the failure receipt.
     session.agent.toolExecution = 'sequential';
-    let lastCompleted;
     const stop = reason => {
       if (stopFailure) return;
       stopFailure = 'Stopped on first error. Last completed tool: ' + (lastCompleted ?? 'none') +
@@ -218,11 +244,33 @@ try {
       if (event.type === 'message_end' && event.message.role === 'assistant' && event.message.stopReason === 'length') {
         for (const part of event.message.content) if (part.type === 'toolCall') skippedCalls.add(part.id);
       }
+      if (event.type === 'message_start' && event.message.role === 'assistant') rejectedCommandBatch = false;
       if (event.type !== 'tool_execution_end' || stopFailure || skippedCalls.delete(event.toolCallId)) return;
       if (event.isError) {
         const detail = event.result.content.find(part => part.type === 'text')?.text || 'Tool failed';
+        const guardedInput = guardedUi && ['portal_ui_input','portal_screenshot','portal_file_read','report_uncertain_window'].includes(event.toolName);
+        // Refused before any side effect: the model may correct the call, within a
+        // small budget. Later calls in the same batch may depend on it and are skipped.
+        const code = lastToolFailure?.id === event.toolCallId ? lastToolFailure.code : undefined;
+        if (['command_rejected', 'screenshot_required', 'input_rejected'].includes(code)) {
+          const rejected = (rejectedCalls.get(event.toolName) ?? 0) + 1;
+          rejectedCalls.set(event.toolName, rejected);
+          if (rejected < REJECTED_CALL_LIMIT) {
+            rejectedCommandBatch = true;
+            return;
+          }
+          stop(event.toolName + ': ' + detail.slice(0, detail.lastIndexOf('\n')) + `\n${event.toolName} 已连续 ${REJECTED_CALL_LIMIT} 次在执行前被拒绝，中间没有一次成功，为避免反复出错已停止。`);
+          return;
+        }
+        if (!stopOnError && !guardedInput && code !== 'unconfirmed_foreground') return;
+        if (guardedInput && code !== 'unconfirmed_foreground') {
+          stop(event.toolName + ': ' + detail + '。无法确认本次窗口操作，请确认目标窗口后再继续，可以吗？\nunconfirmed_foreground');
+          return;
+        }
         stop(event.toolName + ': ' + detail);
       } else {
+        if (event.toolName === 'portal_ui_input') resumeEvidence = undefined;
+        rejectedCalls.delete(event.toolName);
         lastCompleted = event.toolName + ' (' + event.toolCallId + ')';
       }
     });
@@ -232,7 +280,7 @@ try {
     globalThis.fetch = async (...args) => {
       if (stopFailure) throw new Error('Task stopped on first error');
       const response = await send(...args);
-      if (response.status === 413) stop('HTTP 413 Request Entity Too Large');
+      if (stopOnError && response.status === 413) stop('HTTP 413 Request Entity Too Large');
       return response;
     };
     // Pi normally requests another turn after a tool receipt, even on abort.
@@ -345,6 +393,33 @@ try {
     turn = Promise.withResolvers();
     await session.prompt(message, { images });
     await turn.promise;
+  }
+  if (resumeTools) {
+    // Recover through the same authenticated broker and image resizer as ordinary tool calls.
+    // Keep the fresh image in this run's request context only, outside the saved user history.
+    for (const name of ['portal_screenshot', 'portal_file_read']) {
+      const args = name === 'portal_screenshot' ? { region: 'full', path: resumeScreenshot } : { path: resumeScreenshot };
+      const id = 'resume_' + name;
+      write({ type: 'tool_execution_start', toolName: name, toolCallId: id, args });
+      try {
+        const tool = resumeTools.get(name);
+        if (!tool) throw Error('恢复窗口所需工具不可用：' + name);
+        const result = await tool.execute(id, args);
+        if (name === 'portal_file_read') {
+          if (!result.content.some(p => p.type === 'image') || !result.content.some(p => p.type === 'text' && /screenshot_id: [a-f0-9-]{36}/.test(p.text))) {
+            throw Error('无法验证本轮的新截图，请确认目标窗口。\nunconfirmed_foreground');
+          }
+          resumeEvidence = [{ type: 'text', text: 'Freshly verified target after the user resumed. Decide the next action from these pixels and this new screenshot_id.' }, ...result.content];
+        }
+        write({ type: 'tool_execution_end', toolName: name, toolCallId: id, isError: false, result: { content: result.content.filter(p => p.type === 'text') } });
+        lastCompleted = name + ' (' + id + ')';
+      } catch (error) {
+        write({ type: 'tool_execution_end', toolName: name, toolCallId: id, isError: true, result: { content: [{ type: 'text', text: error.message }] } });
+        const detail = error.message.endsWith('\nunconfirmed_foreground') ? error.message
+          : error.message + '。恢复窗口前未能取得新截图，请在处理上述问题后，在 Portal 事项中点“继续”按钮。\nunconfirmed_foreground';
+        throw Error('Stopped on first error. Last completed tool: ' + (lastCompleted ?? 'none') + '. Failure: ' + name + ': ' + detail);
+      }
+    }
   }
   await promptAndSettle(instruction, images);
   // The same task can first encounter a runaway web batch and later a

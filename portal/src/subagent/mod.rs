@@ -106,15 +106,22 @@ Supported providers: anthropic, openrouter, openai, gemini, groq, xai";
 /// because the sub-agent cannot ask questions: it must decide, state its
 /// assumptions, verify, and report.
 const SUB_CONTRACT: &str = "\
-You are the built-in subagent. You cannot ask questions. Work within the assigned workspace, \
+You are the built-in subagent. You cannot ask the user directly. Relay blocking questions through the parent Being. Work within the assigned workspace, \
 use workspace-relative paths, and state any assumption that changes the result. \
 Follow the requested deliverable, format and latest user instructions. Start with the inputs in the request. \
 Read referenced files. Explore other files only for a specific missing dependency. For independent work, \
 compute from the inputs or verify against primary evidence without consulting prior deliverables. \
 If a required input is missing, identify it and which part is blocked. \
+When the user requires UI-only interaction, identify controls from the visible UI. Do not inspect application \
+source or installation files to infer a control. Before clicking or typing, verify the foreground target application, \
+its unobscured window at the input location, and the intended control from current visible evidence. If you cannot \
+confirm the target (for example Arco rather than Portal Desktop or a terminal), immediately end this run with the last \
+verified state and a specific question asking the Being to have the user show and confirm the target. Do not click, \
+type, switch windows or try another route to resolve that uncertainty. If the task requires stopping on uncertainty and a control \
+cannot be identified, report the last verified UI state and stop. \
 Use the available tools for the next outstanding question or action. Batch independent reads \
 in one turn and wait for dependencies before acting. Reuse confirmed results. After a failure, \
-inspect the error and correct its cause before retrying. Check the outcome of an ambiguous write \
+follow any instruction to stop and report. When retries are allowed, inspect the error and correct its cause first. Check the outcome of an ambiguous write \
 or command before repeating it. Verify the claims and behavior that matter to the request. \
 A successful save confirms the file was written. When the requested work and checks are complete, \
 deliver immediately. For a free-form handoff, use a `## Result` section with the answer, any \
@@ -339,8 +346,13 @@ pub struct SessionState {
 }
 
 /// What `spawn` hands back to the being.
+#[derive(Debug, Clone, Copy, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UiTarget { Arco, None, #[serde(skip)] DesktopContinue, #[serde(skip)] WorkRetry { resume: bool } }
+
 #[derive(Debug, Clone)]
 pub struct SpawnRequest {
+    pub ui_target: Option<UiTarget>,
     pub stop_on_error: bool,
     pub brief: String,
     pub session: String,
@@ -1175,11 +1187,11 @@ impl SubagentManager {
         self.spawn_run(req, continuation, images, defer_callback, false, false, None).await
     }
 
-    pub(crate) async fn continue_task_with_images(self: &Arc<Self>, id: &str, message: &str, images: Vec<work::WorkImage>) -> Result<Value> {
-        self.continue_or_retry_task(id, message, images, None).await
+    pub(crate) async fn continue_task_with_images(self: &Arc<Self>, id: &str, message: &str, images: Vec<work::WorkImage>, ui_target: Option<UiTarget>) -> Result<Value> {
+        self.continue_or_retry_task(id, message, images, None, ui_target).await
     }
 
-    pub(crate) async fn continue_or_retry_task(self: &Arc<Self>, id: &str, message: &str, images: Vec<work::WorkImage>, original_brief: Option<&str>) -> Result<Value> {
+    pub(crate) async fn continue_or_retry_task(self: &Arc<Self>, id: &str, message: &str, images: Vec<work::WorkImage>, original_brief: Option<&str>, ui_target: Option<UiTarget>) -> Result<Value> {
         let retry = original_brief.is_some();
         if !retry { anyhow::ensure!(!message.trim().is_empty() && message.len() <= 16_000, "请输入 1–16000 字节的消息"); }
         let parent = self.ledger.lock().await.task(id).context("任务不存在或已过期")?.clone();
@@ -1189,7 +1201,7 @@ impl SubagentManager {
             && ((retry && parent.native_session) || self.builtin_session_path(&parent.session, Path::new(&parent.workdir), parent.scene_id.as_deref()).is_some_and(|file| file.is_file()))
         {
             let receipt = self.spawn_run(SpawnRequest {
-                stop_on_error: parent.stop_on_error,
+                ui_target, stop_on_error: parent.stop_on_error,
                 brief: message.to_owned(), session: parent.session.clone(), workdir: Some(parent.workdir.clone()),
                 scene_id: parent.scene_id.clone(), budget: self.default_budget(), model: None, thinking: None,
             }, Some((&parent, message)), images, false, true, retry, None).await?;
@@ -1198,13 +1210,13 @@ impl SubagentManager {
         if let Some(brief) = original_brief {
             // The saved brief already contains any history needed by the stateless runner.
             let receipt = self.spawn_work(SpawnRequest {
-                stop_on_error: parent.stop_on_error,
+                ui_target, stop_on_error: parent.stop_on_error,
                 brief: brief.to_owned(), session: parent.session.clone(), workdir: Some(parent.workdir.clone()),
                 scene_id: parent.scene_id.clone(), budget: self.default_budget(), model: None, thinking: None,
             }, Some((&parent, message)), images, false).await?;
             return Ok(receipt.to_json());
         }
-        self.continue_work_with_images(id, message, images).await
+        self.continue_work_with_images(id, message, images, ui_target).await
     }
 
     async fn spawn_run(self: &Arc<Self>, mut req: SpawnRequest, continuation: Option<(&TaskRecord, &str)>, images: Vec<work::WorkImage>, defer_callback: bool, resume_native: bool, retry_run: bool, launch: Option<(String, String)>) -> Result<SpawnReceipt> {
@@ -1251,6 +1263,13 @@ impl SubagentManager {
         // Older dispatchers only pass the task brief. Recognize explicit stop directives
         // in the current request, without scanning prior task results on a continuation.
         let instruction = continuation.map_or(brief.as_str(), |(_, message)| message);
+        let prior_ui = continuation.is_some_and(|(parent, _)| parent.arco_ui_task.unwrap_or_else(|| arco_ui_round(&parent.brief_head, false)));
+        let arco_ui_task = cfg!(windows) && match req.ui_target {
+            Some(UiTarget::Arco | UiTarget::WorkRetry { .. }) => true,
+            Some(UiTarget::None) => false,
+            None | Some(UiTarget::DesktopContinue) => arco_ui_round(instruction, prior_ui),
+        };
+        anyhow::ensure!(!arco_ui_task || builtin, "确认 Arco 窗口并在不确定时停问需要内置桌面子代理。请使用内置执行器，可以吗？");
         req.stop_on_error |= requests_stop_on_error(instruction);
         anyhow::ensure!(!req.stop_on_error || builtin, "Stopping on the first tool failure requires the built-in desktop subagent");
         if builtin && req.session == DEFAULT_SESSION_KEY && continuation.is_none() {
@@ -1356,12 +1375,26 @@ impl SubagentManager {
             if defer_callback {
                 ledger.set_callback_state(&task.task_id, LedgerCallbackState::Suppressed);
             }
+            #[cfg(windows)]
+            let prior_window = continuation.is_some_and(|(parent, _)| parent.has_window_history(&ledger));
             let record = ledger.tasks.last_mut().expect("task was just inserted");
             record.stop_on_error = req.stop_on_error;
+            record.arco_ui_task = Some(arco_ui_task);
             record.native_session = task.builtin_session_file.is_some();
             record.launch = launch.map(|(request_id, fingerprint)| RecordedLaunch { request_id, fingerprint, receipt: receipt.to_json() });
             let keyed = record.launch.is_some();
             if let Some((parent, message)) = continuation {
+                #[cfg(windows)]
+                {
+                    record.arco_window = parent.arco_window;
+                    record.has_window_history = Some(arco_ui_task || prior_window);
+                    if arco_ui_task && (prior_window || matches!(req.ui_target, Some(UiTarget::WorkRetry { .. }))) {
+                        // Desktop Retry and an explicit desktop continuation may hand the recorded
+                        // window back. Other callers can only observe the foreground window.
+                        let resume = matches!(req.ui_target, Some(UiTarget::DesktopContinue | UiTarget::WorkRetry { resume: true }));
+                        record.window_continuation = Some(if resume { ledger::WindowContinuation::Resume } else { ledger::WindowContinuation::Observe });
+                    }
+                }
                 record.parent_task_id = Some(parent.task_id.clone());
                 record.user_message = Some(message.to_string());
                 record.brief_head = parent.brief_head.clone();
@@ -1814,17 +1847,25 @@ impl SubagentManager {
             task: task.clone(), input, session_file: task.builtin_session_file.clone(), retry: task.retry_run.clone(),
         });
         let uses_task_bridge = self.uses_task_bridge();
+        let guarded_start = self.ledger.lock().await.task(&task_id)
+            .filter(|row| row.arco_ui_task == Some(true)).map(|row| row.created_ms);
+        #[cfg(windows)]
+        let manager = self.clone();
+        #[cfg(windows)]
+        let recovery = self.ledger.lock().await.task(&task_id)
+            .and_then(|row| row.window_continuation.map(|mode| (mode, row.arco_window)));
         let starting_task = task.clone();
         let mut handle = tokio::spawn(async move {
             anyhow::ensure!(!starting_task.is_cancelled(), "The subagent was cancelled before startup");
             if !uses_task_bridge {
                 return daemon.run_stdio_task_with_bridge(spec, None, &image_paths, None).await;
             }
-            let bridge = tokio::select! {
+            #[allow(unused_mut)]
+            let mut bridge = tokio::select! {
                 biased;
                 _ = starting_task.wait_for_stop() => anyhow::bail!("The subagent was cancelled before startup"),
                 bridge = tool_bridge::ToolBridge::start(
-                    config, handler, scene, task_id, daemon.agent_dir().join("portal-tools"), research_id,
+                    config, handler, scene, task_id, daemon.agent_dir().join("portal-tools"), research_id, guarded_start,
                 ) => bridge?,
             };
             anyhow::ensure!(!starting_task.is_cancelled(), "The subagent was cancelled before startup");
@@ -1833,7 +1874,19 @@ impl SubagentManager {
                 system_prompt.push_str("\n\n");
                 system_prompt.push_str(prompt);
             }
-            daemon.run_stdio_task_with_bridge(spec, Some(&bridge), &image_paths, builtin).await
+            #[cfg(windows)]
+            if let Some((mode, previous)) = recovery {
+                let target = previous.context("没有记录可核实的原 Arco 窗口：上一轮从未确认过目标窗口，所以“继续”无法恢复。请让 Being 在原事项上重新开一轮测试（不要继续上一轮），新一轮会重新确认窗口。\nmissing_window_identity")?;
+                bridge.bind_window(target, mode)?;
+            }
+            let result = daemon.run_stdio_task_with_bridge(spec, Some(&bridge), &image_paths, builtin).await;
+            #[cfg(windows)]
+            if let Some(target) = bridge.confirmed_window() {
+                if let Some(row) = manager.ledger.lock().await.tasks.iter_mut().find(|row| row.task_id == starting_task.task_id) {
+                    row.arco_window = Some(target);
+                }
+            }
+            result
         });
 
         // There is no socket to abort over: cancelling a stdio task means
@@ -2331,6 +2384,10 @@ impl SubagentManager {
             head(&task.brief, 120), status.as_str(), turns, usage.total);
         let lookup = format!("portal_subagent_log task_id={} stream=result", task.task_id);
         summary.push_str(&crate::heart_callback::sbs_handoff(task.scene_id.as_deref(), &lookup));
+        let needs_window_confirmation = outcome.error.as_deref().is_some_and(|e| e.ends_with("\nunconfirmed_foreground") || e.ends_with("\nmissing_window_identity"));
+        if status == TaskStatus::Failed && (task.stop_on_error || needs_window_confirmation) {
+            summary.push_str("\nReport this failure and wait for new user instructions before retrying, continuing or dispatching another run.");
+        }
         let preview = outcome.error.as_deref().unwrap_or(full);
         if !preview.is_empty() { summary.push_str(&format!("\nResult: {}", clamp_str_tail(preview, 1024))); }
 
@@ -3113,6 +3170,18 @@ async fn classify(task: &Arc<TaskState>, outcome: &TaskOutcome, value: &Value) -
     TaskStatus::Done
 }
 
+fn arco_ui_round(brief: &str, prior_ui: bool) -> bool {
+    static ARCO: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?i-u:\barco\b)").expect("valid application name"));
+    let current = current_instruction(brief).to_ascii_lowercase();
+    let first_clause = current.trim().split(['。', '，', ',', '.', '\n']).next().unwrap_or("").trim();
+    if matches!(first_clause.trim_start_matches("请"), "只整理报告" | "仅整理报告" | "不要操作界面" | "不再操作界面" | "report only") {
+        return false;
+    }
+    prior_ui || ARCO.is_match(&current) && ["窗口", "点击", "桌面应用测试", "仅通过应用界面", "只通过本地应用界面", "仅ui操作", "新建画布", "重新打开该画布", "ui-only", "click", "foreground window"]
+        .iter().any(|marker| current.contains(marker))
+}
+
 fn requests_stop_on_error(brief: &str) -> bool {
     static DIRECTIVE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(concat!(
@@ -3124,9 +3193,13 @@ fn requests_stop_on_error(brief: &str) -> bool {
             r")(?:$|[。！？.!?；;，,\s])",
         )).expect("valid stop-on-error directive")
     });
+    DIRECTIVE.is_match(current_instruction(brief))
+}
+
+fn current_instruction(brief: &str) -> &str {
     let end = ["\n本任务的历史记录（供本轮参考）\n", "\n以下原始任务和触发记录仅作背景。请按本轮指令执行。\n"]
         .iter().filter_map(|heading| brief.find(heading)).min().unwrap_or(brief.len());
-    DIRECTIVE.is_match(&brief[..end])
+    &brief[..end]
 }
 
 /// The prompt a task becomes inside its session (PRD §7.1).
@@ -3250,8 +3323,11 @@ exit /b 0
             config.subagent.model.api_key = Some("test-key".into());
             config.prepare_workspace().unwrap();
             let manager = SubagentManager::new(&config, HeartCallback::new());
-            let mut request = SpawnRequest { stop_on_error: false, brief: "Check launch policy".into(), session: "policy-test".into(),
+            let mut request = SpawnRequest { ui_target: None, stop_on_error: false, brief: "Check launch policy".into(), session: "policy-test".into(),
                 workdir: None, budget: manager.default_budget(), model: None, thinking: None, scene_id: None };
+            let mut guarded = request.clone();
+            guarded.ui_target = Some(UiTarget::Arco);
+            assert!(manager.spawn(guarded).await.unwrap_err().to_string().contains("需要内置桌面子代理"));
             // Stock RPC waits for input without sending daemon_hello. Full access
             // must detect that before sending any daemon command; restricted
             // modes already select the broker-backed per-task transport.
@@ -3320,6 +3396,20 @@ exit /b 0
     }
 
     #[test]
+    fn arco_window_guard_recognizes_the_assigned_ui_task() {
+        let is_arco_ui_task = |brief: &str| arco_ui_round(brief, false);
+        assert!(is_arco_ui_task("请在 Arco 窗口点击保存，如果不能确认是 Arco 就停下来问我"));
+        assert!(arco_ui_round("继续刚才的操作", true));
+        assert!(!arco_ui_round("只整理报告", true));
+        assert!(arco_ui_round("不要只整理报告，请继续在 Arco 窗口点击保存", true));
+        assert!(is_arco_ui_task("你是本机正在运行的 D5 Arco 桌面应用测试人员。"));
+        assert!(is_arco_ui_task("在Arco中完成验证。仅通过应用界面操作。"));
+        assert!(!is_arco_ui_task("Review Arco Rust source code"));
+        assert!(!is_arco_ui_task("Marco 桌面应用测试"));
+        assert!(!is_arco_ui_task("整理报告\n本任务的历史记录（供本轮参考）\nD5 Arco 桌面应用测试"));
+    }
+
+    #[test]
     fn explicit_stop_directives_in_task_briefs() {
         for brief in ["首次工具失败或 413 就停止并回报", "读取文件，遇到错误立即停止并报告", "遇413或执行错误立即停止，不重试。",
                       "首次工具调用失败时，请立即停止执行。", "Read it. Stop on the first tool failure.",
@@ -3370,6 +3460,7 @@ exit /b 0
         let ws = temp_workspace("guidance");
         let m = unconfigured_manager(&ws);
         let req = SpawnRequest {
+            ui_target: None,
             stop_on_error: false,
             brief: "do the thing".to_string(),
             session: "s".to_string(),
@@ -3514,6 +3605,7 @@ exit /b 0
         assert_eq!(live.provider.as_deref(), Some("anthropic"));
         assert_eq!(live.api_key.as_deref(), Some("sk-ant-api03-configure-test-key"));
         let choice = m.model_choice(&SpawnRequest {
+            ui_target: None,
             stop_on_error: false,
             brief: String::new(),
             session: String::new(),
@@ -3567,7 +3659,7 @@ exit /b 0
         m.reload_inherited_model().await.unwrap();
         assert_eq!(m.model_config(), next);
         assert_eq!(m.daemon().config().api_key.as_deref(), Some("fixture-key"));
-        let choice = m.model_choice(&SpawnRequest { stop_on_error: false, brief: "test".into(), session: "test".into(),
+        let choice = m.model_choice(&SpawnRequest { ui_target: None, stop_on_error: false, brief: "test".into(), session: "test".into(),
             workdir: None, budget: m.default_budget(), model: Some("ignored".into()), thinking: Some("off".into()), scene_id: None });
         assert_eq!(choice.model.as_deref(), Some("second"));
         assert_eq!(choice.thinking.as_deref(), Some("off"));
@@ -3767,6 +3859,7 @@ exit /b 0
         let m = manager_for(&ws, |c| c.command = Some(test_shell_command()));
 
         let base = SpawnRequest {
+            ui_target: None,
             stop_on_error: false,
             brief: "   ".to_string(),
             session: DEFAULT_SESSION_KEY.to_string(),
@@ -3908,7 +4001,7 @@ exit /b 0
                 m.reconcile().await;
                 None
             } else {
-                let req = SpawnRequest { stop_on_error: false, brief: "Report result".into(), session: "scene".into(), workdir: None,
+                let req = SpawnRequest { ui_target: None, stop_on_error: false, brief: "Report result".into(), session: "scene".into(), workdir: None,
                     budget: m.default_budget(), model: None, thinking: None, scene_id: None};
                 let task = m.register_task("sub_result".into(), "scene", &req.brief, &ws, &req, false, None, None, None).await;
                 let session = Arc::new(SessionState {
@@ -4478,6 +4571,7 @@ mod flow_tests {
     impl Harness {
         fn request(&self, brief: &str) -> SpawnRequest {
             SpawnRequest {
+                ui_target: None,
                 stop_on_error: false,
                 brief: brief.to_string(),
                 session: "scene-42".to_string(),
@@ -5162,6 +5256,7 @@ mod flow_tests {
         let manager = SubagentManager::new(&config, callback);
 
         let request = |session: &str| SpawnRequest {
+            ui_target: None,
             stop_on_error: false,
             brief: "work".to_string(),
             session: session.to_string(),
@@ -5278,6 +5373,7 @@ JSON
     impl StdioHarness {
         fn request(&self, brief: &str) -> SpawnRequest {
             SpawnRequest {
+                ui_target: None,
                 stop_on_error: false,
                 brief: brief.to_string(),
                 session: "scene-42".to_string(),
@@ -5402,7 +5498,7 @@ JSON
         let state = h.manager.config.resolved_state_dir();
         std::fs::create_dir_all(&state).unwrap();
         activity::append(&state.join(format!("task-{id}.jsonl")), json!({"kind":"started","input":brief}));
-        let retry = h.manager.retry_work(id).await.unwrap();
+        let retry = h.manager.retry_work(id, false).await.unwrap();
         let child = retry["task_id"].as_str().unwrap();
         let activity = std::fs::read_to_string(state.join(format!("task-{child}.jsonl"))).unwrap();
         let started: Value = serde_json::from_str(activity.lines().next().unwrap()).unwrap();

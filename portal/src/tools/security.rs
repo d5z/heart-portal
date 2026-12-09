@@ -22,6 +22,10 @@ pub fn plan(config: &PortalConfig, name: &str, args: &Value) -> Result<Plan> {
     let mode = config.security.permission_mode;
     let mut plan = Plan { decision: decide(mode, name), file: None, host_command: false,
         isolation: "host-tool", reason: "External tool or host operation" };
+    if name == "portal_archive_deliverables" {
+        plan.reason = "Copy the selected workspace evidence and any existing manifest into this run's delivery folder";
+        return Ok(plan);
+    }
     if mode == PermissionMode::FullAccess { return Ok(plan); }
     if matches!(name, "portal_file_read" | "portal_file_write" | "portal_file_edit" | "portal_file_list" | "portal_search" | "portal_file_copy") {
         if name == "portal_file_copy" && mode == PermissionMode::ReadOnly { return Ok(plan); }
@@ -36,7 +40,7 @@ pub fn plan(config: &PortalConfig, name: &str, args: &Value) -> Result<Plan> {
             anyhow::ensure!(!matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..) | Prefix::DeviceNS(..)),
                 "Network/device paths require full access; they cannot be inspected before approval");
         }
-        let target = super::file::approval_target(config, path, name == "portal_file_write")?;
+        let target = super::file::approval_target(config, path, matches!(name, "portal_file_read" | "portal_file_write"))?;
         if mode == PermissionMode::ReadOnly && !target.starts_with(super::file::canonical_workspace_root(config)?) {
             plan.decision = Decision::Deny;
             return Ok(plan);
@@ -132,6 +136,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn supervised_delivery_approves_long_report_and_preserves_its_bytes() {
+        let root = std::env::temp_dir().join(format!("portal-approval-{}", uuid::Uuid::new_v4()));
+        let mut config = PortalConfig::default();
+        config.security.workspace_root = root.clone();
+        config.security.permission_mode = PermissionMode::Supervised;
+        config.prepare_workspace().unwrap();
+        let approver = Arc::new(Approver { requests: Mutex::new(vec![]), allow:true });
+        let mut host = ToolHost::new(&config).with_client_handler(approver.clone());
+        host.delivery_run = Some(("sub_long_report".into(), 1000));
+        let report = "x".repeat(20_000);
+        let result = host.call_with_scene("portal_archive_deliverables", json!({"report":report,"files":[]}), Some("test-scene")).await.unwrap();
+        assert!(result["content"][0]["text"].as_str().unwrap().contains("manifest_sha256:"));
+        let requests = approver.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].len() < 16000);
+        assert!(std::fs::read_to_string(root.join("work-deliveries/sub_long_report/report.md")).unwrap().contains(&report));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn missing_or_rejected_approval_never_executes_even_with_forged_fields() {
         let mut config = PortalConfig::default();
         config.security.permission_mode = PermissionMode::Supervised;
@@ -185,6 +209,13 @@ mod tests {
         let mut config = PortalConfig::default();
         config.security.workspace_root = root.clone();
         config.prepare_workspace().unwrap();
+        for mode in [PermissionMode::ReadOnly, PermissionMode::Supervised] {
+            config.security.permission_mode = mode;
+            let host = ToolHost::new(&config);
+            assert_eq!(host.call("portal_file_read", json!({"path":"missing/notes.txt"})).await.unwrap()["exists"], false);
+            assert!(host.call("portal_file_read", json!({"path":"."})).await.is_err());
+            assert!(host.call("portal_file_read", json!({"path":".env"})).await.is_err());
+        }
         config.security.permission_mode = PermissionMode::ReadOnly;
         let args = json!({"path":"notes.txt", "content":"hello"});
         assert!(ToolHost::new(&config).call("portal_file_write", args.clone()).await.is_err());

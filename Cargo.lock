@@ -525,6 +525,7 @@ dependencies = [
  "clap",
  "futures-util",
  "hostname",
+ "httpdate",
  "libc",
  "open",
  "rand 0.9.5",
