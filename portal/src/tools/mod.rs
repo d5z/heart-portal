@@ -642,9 +642,21 @@ impl ToolHost {
         if self.subagent.is_available() {
             // Connected desktop chats hand off to SBS. Keep the wait RPC callable
             // for existing synchronous clients without offering it to the chat model.
-            let callback_chat = self.client_handler.is_desktop() && self.callback.config().is_some();
-            tools.extend(subagent::list_tools().into_iter().filter(|tool|
-                !callback_chat || tool.name != "portal_subagent_wait"));
+            let desktop = self.client_handler.is_desktop();
+            let callback_chat = desktop && self.callback.config().is_some();
+            for mut tool in subagent::list_tools() {
+                if callback_chat && tool.name == "portal_subagent_wait" {
+                    continue;
+                }
+                if desktop && tool.name == "portal_subagent_spawn" {
+                    tool.description.push_str(" For a third-party connector operation, discover and call the authorized tool in the Being's own catalog. The built-in desktop child has no third-party connector tools. If the tool is missing, report the unavailable operation.");
+                    tool.input_schema["properties"]["required_connector_tool"] = serde_json::json!({
+                        "type": "string", "minLength": 1,
+                        "description": "When the delegated step itself requires a third-party connector, declare its required tool or operation here. Omit for local processing of data already retrieved by the Being."
+                    });
+                }
+                tools.push(tool);
+            }
         } else if self.subagent.setup_offered() {
             tools.push(subagent::setup_tool());
         }
@@ -832,6 +844,13 @@ impl ToolHost {
             "portal_oauth_authorize" => oauth::authorize(arguments).await,
             name if subagent::is_subagent_tool(name) => {
                 if name == "portal_subagent_spawn" {
+                    if self.client_handler.is_desktop() && arguments.get("required_connector_tool").is_some() {
+                        let reason = match arguments["required_connector_tool"].as_str().map(str::trim) {
+                            Some(tool) if !tool.is_empty() => format!("任务未派发：内置子代理没有第三方连接器工具「{tool}」。请由 Being 在自己的工具目录中查找并调用；缺少时向用户报告该操作不可用。"),
+                            _ => "required_connector_tool 必须是所需连接器工具或操作的非空名称。".to_string(),
+                        };
+                        return Ok(serde_json::json!({"isError":true,"content":[{"type":"text","text":reason}]}));
+                    }
                     if let (Some(scene), Some(fields)) = (scene_id, arguments.as_object_mut()) {
                         fields.entry("scene_id").or_insert_with(|| Value::String(scene.to_owned()));
                     } else if self.client_handler.is_desktop() && !arguments.get("scene_id").is_some_and(|id|
@@ -1247,6 +1266,30 @@ mod tests {
             assert!(names.contains(&expected.to_string()), "missing {expected} in {names:?}");
         }
         let _ = std::fs::remove_dir_all(ws);
+    }
+
+    #[tokio::test]
+    async fn desktop_rejects_declared_connector_dependencies_before_launch() {
+        let ws = temp_workspace("connector-dispatch");
+        let mut config = config_with_subagent(&ws, Some(test_shell_command()));
+        config.security.permission_mode = crate::config::PermissionMode::FullAccess;
+        let host = ToolHost::new(&config).with_client_handler(Arc::new(client::DesktopClientHandler {
+            file: ws.join("client.json"), endpoint: "fixture".into(), policy_key: None,
+        }));
+        let spawn = host.list_builtin_tools().into_iter().find(|t| t.name == "portal_subagent_spawn").unwrap();
+        assert_eq!(spawn.input_schema["properties"]["required_connector_tool"]["type"], "string");
+        for operation in ["documents.read", "calendar.list_events"] {
+            let result = host.call_with_scene("portal_subagent_spawn", serde_json::json!({
+                "brief": "Read the requested item", "required_connector_tool": operation
+            }), Some("fixture")).await.unwrap();
+            assert_eq!(result["isError"], true);
+            let message = result["content"][0]["text"].as_str().unwrap();
+            assert!(message.contains("任务未派发") && message.contains(operation), "{message}");
+        }
+        // A local-only step still reaches the normal spawn validation.
+        let local = host.call_with_scene("portal_subagent_spawn", serde_json::json!({}), Some("fixture")).await.unwrap();
+        assert_eq!(local["content"][0]["text"], "Missing 'brief'");
+        std::fs::remove_dir_all(ws).unwrap();
     }
 
     #[test]

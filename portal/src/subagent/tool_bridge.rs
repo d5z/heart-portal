@@ -114,6 +114,9 @@ impl ToolBridge {
             definitions.retain(|tool| tool.name != "portal_web_fetch");
         }
         let mut guidance = Vec::new();
+        if home_only {
+            guidance.push("If the task requires a third-party connector, report the missing connector operation to the Being immediately. Do not substitute public web tools, shell commands, credential or port discovery, or desktop automation for that connector. You may process inputs the Being has already retrieved.");
+        }
         for tool in &web.tools {
             match tool.name.as_str() {
                 "web_search" => guidance.push("For searches, prefer web_search: call it first when asked to find a source and no URL was supplied. For a focused lookup start with limit 3; broaden when the task needs more coverage. Use a returned URL for the next read. Use an authoritative overview for established facts, then verify the specific disputed claims against primary sources. Distinguish search highlights from pages actually read."),
@@ -339,6 +342,7 @@ mod tests {
         assert!(!extension_source.contains(r#""name":"portal_web_fetch""#));
         assert!(request(&bridge, &bridge.token, "portal_web_fetch", json!({"url":"https://example.com"})).await.is_none());
         let guidance = bridge.web_prompt.as_deref().unwrap();
+        assert!(guidance.contains("report the missing connector operation to the Being"));
         assert!(guidance.contains("prefer web_search"));
         assert!(guidance.contains("prefer web_read"));
         let args = json!({"query":"Rust docs"});
