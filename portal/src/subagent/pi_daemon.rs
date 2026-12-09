@@ -733,7 +733,8 @@ impl PiDaemon {
             drop(standby);
             let start = json!({
                 "cwd": task.workdir,
-                "toolPort": bridge.port,
+                "toolPort": bridge.port, "guardedUi": bridge.arco_ui_task,
+                "resumeScreenshot": bridge.resume_window.then(|| format!(".screenshots/resume-{}.png", builtin.task.task_id)),
                 "toolToken": bridge.token,
                 "taskKey": task.api_key,
                 "portalApiKey": task.api_key.as_deref().or(self.config.api_key.as_deref()).unwrap_or("portal-keyless"),

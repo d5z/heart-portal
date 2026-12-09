@@ -67,11 +67,16 @@ function compactRequestHistory(payload) {
   if (jsonBytes(compacted) < jsonBytes(messages)) payload.messages = compacted;
 }
 
-async function fitModelRequest(body, resizeImage) {
+async function fitModelRequest(body, resizeImage, resumeImage) {
   if (Buffer.byteLength(body) <= MODEL_TOOL_TEXT_LIMIT) return body;
   const payload = JSON.parse(body);
   const pagedReads = new Set(payload.messages.flatMap(message => (message.tool_calls || [])
     .filter(call => ['web_read', 'web_read_page'].includes(call.function.name)).map(call => call.id)));
+  // The bridge already sized the latest tool observation and reported its coordinate scale.
+  // Keep that observation intact; older images and user attachments share the ordinary budget.
+  const observation = payload.messages.findLast(message =>
+    message.role === 'user' && message.content?.[0]?.text === TOOL_IMAGE_LABEL &&
+    message.content.some(part => part.type === 'image_url'))?.content.findLast(part => part.type === 'image_url');
   let imageBytes = MODEL_IMAGE_TOTAL, changed = false;
   for (const message of [...payload.messages].reverse()) {
     // Preserve structured web pages and their continuation cursor under the
@@ -88,6 +93,8 @@ async function fitModelRequest(body, resizeImage) {
       if (part.type !== 'image_url') continue;
       const url = part.image_url.url;
       const size = Buffer.byteLength(url);
+      const verifiedResume = resumeImage && url === 'data:' + resumeImage.mimeType + ';base64,' + resumeImage.data;
+      if ((part === observation || verifiedResume) && size <= 1024 * 1024 + 64) continue;
       const maxBytes = Math.min(imageBytes, MODEL_IMAGE_LIMIT);
       if (size <= maxBytes) { imageBytes -= size; continue; }
       const match = /^data:(image\/[^;,]+);base64,/.exec(url);

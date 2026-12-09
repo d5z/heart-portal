@@ -349,9 +349,9 @@ that shell and pass only the script. `Path outside workspace` remains a boundary
 rejection, not a reason to create a different workspace or retry via shell commands.
 
 Command output supports `output_encoding: "auto" | "utf8" | "oem"` (`oem`
-is Windows-only). The default uses UTF-8 for PowerShell and macOS/Linux. For
-Windows cmd, `auto` prefers UTF-8 and otherwise uses the system OEM code page,
-independently for each stdout/stderr line. Non-ASCII output without a newline
+is Windows-only). The default uses UTF-8 for PowerShell stdout and macOS/Linux.
+PowerShell stderr (including parse errors) and Windows cmd pipes use UTF-8
+when valid and otherwise use the system OEM code page per line. Non-ASCII output without a newline
 may wait until EOF or a 64KiB buffer limit; at the limit, the decoder locks its
 choice until the next newline. Use an explicit encoding for interactive output
 or ambiguous legacy bytes; mixed encodings within one line cannot be reliably

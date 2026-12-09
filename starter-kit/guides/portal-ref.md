@@ -73,6 +73,12 @@ preserve partial output and return `failure_code` and `next_action`. Inspect and
 fix the cause before retrying. Use background mode for slow sandbox work;
 approved host commands must stay in the foreground with an appropriate timeout.
 
+The sandbox cannot read the folders above the workspace, so sandboxed PowerShell
+runs on a `Workspace:` drive mapped to the working directory. Cmdlets accept these
+paths, but .NET methods such as `[IO.File]` or `[Drawing.Image]::FromFile` do not:
+pass them relative paths or real paths from `Convert-Path`, `$PWD.ProviderPath` or
+`(Resolve-Path x).ProviderPath`.
+
 ## Shell commands on Windows
 
 `portal_exec` uses `cmd.exe`, for both foreground and background commands. Quote
@@ -103,7 +109,9 @@ console/pipe text encoding to UTF-8, and defaults `Get-Content`, `Set-Content`,
 precedence. Each PowerShell session starts with `$ProgressPreference = 'SilentlyContinue'`
 to suppress module-loading progress that would otherwise appear as CLIXML on stderr.
 Warnings and errors remain available; `portal_exec` uses the process exit status,
-not the presence of stderr, to set `isError`. This option does not change system
+not the presence of stderr, to set `isError`. Foreground results decode PowerShell's
+CLIXML error stream into console text, drop Write-Error's echo of Portal's setup, and
+report line and column positions in the caller's own script. This option does not change system
 settings or execution policy.
 Windows PowerShell may add a UTF-8 BOM when writing files; use `portal_file_write`
 for exact UTF-8 contents. Binary/non-UTF-8 programs still require their own encoding
@@ -111,14 +119,27 @@ options. A nested `powershell -Command ...` inside the default cmd shell is reje
 with `PowerShell commands require shell='powershell'; pass the script directly`.
 Use that shell value and send only the PowerShell script as `command`; Portal does
 not rewrite nested commands because their quoting and code-page behavior is ambiguous.
+Syntax the selected shell cannot run is also rejected before spawn, outside quotes
+and here-string bodies: in cmd, `;` followed by whitespace, `<<`, `/dev/null`,
+PowerShell here-strings and Verb-Noun cmdlets; in Windows PowerShell 5.1, `<<`,
+`&&`/`||`, `/dev/null` and `dir /x` switches. These results have
+`failure_code: "command_rejected"`; nothing ran, so a stop-on-error subagent task
+continues and the command can be rewritten; it stops only when the same tool is
+refused three times without succeeding in between. With an empty stderr, a few exit codes
+are answers rather than failures: `findstr`/`find` 1 (no match), `fc` 1 (files
+differ) and `robocopy` 1–7 on Windows; `grep`/`rg` 1 and `diff`/`cmp` 1 elsewhere.
+`portal_file_read` of a missing path returns `File does not exist: <path>` with
+`exists: false` instead of an error. In a window UI task, foreground `portal_exec`
+commands always run in the offline AppContainer sandbox, where Windows UIPI blocks
+window messages and injected input; escalation and background runs are refused.
 
 Encoding is normalized at the boundary that owns each child pipe. Portal owns and
 decodes pipes created by `portal_exec`/`portal_process`. A kit that starts another
 process owns that internal pipe and must decode it before emitting valid UTF-8 MCP
 JSON; structured MCP errors should carry failures instead of undecodable stderr.
 
-`output_encoding` accepts `auto`, `utf8`, or Windows-only `oem`. PowerShell uses
-UTF-8. Windows cmd `auto` selects UTF-8 or the system OEM code page per line; use
+`output_encoding` accepts `auto`, `utf8`, or Windows-only `oem`. PowerShell stdout defaults to
+UTF-8. PowerShell stderr and Windows cmd pipes in `auto` select UTF-8 or the system OEM code page per line; use
 an explicit value for known encodings or output that must stream before a newline.
 Every Portal response is normalized UTF-8 text.
 
