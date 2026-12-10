@@ -334,10 +334,11 @@ impl ToolHost {
                 description: "Manage goals, projects, tasks, runs, and deliveries on the connected Desktop. Call with {} for the catalog, operation=task for task help, or operation=task.get.help for exact fields. Start with task.get for a known task ID or task.attention for the current scene. Use project.list to find a directory, task.create to save a to-do, run.executors to check availability, and run.start to dispatch when asked. Read run.list, run.history, delivery.for-task, and delivery.get only as needed. Continue a page with next_cursor as cursor in the same operation. Desktop applies current permissions and scene rules.".into(),
                 input_schema: work_schema.clone(),
             });
-            work_schema["properties"]["capability"] = serde_json::json!({"type":"string","description":"Registered Desktop capability, currently work. For Work calls, prefer portal_work."});
+            work_schema["properties"]["capability"] = serde_json::json!({"type":"string","description":"Registered Desktop capability: work or scene. For Work calls, prefer portal_work."});
+            work_schema["properties"]["operation"]["description"] = serde_json::json!("Omit for capability help. For scene, use scene.list, scene.get, scene.create (optional activate: true to open), scene.select, scene.update or scene.delete. Append .help for exact fields.");
             tools.push(ToolInfo {
                 name: "portal_client".into(),
-                description: "Discover registered Desktop capabilities with {} or call a capability with capability and operation. Existing Work calls remain supported. Prefer portal_work for Work discovery and operations.".into(),
+                description: "Discover registered Desktop capabilities with {}. Use capability=scene from the current Desktop main conversation to list, read, create, rename, or remove conversation scenes. The main conversation is permanent. Prefer portal_work for Work operations.".into(),
                 input_schema: work_schema,
             });
         }

@@ -642,7 +642,7 @@ impl PiDaemon {
     ///
     /// Cancellation is by drop: the child is `kill_on_drop`, so aborting the
     /// future kills pi. Reported turns and tokens stop the process at the
-    /// budget limit; the wall-clock timeout also bounds silent processes.
+    /// budget limit. An explicit whole-task deadline also stops the process.
     pub async fn run_stdio_task(&self, task: StdioTask) -> Result<StdioRun> {
         self.run_stdio_task_with_bridge(task, None, &[], None).await
     }
@@ -775,7 +775,7 @@ impl PiDaemon {
         let (max_turns, max_tokens) = (task.max_turns, task.max_tokens);
         let count_cache_read = task.count_cache_read;
         let activity_file = task.activity_file.clone();
-        let (budget_tx, budget_rx) = tokio::sync::oneshot::channel();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
         let stdout_reader = tokio::spawn(async move {
             let mut result = StdioResult::default();
             let mut budget_limit = None;
@@ -790,10 +790,18 @@ impl PiDaemon {
             let mut sent_abort = false;
             let mut ready = false;
             let mut streamed_text = String::new();
+            let mut waiting_for_model = false;
+            let model_deadline = time::sleep(Duration::ZERO);
+            tokio::pin!(model_deadline);
             loop {
                 let line = if let (Some(builtin), Some(stdin)) = (builtin.as_mut(), stdin.as_mut()) {
                     tokio::select! {
                         line = lines.next_line() => line,
+                        _ = &mut model_deadline, if waiting_for_model && !sent_abort => {
+                            result.error_message = Some(format!("The model made no progress for {} seconds.", builtin.model_idle_timeout.as_secs()));
+                            let _ = stop_tx.send(());
+                            break;
+                        }
                         Some(input) = builtin.input.recv(), if ready && !sent_abort => {
                             if input.answer.is_closed() { continue; }
                             sequence += 1;
@@ -814,6 +822,19 @@ impl PiDaemon {
                 } else { lines.next_line().await };
                 let Ok(Some(line)) = line else { break };
                 let Ok(event) = serde_json::from_str::<Value>(&line) else { continue };
+                let kind = event["type"].as_str();
+                if let Some(builtin) = &builtin {
+                    match kind {
+                        Some("turn_start" | "compaction_start") => waiting_for_model = true,
+                        Some("agent_end" | "compaction_end" | "tool_execution_start") => waiting_for_model = false,
+                        Some("message_end") if event["message"]["role"] == "assistant" => waiting_for_model = false,
+                        _ => {},
+                    }
+                    if waiting_for_model && matches!(kind, Some("turn_start" | "compaction_start" | "message_update" | "model_progress")) {
+                        model_deadline.as_mut().reset(time::Instant::now() + builtin.model_idle_timeout);
+                    }
+                }
+                if kind == Some("model_progress") { continue; }
                 if matches!(event["type"].as_str(), Some("agent_start" | "compaction_start")) { ready = true; }
                 if event["type"] == "control_result" {
                     if let Some(answer) = event["id"].as_u64().and_then(|id| pending.remove(&id)) {
@@ -845,7 +866,7 @@ impl PiDaemon {
                     None
                 };
                 if budget_limit.is_some() {
-                    let _ = budget_tx.send(());
+                    let _ = stop_tx.send(());
                     break;
                 }
             }
@@ -853,27 +874,27 @@ impl PiDaemon {
         });
         let stderr_reader = tokio::spawn(read_stderr_tail(stderr, STDIO_STDERR_TAIL_BYTES));
 
-        let wait = time::timeout(task.timeout, async {
+        let wait = async {
             #[cfg(unix)]
             { owner.wait_unreaped().await?; owner.terminate(); }
             child.wait().await
-        });
-        let (exit_code, timed_out, budget_exhausted) = tokio::select! {
-            Ok(()) = budget_rx => (None, false, true),
-            status = wait => match status {
-            Ok(Ok(status)) => (status.code(), false, false),
-            Ok(Err(e)) => {
-                warn!("waiting for the pi task failed: {e}");
-                (None, false, false)
-            }
-            Err(_) => {
+        };
+        let (exit_code, timed_out) = tokio::select! {
+            Ok(()) = stop_rx => (None, false),
+            _ = time::sleep(task.timeout), if !task.timeout.is_zero() => {
                 warn!("pi task exceeded {:?}; terminating", task.timeout);
-                (None, true, false)
+                (None, true)
             }
+            status = wait => match status {
+                Ok(status) => (status.code(), false),
+                Err(e) => {
+                    warn!("waiting for the pi task failed: {e}");
+                    (None, false)
+                }
             },
         };
         owner.terminate();
-        if timed_out || budget_exhausted {
+        if exit_code.is_none() {
             let _ = time::timeout(STDIO_KILL_GRACE, child.wait()).await;
         }
         // The readers end at EOF, which the exit above guarantees — but a
@@ -892,7 +913,7 @@ impl PiDaemon {
             append_log(&self.log_path(), &stderr_tail);
         }
 
-        let budget_exhausted = budget_exhausted || budget_limit.is_some();
+        let budget_exhausted = budget_limit.is_some();
         if let Some(file) = activity_file {
             super::activity::append(&file, serde_json::json!({
                 "kind": "usage",
@@ -1327,7 +1348,7 @@ pub struct StdioTask {
     /// instead, which is why this is only needed here.
     pub api_key: Option<String>,
     pub thinking: Option<String>,
-    /// Wall clock for the whole run; past it pi is terminated.
+    /// Whole-task deadline. Zero leaves termination to the runner and cancellation.
     pub timeout: Duration,
     /// Rendered transcript lines, pushed as pi emits them. The run dropping
     /// the sender is the reader's signal that the task is over.
@@ -1347,6 +1368,7 @@ pub(super) struct BuiltinRun {
     pub input: mpsc::Receiver<TaskInput>,
     pub session_file: Option<PathBuf>,
     pub retry: Option<String>,
+    pub model_idle_timeout: Duration,
 }
 
 /// What one `pi --print --mode json` run produced.

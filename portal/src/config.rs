@@ -122,12 +122,13 @@ pub struct PortalConfig {
 /// state_dir = "~/.heart-portal/subagent"
 /// max_concurrent = 3
 /// idle_unload_secs = 1800
+/// model_idle_timeout_secs = 300
 /// eager = false
 ///
 /// [subagent.budget]
 /// max_turns = 0
 /// max_tokens = 0
-/// timeout_secs = 1800
+/// timeout_secs = 0  # no whole-task deadline for the built-in runtime
 /// max_continuations = 3
 ///
 /// [subagent.model]
@@ -183,6 +184,10 @@ pub struct SubagentConfig {
     #[serde(default)]
     pub daemon_idle_exit_secs: u64,
 
+    /// How long the built-in runner waits for progress during a model step.
+    #[serde(default = "default_model_idle_timeout_secs")]
+    pub model_idle_timeout_secs: std::num::NonZeroU32,
+
     #[serde(default)]
     pub budget: BudgetConfig,
 
@@ -214,7 +219,7 @@ pub struct BudgetConfig {
     pub max_turns: u32,
     #[serde(default = "default_max_tokens")]
     pub max_tokens: u64,
-    #[serde(default = "default_timeout_secs")]
+    #[serde(default)]
     pub timeout_secs: u64,
     #[serde(default = "default_max_continuations")]
     pub max_continuations: u32,
@@ -405,6 +410,7 @@ impl Default for SubagentConfig {
             max_concurrent: default_max_concurrent(),
             idle_unload_secs: default_idle_unload_secs(),
             daemon_idle_exit_secs: 0,
+            model_idle_timeout_secs: default_model_idle_timeout_secs(),
             budget: BudgetConfig::default(),
             model: SubagentModelConfig::default(),
             skills: Vec::new(),
@@ -420,7 +426,7 @@ impl Default for BudgetConfig {
         Self {
             max_turns: default_max_turns(),
             max_tokens: default_max_tokens(),
-            timeout_secs: default_timeout_secs(),
+            timeout_secs: 0,
             max_continuations: default_max_continuations(),
         }
     }
@@ -728,7 +734,7 @@ fn default_max_concurrent() -> usize { 3 }
 fn default_idle_unload_secs() -> u64 { 1800 }
 fn default_max_turns() -> u32 { 0 }
 fn default_max_tokens() -> u64 { 0 }
-fn default_timeout_secs() -> u64 { 1800 }
+fn default_model_idle_timeout_secs() -> std::num::NonZeroU32 { std::num::NonZeroU32::new(300).unwrap() }
 fn default_max_continuations() -> u32 { 3 }
 
 /// Minimum the sub-agent needs to run tools and reach a provider. The daemon's
@@ -882,7 +888,8 @@ web_fetch = false
         assert_eq!(s.daemon_idle_exit_secs, 0, "0 = keep the daemon while Portal runs");
         assert_eq!(s.budget.max_turns, 0);
         assert_eq!(s.budget.max_tokens, 0);
-        assert_eq!(s.budget.timeout_secs, 1800);
+        assert_eq!(s.budget.timeout_secs, 0);
+        assert_eq!(s.model_idle_timeout_secs.get(), 300);
         assert_eq!(s.budget.max_continuations, 3);
         assert!(s.command.is_none());
         assert!(s.auto_install, "a missing pi is provisioned unless opted out");

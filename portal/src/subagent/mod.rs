@@ -68,6 +68,7 @@ pub const MAX_SESSION_KEY_BYTES: usize = 64;
 const PROMPT_TIMEOUT_SLACK: Duration = Duration::from_secs(120);
 const MIN_TASK_TIMEOUT_SECS: u64 = 30;
 const MAX_TASK_TIMEOUT_SECS: u64 = 21_600;
+const LEGACY_TASK_TIMEOUT_SECS: u64 = 1800;
 /// How long a finished task stays visible in `portal_subagent_status`.
 const TASK_RETENTION: Duration = Duration::from_secs(5 * 60);
 /// How long `cancel` waits for the session to go idle before answering.
@@ -141,10 +142,10 @@ impl Budget {
             max_turns: 0,
             max_tokens: 0,
             count_cache_read: true,
-            timeout_secs: cfg
-                .budget
-                .timeout_secs
-                .clamp(MIN_TASK_TIMEOUT_SECS, MAX_TASK_TIMEOUT_SECS),
+            timeout_secs: match cfg.budget.timeout_secs {
+                0 => 0,
+                seconds => seconds.clamp(MIN_TASK_TIMEOUT_SECS, MAX_TASK_TIMEOUT_SECS),
+            },
             max_continuations: cfg.budget.max_continuations,
         }
     }
@@ -1244,6 +1245,10 @@ impl SubagentManager {
         req.session = normalize_session_key(&req.session)?;
         let task_id = format!("sub_{}", uuid::Uuid::new_v4());
         let builtin = self.uses_task_bridge() && self.daemon().has_builtin_runner();
+        // Custom runners do not provide the built-in model progress watchdog.
+        if !builtin && req.budget.timeout_secs == 0 {
+            req.budget.timeout_secs = LEGACY_TASK_TIMEOUT_SECS;
+        }
         if builtin && req.session == DEFAULT_SESSION_KEY && continuation.is_none() {
             req.session = task_id.clone();
         }
@@ -1801,6 +1806,7 @@ impl SubagentManager {
         let research_id = scene.as_deref().and_then(|scene| self.session_scope(&task.session_key, &task.workdir, Some(scene)));
         let builtin = input.map(|input| BuiltinRun {
             task: task.clone(), input, session_file: task.builtin_session_file.clone(), retry: task.retry_run.clone(),
+            model_idle_timeout: Duration::from_secs(self.config.model_idle_timeout_secs.get().into()),
         });
         let uses_task_bridge = self.uses_task_bridge();
         let starting_task = task.clone();
@@ -3107,13 +3113,14 @@ fn render_prompt(task: &TaskState, brief: &str) -> String {
     let mut limits = Vec::new();
     if task.budget.max_turns > 0 { limits.push(format!("≤{} turns", task.budget.max_turns)); }
     if task.budget.max_tokens > 0 { limits.push(format!("≤{} tokens", task.budget.max_tokens)); }
-    limits.push(format!("≤{} seconds", task.budget.timeout_secs));
+    if task.budget.timeout_secs > 0 { limits.push(format!("≤{} seconds", task.budget.timeout_secs)); }
+    let budget = if limits.is_empty() { String::new() } else { format!("\nBudget: {}", limits.join(", ")) };
     format!(
-        "# Task {} (session {})\nWorking directory: {}\nBudget: {}\n\n{}",
+        "# Task {} (session {})\nWorking directory: {}{}\n\n{}",
         task.task_id,
         task.session_key,
         task.workdir.display(),
-        limits.join(", "),
+        budget,
         brief
     )
 }

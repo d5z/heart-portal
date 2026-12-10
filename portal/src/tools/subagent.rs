@@ -87,7 +87,7 @@ pub fn list_tools() -> Vec<ToolInfo> {
                             "timeout_secs": {"type": "integer", "minimum": 30, "maximum": 21600},
                             "max_continuations": {"type": "integer", "minimum": 0}
                         },
-                        "description": "Tasks have no token or turn cap during beta. timeout_secs still limits execution time and max_continuations limits daemon-mode autonomous continuation turns."
+                        "description": "Tasks have no token or turn cap during beta. Set timeout_secs only for an explicit whole-task deadline. The built-in runtime normally finishes on its own or when cancelled. max_continuations applies to daemon-mode only."
                     },
                     "model": {
                         "type": "string",

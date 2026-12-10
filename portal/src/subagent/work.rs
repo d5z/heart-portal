@@ -281,7 +281,7 @@ async fn retry(State(state): State<WorkState>, Path(id): Path<String>, headers: 
 async fn publish_result(State(state): State<WorkState>, headers: HeaderMap, Json(body): Json<NativeResult>) -> WorkResult {
     authorize(&state, &headers)?;
     let valid_task = match body.executor.as_str() {
-        "codex" | "deepseek" => body.task_id.starts_with(&format!("agent_{}_", body.executor)),
+        "codex" | "deepseek" | "agv" => body.task_id.starts_with(&format!("agent_{}_", body.executor)),
         "internal" if body.workflow.is_some() => body.task_id.starts_with("sub_"),
         _ => false,
     };
@@ -480,27 +480,30 @@ mod tests {
         let host = ToolHost::new(&PortalConfig::default());
         host.set_callback_config(format!("http://{address}/api/callback"), "fixture-token".into(), "Test Portal".into());
         let state = WorkState { host, token: "private-work-capability".into() };
-        let body = || NativeResult {
-            task_id: "agent_codex_session".into(), event_id: "agent_codex_session:turn".into(),
-            scene_id: "desktop-main".into(), executor: "codex".into(), title: "Work title".into(),
+        let body = |executor: &str| NativeResult {
+            task_id: format!("agent_{executor}_session"), event_id: format!("agent_{executor}_session:turn"),
+            scene_id: "desktop-main".into(), executor: executor.into(), title: "Work title".into(),
             status: "done".into(), summary: "Work result".into(), workflow: None,
         };
-        let denied = publish_result(State(state.clone()), HeaderMap::new(), Json(body())).await.unwrap_err();
+        let denied = publish_result(State(state.clone()), HeaderMap::new(), Json(body("agv"))).await.unwrap_err();
         assert_eq!(denied.0, StatusCode::UNAUTHORIZED);
         assert!(receiver.try_recv().is_err());
         let mut headers = HeaderMap::new();
         headers.insert("authorization", "Bearer private-work-capability".parse().unwrap());
-        let Json(receipt) = publish_result(State(state.clone()), headers.clone(), Json(body())).await.unwrap();
-        assert_eq!(receipt["delivered"], true);
-        let payload = receiver.try_recv().unwrap();
-        assert_eq!(payload["task_id"], "agent_codex_session:turn");
-        assert_eq!(payload["result"]["task_id"], "agent_codex_session");
-        assert_eq!(payload["result"]["scene_id"], "desktop-main");
-        assert_eq!(payload["scene_id"], "desktop-main");
-        assert!(payload["summary"].as_str().unwrap().contains("@work agent_codex_session"));
-        assert_eq!(payload["result"]["result"], "Work result");
-        assert_eq!(payload["result"]["portal_name"], "Test Portal");
-        let internal = || NativeResult { task_id: "sub_worker".into(), event_id: "sub_worker:workflow".into(), executor: "internal".into(), ..body() };
+        for executor in ["codex", "deepseek", "agv"] {
+            let Json(receipt) = publish_result(State(state.clone()), headers.clone(), Json(body(executor))).await.unwrap();
+            assert_eq!(receipt["delivered"], true);
+            let payload = receiver.try_recv().unwrap();
+            assert_eq!(payload["task_id"], format!("agent_{executor}_session:turn"));
+            assert_eq!(payload["result"]["task_id"], format!("agent_{executor}_session"));
+            assert_eq!(payload["result"]["executor"], executor);
+            assert_eq!(payload["result"]["scene_id"], "desktop-main");
+            assert_eq!(payload["scene_id"], "desktop-main");
+            assert!(payload["summary"].as_str().unwrap().contains(&format!("@work agent_{executor}_session")));
+            assert_eq!(payload["result"]["result"], "Work result");
+            assert_eq!(payload["result"]["portal_name"], "Test Portal");
+        }
+        let internal = || NativeResult { task_id: "sub_worker".into(), event_id: "sub_worker:workflow".into(), ..body("internal") };
         let invalid = publish_result(State(state.clone()), headers.clone(), Json(internal())).await.unwrap_err();
         assert_eq!(invalid.0, StatusCode::BAD_REQUEST);
         assert!(receiver.try_recv().is_err());

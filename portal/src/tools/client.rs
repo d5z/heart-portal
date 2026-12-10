@@ -5,7 +5,7 @@ use crate::config::PermissionMode;
 use std::{borrow::Cow, future::Future, path::PathBuf, pin::Pin};
 
 pub const HOME_WEB_COMMAND: &str = "home-web";
-pub(super) const CLIENT_CAPABILITIES: &[&str] = &["work"];
+pub(super) const CLIENT_CAPABILITIES: &[&str] = &["work", "scene"];
 
 // Reserve only the desktop protocol verbs. Other @ prefixes are shell syntax
 // (cmd's @echo, PowerShell arrays/hashtables), including in client-managed runs.
@@ -264,6 +264,10 @@ mod tests {
             "_meta":{"scene_id":"scene-a"}}})).unwrap();
         let response = crate::handle_request(&request, &host, "test").await;
         assert_eq!(response.result.unwrap()["content"][0]["text"], "work|cli task create --input {\"title\":\"待处理\"}|scene-a");
+        let result = host.call_with_scene("portal_client", json!({
+            "capability":"scene", "operation":"scene.update", "input":{"scene_id":"desktop-a","name":"项目讨论"}
+        }), Some("scene-a")).await.unwrap();
+        assert_eq!(result["content"][0]["text"], "scene|cli scene update --input {\"name\":\"项目讨论\",\"scene_id\":\"desktop-a\"}|scene-a");
         for (args, expected) in [
             (json!({}), "work|cli --help|scene-a"),
             (json!({"operation":"task"}), "work|cli task --help|scene-a"),

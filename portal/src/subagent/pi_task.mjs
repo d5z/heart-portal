@@ -258,9 +258,12 @@ try {
         oversizedWebBatch = true;
         session.agent.abort();
       }
-      // Pi also sends cumulative message snapshots on every delta. Portal
-      // needs only visible text here and receives the full message at the end.
-      if (update?.type === 'text_delta') write({ type: event.type, assistantMessageEvent: { type: update.type, delta: update.delta } });
+      // Forward visible text and count private reasoning and tool arguments as
+      // model progress without copying either into the task trace.
+      if (update?.delta) {
+        if (update.type === 'text_delta') write({ type: event.type, assistantMessageEvent: { type: update.type, delta: update.delta } });
+        else if (update.type === 'thinking_delta' || update.type === 'toolcall_delta') write({ type: 'model_progress' });
+      }
       return;
     }
     if (event.type === 'agent_start') {
