@@ -465,7 +465,7 @@ impl ToolHost {
 
             tools.push(ToolInfo {
                 name: "portal_file_write".to_string(),
-                description: "Write content to a file (creates parent dirs automatically). Overwrites use atomic replacement and return a local preview link; Include the returned preview_link in your reply so desktop clients can open the file. For local HTML previews, use self-contained CSS/JavaScript or relative static assets; external network requests are unavailable. HTML and document work stays in the current conversation. Prefer portal_file_edit for follow-up changes. THE preferred way to write files — no shell escaping issues.\n\nModes:\n- Default: overwrite file with content\n- append=true: add to end of existing file\n- encoding=\"base64\": decode base64 content before writing (for binary files)\n- unescape=true: process escape sequences (\\n to newline, \\t to tab). Default: content written as-is".to_string(),
+                description: "Write content to a file (creates parent dirs automatically). Overwrites use atomic replacement and return a local preview link; Include the returned preview_link in your reply so desktop clients can open the file. For local HTML previews, use self-contained CSS/JavaScript or relative static assets; external network requests are unavailable. HTML and document work stays in the current conversation. Prefer portal_file_edit for follow-up changes. THE preferred way to write files — no shell escaping issues.\n\nModes:\n- Default: overwrite file with content\n- append=true: add to end of existing file\n- encoding=\"utf-8-sig\": use for CSV files opened directly in Windows Excel. Adds a UTF-8 BOM at the start of a new or overwritten file or when appending to an empty file.\n- encoding=\"base64\": decode base64 content before writing (for binary files)\n- unescape=true: process escape sequences (\\n to newline, \\t to tab). Default: content written as-is".to_string(),
                 input_schema: serde_json::json!({
                     "type": "object",
                     "properties": {
@@ -484,7 +484,8 @@ impl ToolHost {
                         },
                         "encoding": {
                             "type": "string",
-                            "description": "Content encoding: utf8 (default) or base64 (decode before writing, for binary files)"
+                            "enum": file::WRITE_ENCODINGS,
+                            "description": "Default utf8 (alias utf-8) writes text as received. Use utf-8-sig for CSV opened directly in Windows Excel. Appending to a nonempty file preserves its existing header. Use base64 to decode binary content."
                         },
                         "unescape": {
                             "type": "boolean",
