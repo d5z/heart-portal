@@ -286,6 +286,15 @@ struct WorkflowResult {
     work_id: String,
     review_task_id: Option<String>,
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AnsweredQuestion {
+    item_id: String,
+    question_id: String,
+    scene_id: String,
+    task_id: String,
+}
 type WorkResult = std::result::Result<Json<Value>, (StatusCode, Json<Value>)>;
 fn failure(error: impl std::fmt::Display) -> (StatusCode, Json<Value>) {
     (StatusCode::CONFLICT, Json(json!({"error": error.to_string()})))
@@ -439,6 +448,27 @@ async fn publish_result(State(state): State<WorkState>, headers: HeaderMap, Json
     Ok(Json(json!({"delivered":true})))
 }
 
+async fn publish_question_answer(State(state): State<WorkState>, headers: HeaderMap, Json(body): Json<AnsweredQuestion>) -> WorkResult {
+    authorize(&state, &headers)?;
+    if !body.item_id.strip_prefix("work_").is_some_and(|id| Uuid::parse_str(id).is_ok()) || Uuid::parse_str(&body.question_id).is_err() ||
+        !(body.task_id.starts_with("sub_") || body.task_id.starts_with("agent_")) ||
+        body.task_id.len() > 170 || !body.task_id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')) ||
+        body.scene_id.is_empty() || body.scene_id.len() > 256
+    {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({"error":"Invalid Work question event"}))));
+    }
+    let event_id = format!("{}:question:{}", body.item_id, body.question_id);
+    let lookup = json!({"item_id": body.item_id});
+    let continuation = json!({"task_id": body.task_id, "question_id": body.question_id, "scene_id": body.scene_id});
+    let summary = format!("事项阻塞问题已答复。SBS: 在来源场景 {} 用 portal_work 的 task.detail（input={}）读取问题 {} 的答复。如果可以继续，用 portal_work 的 run.send（input={}，另填 message）续跑原会话。客户端会带入原运行已保存的阻塞问题答复。如果还有未答复的阻塞问题，或原运行已变化，向用户报告当前状态。", body.scene_id, lookup, body.question_id, continuation);
+    let result = json!({
+        "kind": "work_question_answered", "scene_id": body.scene_id, "task_id": body.task_id,
+        "item_id": body.item_id, "question_id": body.question_id, "event_id": event_id,
+    });
+    state.host.deliver_work_result(event_id, result, summary).await.map_err(failure)?;
+    Ok(Json(json!({"delivered":true})))
+}
+
 /// Only client-managed engines publish this loopback capability; the renderer never sees it.
 pub async fn start(host: ToolHost) -> Result<Option<tokio::task::JoinHandle<()>>> {
     let (Some(ready), Ok(nonce)) = (std::env::var_os("HEART_PORTAL_READY_FILE"), std::env::var("HEART_PORTAL_READY_NONCE")) else { return Ok(None); };
@@ -462,13 +492,14 @@ pub async fn start(host: ToolHost) -> Result<Option<tokio::task::JoinHandle<()>>
         .route("/api/subagent/tasks/{id}/steer", post(steer))
         .route("/api/subagent/tasks/{id}/retry", post(retry))
         .route("/api/subagent/results", post(publish_result))
+        .route("/api/work/questions/answered", post(publish_question_answer))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_IMAGE_BYTES.div_ceil(3) * 4 + 64 * 1024))
         .with_state(state);
     let file = PathBuf::from(ready).with_file_name(".portal-work.json");
     let mut options = std::fs::OpenOptions::new();
     options.create(true).truncate(true).write(true);
     #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
-    options.open(&file)?.write_all(serde_json::to_string(&json!({"pid":std::process::id(), "nonce":nonce, "port":port, "token":token, "launchAdmission":admission, "images":true, "files":true, "steerAttachments":steer_images, "workflowCallbacks":true}))?.as_bytes())?;
+    options.open(&file)?.write_all(serde_json::to_string(&json!({"pid":std::process::id(), "nonce":nonce, "port":port, "token":token, "launchAdmission":admission, "images":true, "files":true, "steerAttachments":steer_images, "workflowCallbacks":true, "questionCallbacks":true}))?.as_bytes())?;
     Ok(Some(tokio::spawn(async move { let _ = axum::serve(listener, router).await; })))
 }
 
@@ -668,7 +699,7 @@ mod tests {
         let workflow = NativeResult {
             workflow: Some(WorkflowResult { work_id: work_id.clone(), review_task_id: Some("agent_codex_review".into()) }), ..internal()
         };
-        let Json(receipt) = publish_result(State(state), headers, Json(workflow)).await.unwrap();
+        let Json(receipt) = publish_result(State(state.clone()), headers.clone(), Json(workflow)).await.unwrap();
         assert_eq!(receipt["delivered"], true);
         let payload = receiver.try_recv().unwrap();
         assert_eq!(payload["task_id"], "sub_worker:workflow");
@@ -676,6 +707,21 @@ mod tests {
         assert!(payload["summary"].as_str().unwrap().contains(&format!("@work results {work_id}")));
         assert_eq!(payload["result"]["workflow"]["work_id"], work_id);
         assert_eq!(payload["result"]["workflow"]["review_task_id"], "agent_codex_review");
+        let question_id = Uuid::new_v4().to_string();
+        let answer = || AnsweredQuestion {
+            item_id: work_id.clone(), question_id: question_id.clone(), scene_id: "desktop-main".into(), task_id: "sub_worker".into(),
+        };
+        let denied = publish_question_answer(State(state.clone()), HeaderMap::new(), Json(answer())).await.unwrap_err();
+        assert_eq!(denied.0, StatusCode::UNAUTHORIZED);
+        let Json(receipt) = publish_question_answer(State(state), headers, Json(answer())).await.unwrap();
+        assert_eq!(receipt["delivered"], true);
+        let payload = receiver.try_recv().unwrap();
+        assert_eq!(payload["task_id"], format!("{work_id}:question:{question_id}"));
+        assert_eq!(payload["scene_id"], "desktop-main");
+        assert_eq!(payload["result"]["kind"], "work_question_answered");
+        assert_eq!(payload["result"]["task_id"], "sub_worker");
+        assert_eq!(payload["result"]["question_id"], question_id);
+        assert!(payload["summary"].as_str().unwrap().contains("run.send"));
         server.abort();
     }
 }
