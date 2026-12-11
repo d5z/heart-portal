@@ -13,6 +13,7 @@ const write = event => process.stdout.write(JSON.stringify(event) + '\n');
 const cli = pathToFileURL(process.argv[1]);
 const piPromise = import(new URL('./index.js', cli));
 const imageTypes = { '.jpg': 'image/jpeg', '.png': 'image/png', '.gif': 'image/gif', '.webp': 'image/webp' };
+const imageInputUnsupported = '当前 Subagent 模型不支持图片输入。请切换支持图片的模型，或提供文字与字幕。';
 const webLookups = new Set(['web_search', 'web_read', 'web_read_page']);
 const loadImages = paths => Promise.all((paths ?? []).map(async path => ({
   type: 'image', data: (await readFile(path)).toString('base64'), mimeType: imageTypes[extname(path)],
@@ -99,17 +100,22 @@ try {
       formatSkillsForPrompt(skills).replace('Use the read tool to load', 'Use portal_file_read to load'),
     noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true,
     extensionFactories: [pi => {
-      portalTools(pi, imageTools);
+      portalTools(pi, imageTools, () => session.model?.input?.includes('image') !== false);
       pi.on('tool_call', () => {
         if (session.getSteeringMessages().length) {
           return { block: true, reason: 'Skipped before execution because new user instructions are queued. Reconsider this operation with the updated request.' };
         }
       });
       pi.on('context', ({ messages }) => {
-        if (!printedProtocolTurns.size && !trimToolImages) return;
+        const textOnly = session.model?.input?.includes('image') === false;
+        if (!printedProtocolTurns.size && !trimToolImages && !textOnly) return;
         const latestImage = trimToolImages && messages.findLast(containsToolImage);
         return {
           messages: messages.flatMap(m => {
+            if (textOnly && Array.isArray(m.content) && m.content.some(part => part.type === 'image')) {
+              return [{ ...m, content: m.content.map(part => part.type === 'image'
+                ? { type: 'text', text: '[Image unavailable to the current text-only model. Report any conclusions that need visual evidence.]' } : part) }];
+            }
             if (latestImage && m !== latestImage && containsToolImage(m)) {
               return [{ ...m, content: m.content.map(part => part.type === 'image'
                 ? { type: 'text', text: '[Earlier tool image omitted to fit the model request. The original remains in the session.]' }
@@ -223,6 +229,8 @@ try {
     thinkingLevel: thinkingLevel === 'max' ? 'xhigh' : thinkingLevel ?? undefined, tools: [],
   });
   if (!session.model) throw new Error('No model is available for the subagent');
+  if (session.model.input?.includes('image') === false && imagePaths?.length && !resumeRetry)
+    throw new Error(imageInputUnsupported);
   await session.bindExtensions({ onError: ({ error }) => write({ type: 'extension_error', error }) });
 
   for (const message of session.messages) rememberPrintedProtocol(message);
@@ -319,6 +327,7 @@ try {
       if (stopping || finished || (!session.isStreaming && !session.isRetrying && !session.isCompacting && !expectContinuation)) {
         throw new Error('The subagent is between turns or its turn has ended');
       }
+      if (attached?.length && session.model?.input?.includes('image') === false) throw new Error(imageInputUnsupported);
       await (type === 'follow_up' ? session.followUp(message, attached) : session.steer(message, attached));
       write({ type: 'control_result', id });
     } catch (error) {

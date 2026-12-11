@@ -1,6 +1,6 @@
 import net from 'node:net';
 export const definitions = /*PORTAL_TOOL_DEFINITIONS*/[];
-export default function portalTools(pi, imageTools) {
+export default function portalTools(pi, imageTools, acceptsImages) {
   const names = definitions.map(tool => tool.name);
   for (const tool of definitions) pi.registerTool({
     name: tool.name, label: tool.name, description: tool.description,
@@ -61,7 +61,10 @@ export default function portalTools(pi, imageTools) {
           if (shortened) block.text = JSON.stringify(page);
         }
       }
-      if (imageTools && tool.name === 'portal_file_read') {
+      if (!acceptsImages() && value.content.some(part => part.type === 'image')) {
+        value.content = value.content.filter(part => part.type !== 'image');
+        value.content.push({ type: 'text', text: 'The current model cannot see the returned image. Report this limitation when visual verification is required.' });
+      } else if (imageTools && tool.name === 'portal_file_read') {
         const image = value.content.find(part => part.type === 'image');
         if (image) {
           const resized = await imageTools.resizeImage(image);

@@ -2,14 +2,18 @@
 use super::{ledger::{LedgerTaskStatus, TaskRecord}, SubagentManager};
 use crate::tools::ToolHost;
 use anyhow::{Context, Result};
-use axum::{extract::{Path, State}, http::{HeaderMap, StatusCode}, routing::post, Json, Router};
+use axum::{body::Body, extract::{Path, Query, State}, http::{HeaderMap, StatusCode}, routing::post, Json, Router};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{fs::{self, OpenOptions}, io::{ErrorKind, Write}, path::{Path as FsPath, PathBuf}, sync::Arc};
+use std::{collections::{HashMap, HashSet}, fs::{self, OpenOptions}, io::{ErrorKind, Write}, path::{Path as FsPath, PathBuf}, sync::Arc, time::Duration};
 use subtle::ConstantTimeEq;
+use tokio::{io::AsyncWriteExt, sync::Mutex};
+use uuid::Uuid;
 
 const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+const MAX_FILE_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -138,10 +142,119 @@ impl SubagentManager {
 }
 
 #[derive(Clone)]
-struct WorkState { host: ToolHost, token: String }
+struct WorkState {
+    host: ToolHost,
+    token: String,
+    uploads: Arc<Mutex<HashMap<Uuid, UploadedFile>>>,
+}
+
+struct UploadedFile { directory: PathBuf, filename: String, scene_id: String, bytes: usize }
+impl Drop for UploadedFile {
+    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.directory); }
+}
+
+#[derive(Default)]
+struct StagedFiles { directory: Option<PathBuf> }
+impl StagedFiles {
+    fn keep(mut self) { self.directory = None; }
+}
+impl Drop for StagedFiles {
+    fn drop(&mut self) {
+        if let Some(directory) = &self.directory { let _ = fs::remove_dir_all(directory); }
+    }
+}
+
+#[derive(Deserialize)]
+struct UploadQuery { filename: String, scene_id: String }
+
+async fn upload_file(State(state): State<WorkState>, Query(query): Query<UploadQuery>, headers: HeaderMap, body: Body) -> WorkResult {
+    authorize(&state, &headers)?;
+    if headers.get("content-type").and_then(|value| value.to_str().ok()) != Some("application/octet-stream") {
+        return Err((StatusCode::UNSUPPORTED_MEDIA_TYPE, Json(json!({"error":"附件必须使用二进制上传。"}))));
+    }
+    let filename = query.filename.trim();
+    if filename.is_empty() || filename.len() > 240 || matches!(filename, "." | "..")
+        || filename.contains(['/', '\\', ':', '<', '>', '"', '|', '?', '*']) || filename.chars().any(char::is_control)
+        || query.scene_id.is_empty() || query.scene_id.len() > 256 {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({"error":"文件名或来源对话无效。"}))));
+    }
+    let receipt = Uuid::new_v4();
+    let directory = std::env::temp_dir().join(format!("portal-work-upload-{receipt}"));
+    let mut builder = tokio::fs::DirBuilder::new();
+    #[cfg(unix)] { builder.mode(0o700); }
+    builder.create(&directory).await.map_err(failure)?;
+    let mut upload = UploadedFile { directory, filename: filename.into(), scene_id: query.scene_id, bytes: 0 };
+    let mut file = tokio::fs::File::create(upload.directory.join("content")).await.map_err(failure)?;
+    let mut chunks = body.into_data_stream();
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk.map_err(failure)?;
+        upload.bytes += chunk.len();
+        if upload.bytes > MAX_FILE_BYTES {
+            return Err((StatusCode::PAYLOAD_TOO_LARGE, Json(json!({"error":"单个附件不能超过 128 MiB。"}))));
+        }
+        file.write_all(&chunk).await.map_err(failure)?;
+    }
+    if upload.bytes == 0 {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({"error":"不能上传空文件。"}))));
+    }
+    file.flush().await.map_err(failure)?;
+    drop(file);
+    state.uploads.lock().await.insert(receipt, upload);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(15 * 60)).await;
+        state.uploads.lock().await.remove(&receipt);
+    });
+    Ok(Json(json!({"receipt_id":receipt.to_string()})))
+}
+
+async fn attach_files(state: &WorkState, receipts: &[String], scene: &str, workdir: &str, mut message: String) -> Result<(String, StagedFiles)> {
+    if receipts.is_empty() { return Ok((message, StagedFiles::default())); }
+    let receipts = receipts.iter().map(|receipt| Uuid::parse_str(receipt)).collect::<std::result::Result<Vec<_>, _>>()
+        .context("附件上传凭据无效，请重新上传。")?;
+    let workdir = state.host.subagent.resolve_workdir(Some(workdir)).await?;
+    let folder = format!("portal-inputs-{}", Uuid::new_v4());
+    let uploads = {
+        let mut uploads = state.uploads.lock().await;
+        let mut unique = HashSet::new();
+        for receipt in &receipts {
+            anyhow::ensure!(unique.insert(receipt) && uploads.get(receipt).is_some_and(|file| file.scene_id == scene),
+                "附件上传凭据已失效或不属于当前对话，请重新上传。");
+        }
+        receipts.iter().map(|receipt| uploads.remove(receipt).expect("validated upload receipt")).collect::<Vec<_>>()
+    };
+    message.push_str("\n\n已上传的本地文件。按下列路径使用工具读取，只返回完成本轮所需的小段内容。视频需按需要提取带时间点的画面或文本；无法读取画面时请明确说明。修改原件前先复制。\n");
+    for (index, file) in uploads.iter().enumerate() {
+        let path = format!("{folder}/{}-{}", index + 1, file.filename);
+        message.push_str(&format!("{}\n", json!({ "path": path, "bytes": file.bytes })));
+    }
+    anyhow::ensure!(message.len() <= 16_000, "任务说明和文件引用超过 16000 字节，请缩短说明或分批提交。");
+    let directory = workdir.join(folder);
+    tokio::fs::create_dir(&directory).await?;
+    let staged = StagedFiles { directory: Some(directory.clone()) };
+    for (index, file) in uploads.iter().enumerate() {
+        let target = directory.join(format!("{}-{}", index + 1, file.filename));
+        tokio::fs::copy(file.directory.join("content"), &target).await?;
+    }
+    Ok((message, staged))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct FollowUp { message: String, #[serde(default)] attachments: Vec<SubmittedImage> }
+struct FollowUp {
+    message: String,
+    #[serde(default)]
+    attachments: Vec<SubmittedImage>,
+    #[serde(default)]
+    file_receipts: Vec<String>,
+}
+impl FollowUp {
+    async fn with_file_paths(state: &WorkState, id: &str, receipts: &[String], message: String) -> Result<(String, StagedFiles)> {
+        if receipts.is_empty() { return Ok((message, StagedFiles::default())); }
+        let task = state.host.subagent.ledger.lock().await.task(id).context("任务不存在或已过期")?.clone();
+        let scene = task.scene_id.as_deref().context("此会话没有来源对话。请在当前对话创建执行会话后上传文件。")?;
+        attach_files(state, receipts, scene, &task.workdir, message).await
+    }
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NewWork {
@@ -150,6 +263,8 @@ struct NewWork {
     scene_id: String,
     #[serde(default)]
     attachments: Vec<SubmittedImage>,
+    #[serde(default)]
+    file_receipts: Vec<String>,
     #[serde(default)]
     defer_callback: bool,
 }
@@ -240,7 +355,14 @@ async fn create(State(state): State<WorkState>, headers: HeaderMap, Json(body): 
         }
         None => (uuid::Uuid::new_v4(), None),
     };
-    let reply = state.host.call_with_images("portal_subagent_spawn", json!({"brief":body.brief, "workdir":body.workdir, "scene_id":body.scene_id, "session":format!("work-{launch}")}), Some(&body.scene_id), images, body.defer_callback).await;
+    let reply = match attach_files(&state, &body.file_receipts, &body.scene_id, &body.workdir, body.brief).await {
+        Ok((brief, staged)) => {
+            let reply = state.host.call_with_images("portal_subagent_spawn", json!({"brief":brief, "workdir":body.workdir, "scene_id":body.scene_id, "session":format!("work-{launch}")}), Some(&body.scene_id), images, body.defer_callback).await;
+            if reply.as_ref().is_ok_and(|result| result["isError"] != true) { staged.keep(); }
+            reply
+        }
+        Err(error) => Err(error),
+    };
     let result = match reply {
         Ok(result) if result["isError"] != true => result,
         error => {
@@ -256,8 +378,10 @@ async fn create(State(state): State<WorkState>, headers: HeaderMap, Json(body): 
 async fn follow_up(State(state): State<WorkState>, Path(id): Path<String>, headers: HeaderMap, Json(body): Json<FollowUp>) -> WorkResult {
     authorize(&state, &headers)?;
     let images = image_bytes(body.attachments).map_err(|error| (StatusCode::BAD_REQUEST, Json(json!({"error":error.to_string()}))))?;
-    let result = state.host.call_with_images("portal_subagent_control", json!({"action":"continue", "task_id":id, "message":body.message}), None, images, false).await.map_err(failure)?;
+    let (message, staged) = FollowUp::with_file_paths(&state, &id, &body.file_receipts, body.message).await.map_err(failure)?;
+    let result = state.host.call_with_images("portal_subagent_control", json!({"action":"continue", "task_id":id, "message":message}), None, images, false).await.map_err(failure)?;
     if result["isError"] == true { return Err((StatusCode::CONFLICT, Json(result))); }
+    staged.keep();
     let receipt: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap_or("")).map_err(failure)?;
     Ok(Json(receipt))
 }
@@ -270,7 +394,10 @@ async fn cancel(State(state): State<WorkState>, Path(id): Path<String>, headers:
 async fn steer(State(state): State<WorkState>, Path(id): Path<String>, headers: HeaderMap, Json(body): Json<FollowUp>) -> WorkResult {
     authorize(&state, &headers)?;
     let images = image_bytes(body.attachments).map_err(|error| (StatusCode::BAD_REQUEST, Json(json!({"error":error.to_string()}))))?;
-    let result = state.host.call_with_images("portal_subagent_control", json!({"action":"steer", "task_id":id, "message":body.message}), None, images, false).await.map_err(failure)?;
+    let (message, staged) = FollowUp::with_file_paths(&state, &id, &body.file_receipts, body.message).await.map_err(failure)?;
+    // The running task may use the files even if its acknowledgement times out.
+    staged.keep();
+    let result = state.host.call_with_images("portal_subagent_control", json!({"action":"steer", "task_id":id, "message":message}), None, images, false).await.map_err(failure)?;
     if result["isError"] == true { Err((StatusCode::CONFLICT, Json(result))) } else { Ok(Json(result)) }
 }
 async fn retry(State(state): State<WorkState>, Path(id): Path<String>, headers: HeaderMap) -> WorkResult {
@@ -318,7 +445,7 @@ pub async fn start(host: ToolHost) -> Result<Option<tokio::task::JoinHandle<()>>
     if std::env::var_os("HEART_PORTAL_CLIENT_FILE").is_none() { return Ok(None); }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
-    let state = WorkState { host, token: uuid::Uuid::new_v4().to_string() };
+    let state = WorkState { host, token: uuid::Uuid::new_v4().to_string(), uploads: Default::default() };
     let token = state.token.clone();
     let epoch_file = dispatch_dir(&state).join(".epoch");
     let admission = match claim_dispatch(&epoch_file, &uuid::Uuid::new_v4().to_string()).and_then(|_| fs::read_to_string(epoch_file)) {
@@ -327,6 +454,7 @@ pub async fn start(host: ToolHost) -> Result<Option<tokio::task::JoinHandle<()>>
     };
     let steer_images = state.host.subagent.uses_task_bridge() && state.host.subagent.daemon().has_builtin_runner();
     let router = Router::new()
+        .route("/api/subagent/attachments", post(upload_file))
         .route("/api/subagent/tasks", post(create))
         .route("/api/subagent/dispatches/{launch}/resolve", post(resolve_dispatch))
         .route("/api/subagent/tasks/{id}/messages", post(follow_up))
@@ -340,7 +468,7 @@ pub async fn start(host: ToolHost) -> Result<Option<tokio::task::JoinHandle<()>>
     let mut options = std::fs::OpenOptions::new();
     options.create(true).truncate(true).write(true);
     #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
-    options.open(&file)?.write_all(serde_json::to_string(&json!({"pid":std::process::id(), "nonce":nonce, "port":port, "token":token, "launchAdmission":admission, "images":true, "steerAttachments":steer_images, "workflowCallbacks":true}))?.as_bytes())?;
+    options.open(&file)?.write_all(serde_json::to_string(&json!({"pid":std::process::id(), "nonce":nonce, "port":port, "token":token, "launchAdmission":admission, "images":true, "files":true, "steerAttachments":steer_images, "workflowCallbacks":true}))?.as_bytes())?;
     Ok(Some(tokio::spawn(async move { let _ = axum::serve(listener, router).await; })))
 }
 
@@ -349,6 +477,35 @@ mod tests {
     use super::*;
     use super::super::activity;
     use crate::{config::PortalConfig, heart_callback::HeartCallback, subagent::ledger::LedgerTaskStatus};
+
+    #[tokio::test]
+    async fn uploaded_files_are_claimed_once_in_the_source_scene() {
+        let root = std::env::temp_dir().join(format!("portal-work-files-{}", Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let mut config = PortalConfig::default();
+        config.security.workspace_root = root.clone();
+        config.subagent.state_dir = Some(root.join("state").display().to_string());
+        let state = WorkState { host: ToolHost::new(&config), token: "test-capability".into(), uploads: Default::default() };
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Bearer test-capability".parse().unwrap());
+        headers.insert("content-type", "application/octet-stream".parse().unwrap());
+        let original = b"video fixture";
+        let Json(upload) = upload_file(State(state.clone()), Query(UploadQuery {
+            filename: "review.mp4".into(), scene_id: "scene-a".into(),
+        }), headers, Body::from(original.as_slice())).await.unwrap();
+        let receipts = [upload["receipt_id"].as_str().unwrap().to_string()];
+        let prompt = |scene| attach_files(&state, &receipts, scene, root.to_str().unwrap(), "Review the video".into());
+        assert!(prompt("scene-b").await.is_err());
+        let (result, staged) = prompt("scene-a").await.unwrap();
+        let file: Value = serde_json::from_str(result.lines().last().unwrap()).unwrap();
+        let stored = root.join(file["path"].as_str().unwrap());
+        assert_eq!(fs::read(&stored).unwrap(), original);
+        assert!(!result.contains(std::str::from_utf8(original).unwrap()));
+        assert!(prompt("scene-a").await.is_err());
+        drop(staged);
+        assert!(!stored.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[cfg(unix)]
     #[tokio::test]
@@ -365,7 +522,7 @@ mod tests {
         config.subagent.model.provider = Some("openrouter".into());
         config.subagent.model.model = Some("test-model".into());
         config.subagent.model.api_key = Some("test-key".into());
-        let state = WorkState { host: ToolHost::new(&config), token: "test-capability".into() };
+        let state = WorkState { host: ToolHost::new(&config), token: "test-capability".into(), uploads: Default::default() };
         let mut headers = HeaderMap::new();
         headers.insert("authorization", "Bearer test-capability".parse().unwrap());
         let mut sessions = Vec::new();
@@ -374,7 +531,7 @@ mod tests {
         for (index, brief) in ["First independent task", "Second independent task"].into_iter().enumerate() {
             if index == 1 { headers.insert("x-work-launch", launch.to_string().parse().unwrap()); }
             let attachments = if index == 0 { vec![SubmittedImage { name: "shot.png".into(), media_type: "image/png".into(), data: picture.into() }] } else { Vec::new() };
-            let Json(receipt) = create(State(state.clone()), headers.clone(), Json(NewWork { brief: brief.into(), workdir: root.display().to_string(), scene_id: "desktop-main".into(), attachments, defer_callback: index == 1 })).await.unwrap();
+            let Json(receipt) = create(State(state.clone()), headers.clone(), Json(NewWork { brief: brief.into(), workdir: root.display().to_string(), scene_id: "desktop-main".into(), attachments, file_receipts: Vec::new(), defer_callback: index == 1 })).await.unwrap();
             let ledger = state.host.subagent.ledger.lock().await;
             let task = ledger.task(receipt["task_id"].as_str().unwrap()).unwrap();
             assert_eq!(task.scene_id.as_deref(), Some("desktop-main"));
@@ -397,7 +554,7 @@ mod tests {
         let repeat = |key: uuid::Uuid| {
             let mut headers = headers.clone();
             headers.insert("x-work-launch", key.to_string().parse().unwrap());
-            create(State(state.clone()), headers, Json(NewWork { brief: "Repeated dispatch".into(), workdir: root.display().to_string(), scene_id: "desktop-main".into(), attachments: Vec::new(), defer_callback: false }))
+            create(State(state.clone()), headers, Json(NewWork { brief: "Repeated dispatch".into(), workdir: root.display().to_string(), scene_id: "desktop-main".into(), attachments: Vec::new(), file_receipts: Vec::new(), defer_callback: false }))
         };
         let Json(replayed) = repeat(launch).await.unwrap();
         assert_eq!(replayed["task_id"], accepted["task_id"]);
@@ -454,7 +611,7 @@ mod tests {
     #[tokio::test]
     async fn desktop_controls_require_capability_and_preserve_tool_policy() {
         let config = PortalConfig::default();
-        let state = WorkState { host: ToolHost::new(&config), token: "private-work-capability".into() };
+        let state = WorkState { host: ToolHost::new(&config), token: "private-work-capability".into(), uploads: Default::default() };
         let denied = cancel(State(state.clone()), Path("sub_unknown".into()), HeaderMap::new()).await.unwrap_err();
         assert_eq!(denied.0, StatusCode::UNAUTHORIZED);
         let mut headers = HeaderMap::new();
@@ -479,7 +636,7 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
         let host = ToolHost::new(&PortalConfig::default());
         host.set_callback_config(format!("http://{address}/api/callback"), "fixture-token".into(), "Test Portal".into());
-        let state = WorkState { host, token: "private-work-capability".into() };
+        let state = WorkState { host, token: "private-work-capability".into(), uploads: Default::default() };
         let body = |executor: &str| NativeResult {
             task_id: format!("agent_{executor}_session"), event_id: format!("agent_{executor}_session:turn"),
             scene_id: "desktop-main".into(), executor: executor.into(), title: "Work title".into(),
