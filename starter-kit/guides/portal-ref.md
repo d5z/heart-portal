@@ -139,6 +139,12 @@ For example, `{"path":"lines.txt","content":"first\\nsecond","unescape":true}`
 writes two lines. Without `unescape`, that example writes a literal `\n`.
 For binary files, use `encoding: "base64"`; `unescape` does not affect base64.
 
+`portal_file_write` defaults to UTF-8 without adding a BOM. For a CSV that
+will be opened directly in Windows Excel, use
+`{"path":"report.csv","content":"姓名,城市\r\n","encoding":"utf-8-sig"}`.
+This adds the UTF-8 BOM on overwrite or on the first append to a new or empty
+file. Appending to a nonempty file preserves its existing header.
+
 ## Environment and service troubleshooting
 
 New installations use `~/.heart-portal/portal.toml`. Existing explicit configs,

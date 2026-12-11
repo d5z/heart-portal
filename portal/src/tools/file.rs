@@ -9,6 +9,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use tracing::debug;
 
+const UTF8: &str = "utf8";
+const UTF8_ALIAS: &str = "utf-8";
+const UTF8_SIG: &str = "utf-8-sig";
+const BASE64: &str = "base64";
+const BOM: &str = "\u{feff}";
+pub(super) const WRITE_ENCODINGS: &[&str] = &[UTF8, UTF8_ALIAS, UTF8_SIG, BASE64];
+
 // Serialize mutations of the same canonical file, while unrelated files remain concurrent.
 fn mutation_lock(path: &Path) -> Arc<tokio::sync::Mutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<tokio::sync::Mutex<()>>>>> = OnceLock::new();
@@ -25,12 +32,12 @@ fn mutation_lock(path: &Path) -> Arc<tokio::sync::Mutex<()>> {
     lock
 }
 
-async fn bounded_bytes(config: &PortalConfig, path: &Path, limit: usize) -> Result<Vec<u8>> {
+async fn bounded_bytes(config: &PortalConfig, path: &Path, limit: usize) -> std::io::Result<Vec<u8>> {
     let path = path.to_path_buf();
     let unrestricted = config.security.permission_mode == crate::config::PermissionMode::FullAccess;
-    Ok(tokio::task::spawn_blocking(move || if unrestricted {
+    tokio::task::spawn_blocking(move || if unrestricted {
         crate::bounded_file::read(&path, limit)
-    } else { crate::bounded_file::read_single_link(&path, limit) }).await??)
+    } else { crate::bounded_file::read_single_link(&path, limit) }).await?
 }
 
 fn checksum(bytes: &[u8]) -> String {
@@ -46,7 +53,7 @@ fn check_revision(arguments: &Value, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-async fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+async fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use tokio::io::AsyncWriteExt;
     struct Temporary(PathBuf);
     impl Drop for Temporary {
@@ -69,6 +76,18 @@ async fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     drop(file);
     tokio::fs::rename(&temp.0, path).await?;
     Ok(())
+}
+
+#[cfg(windows)]
+fn overwrite_hint(error: &std::io::Error) -> &'static str {
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
+    match error.raw_os_error().map(|code| code as u32) {
+        Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION) =>
+            " 目标文件可能正被其他程序占用，请关闭后重试。",
+        Some(ERROR_ACCESS_DENIED) =>
+            " 请检查目标文件是否已在其他程序中打开，以及是否有权限替换该文件。",
+        _ => "",
+    }
 }
 
 fn write_result(path: &Path, bytes: &[u8], message: String) -> Value {
@@ -529,20 +548,20 @@ pub async fn write(config: &PortalConfig, arguments: Value) -> Result<Value> {
         .and_then(super::value_as_bool)
         .unwrap_or(false);
 
-    let encoding = arguments
-        .get("encoding")
-        .and_then(|v| v.as_str())
-        .unwrap_or("utf8");
+    let encoding = match arguments.get("encoding") {
+        None => UTF8,
+        Some(value) => value.as_str().context("encoding must be a string")?,
+    };
 
     // Decode content based on encoding
-    let bytes: Vec<u8> = match encoding {
-        "base64" => {
+    let mut bytes = match encoding {
+        BASE64 => {
             use base64::Engine;
             base64::engine::general_purpose::STANDARD
                 .decode(raw_content)
                 .map_err(|e| anyhow::anyhow!("Invalid base64 content: {}", e))?
         }
-        _ => {
+        UTF8 | UTF8_ALIAS | UTF8_SIG => {
             let text = if unescape {
                 unescape_backslash_sequences(raw_content)
             } else {
@@ -550,7 +569,30 @@ pub async fn write(config: &PortalConfig, arguments: Value) -> Result<Value> {
             };
             text.into_bytes()
         }
+        _ => anyhow::bail!("Unsupported encoding {encoding:?}. Expected one of: {}", WRITE_ENCODINGS.join(", ")),
     };
+
+    let path = resolve_write_path(config, path_str)?;
+    authorize_write(config, &path)?;
+    let lock = mutation_lock(&path);
+    let _guard = lock.lock().await;
+    if encoding == UTF8_SIG {
+        // Decide under the same lock as the append, including the first append to a new file.
+        let needs_bom = if append {
+            match tokio::fs::metadata(&path).await {
+                Ok(metadata) => metadata.len() == 0,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                Err(e) => return Err(e.into()),
+            }
+        } else {
+            true
+        };
+        match (needs_bom, bytes.starts_with(BOM.as_bytes())) {
+            (true, false) => { bytes.splice(..0, BOM.bytes()); }
+            (false, true) => { bytes.drain(..BOM.len()); }
+            _ => {}
+        }
+    }
 
     if bytes.len() > config.security.max_file_size {
         anyhow::bail!(
@@ -560,15 +602,18 @@ pub async fn write(config: &PortalConfig, arguments: Value) -> Result<Value> {
         );
     }
 
-    let path = resolve_write_path(config, path_str)?;
-    authorize_write(config, &path)?;
-    let lock = mutation_lock(&path);
-    let _guard = lock.lock().await;
+    let write_error = |error: std::io::Error| {
+        #[cfg(windows)]
+        let hint = if append { "" } else { overwrite_hint(&error) };
+        #[cfg(not(windows))]
+        let hint = "";
+        anyhow::anyhow!("Failed to write {}: {error}{hint}", path.display())
+    };
     if arguments.get("expected_sha256").is_some() {
-        check_revision(
-            &arguments,
-            &bounded_bytes(config, &path, config.security.max_file_size).await?,
-        )?;
+        let current = bounded_bytes(config, &path, config.security.max_file_size)
+            .await
+            .map_err(write_error)?;
+        check_revision(&arguments, &current)?;
     }
     let mode_label = if append { "append" } else { "write" };
     debug!(
@@ -581,7 +626,7 @@ pub async fn write(config: &PortalConfig, arguments: Value) -> Result<Value> {
     );
 
     if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
+        tokio::fs::create_dir_all(parent).await.map_err(write_error)?;
     }
 
     if append {
@@ -602,9 +647,7 @@ pub async fn write(config: &PortalConfig, arguments: Value) -> Result<Value> {
             .await
             .map_err(|e| anyhow::anyhow!("Failed to flush {}: {}", path.display(), e))?;
     } else {
-        atomic_write(&path, &bytes)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to write {}: {}", path.display(), e))?;
+        atomic_write(&path, &bytes).await.map_err(write_error)?;
     }
 
     let verb = if append { "Appended" } else { "Written" };
@@ -999,6 +1042,74 @@ mod harness_tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[tokio::test]
+    async fn signed_utf8_appends_one_header_and_counts_the_bytes_written() {
+        let (dir, config) = Workspace::new();
+        let args = serde_json::json!({"path":"rows.csv","encoding":"utf-8-sig","append":true,"content":"行\n"});
+        let (first, second) = tokio::join!(write(&config, args.clone()), write(&config, args));
+        let total = first.unwrap()["bytes_written"].as_u64().unwrap()
+            + second.unwrap()["bytes_written"].as_u64().unwrap();
+        let target = dir.0.join("rows.csv");
+        let expected = "\u{feff}行\n行\n";
+        assert_eq!(std::fs::read(&target).unwrap(), expected.as_bytes());
+        assert_eq!(total, expected.len() as u64);
+
+        let saved = write(&config, serde_json::json!({"path":"rows.csv","encoding":"utf-8-sig","content":"\u{feff}列"})).await.unwrap();
+        let expected = "\u{feff}列";
+        assert_eq!(std::fs::read(&target).unwrap(), expected.as_bytes());
+        assert_eq!(saved["bytes"], expected.len());
+        assert_eq!(saved["sha256"], checksum(expected.as_bytes()));
+    }
+
+    #[tokio::test]
+    async fn utf8_sig_respects_existing_plain_text_and_the_write_limit() {
+        let (dir, mut config) = Workspace::new();
+        let target = dir.0.join("data.txt");
+        config.security.max_file_size = "甲".len();
+        write(&config, serde_json::json!({"path":"data.txt","content":"甲"})).await.unwrap();
+        let args = serde_json::json!({"path":"data.txt","content":"乙","encoding":"utf-8-sig"});
+        assert!(write(&config, args.clone()).await.unwrap_err().to_string().contains("too large"));
+        let mut append = args;
+        append["append"] = true.into();
+        write(&config, append).await.unwrap();
+        assert!(write(&config, serde_json::json!({"path":"data.txt","content":"丙","encoding":"invalid"})).await.is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), "甲乙".as_bytes());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn overwrite_hints_distinguish_windows_errors() {
+        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_DISK_FULL, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
+        let hint = |code| overwrite_hint(&std::io::Error::from_raw_os_error(code as i32));
+        assert!(hint(ERROR_SHARING_VIOLATION).contains("占用"));
+        assert_eq!(hint(ERROR_LOCK_VIOLATION), hint(ERROR_SHARING_VIOLATION));
+        assert!(hint(ERROR_ACCESS_DENIED).contains("权限"));
+        assert!(hint(ERROR_DISK_FULL).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn checked_overwrite_reports_a_sharing_violation_and_retries_after_close() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+
+        let (dir, config) = Workspace::new();
+        let path = dir.0.join("checked.csv");
+        std::fs::write(&path, b"original").unwrap();
+        let args = serde_json::json!({
+            "path": "checked.csv", "content": "updated", "expected_sha256": checksum(b"original")
+        });
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        let message = write(&config, args.clone()).await.unwrap_err().to_string();
+        let system_error = std::io::Error::from_raw_os_error(ERROR_SHARING_VIOLATION as i32);
+        assert!(message.contains(&system_error.to_string()), "{message}");
+        assert!(message.contains("checked.csv") && message.contains("占用"), "{message}");
+        drop(held);
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        write(&config, args).await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"updated");
     }
 
     #[tokio::test]
