@@ -721,8 +721,8 @@ impl ToolHost {
             "portal_web_fetch" => anyhow::ensure!(self.config.tools.web_fetch, "Web fetch is disabled"),
             _ => {},
         }
-        // Snapshot the policy before planning. An open approval keeps its exact
-        // scope, even if Desktop changes the policy while the user is deciding.
+        // A displayed approval keeps its original scope. A queued request
+        // may reach Desktop after the user has changed the signed policy.
         let mut invocation_config = self.config.clone();
         let mut live_permission_mode = false;
         if invocation_config.security.permission_mode == crate::config::PermissionMode::Supervised {
@@ -747,6 +747,12 @@ impl ToolHost {
                 let approved = self.client_handler.handle_client_command("security-approve", &request, scene_id).await;
                 match approved {
                     Ok(answer) if answer == "allow-once" => info!(tool = tool_name, allowed = true, outcome = "allowed", "tool approval resolved"),
+                    Ok(answer) if answer == "use-current-mode" && live_permission_mode => {
+                        anyhow::ensure!(
+                            self.client_handler.live_permission_mode().await == Some(crate::config::PermissionMode::FullAccess),
+                            "Full access could not be verified; operation was not executed"
+                        );
+                    }
                     Ok(answer) if answer == "deny" => {
                         info!(tool = tool_name, allowed = false, outcome = "denied", "tool approval resolved");
                         anyhow::bail!("Tool approval denied by user; operation was not executed. Ask again only if the user wants to proceed.");

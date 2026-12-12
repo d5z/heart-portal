@@ -28,6 +28,32 @@ impl ClientHandler for Approver {
 }
 
 #[tokio::test]
+async fn queued_call_requires_verified_full_access_before_skipping_the_prompt() {
+    struct Queued(std::sync::atomic::AtomicBool, bool);
+    impl ClientHandler for Queued {
+        fn live_permission_mode(&self) -> Pin<Box<dyn Future<Output = Option<PermissionMode>> + Send + '_>> {
+            Box::pin(async move {
+                let changed = self.0.load(std::sync::atomic::Ordering::Relaxed) && self.1;
+                Some(if changed { PermissionMode::FullAccess } else { PermissionMode::Supervised })
+            })
+        }
+        fn handle_client_command<'a>(&'a self, verb: &'a str, _: &'a str, _: Option<&'a str>)
+            -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
+            assert_eq!(verb, "security-approve");
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+            Box::pin(async { Ok("use-current-mode".into()) })
+        }
+    }
+    for verified in [false, true] {
+        let (_root, config) = fixture(PermissionMode::Supervised);
+        let host = ToolHost::new(&config).with_client_handler(Arc::new(Queued(false.into(), verified)));
+        let write = host.call("portal_file_write", json!({"path":"report.txt","content":"ready"})).await;
+        assert_eq!(write.is_ok(), verified);
+        assert_eq!(config.security.workspace_root.join("report.txt").exists(), verified);
+    }
+}
+
+#[tokio::test]
 async fn remote_subagent_setup_still_requires_approval() {
     for mode in [PermissionMode::ReadOnly, PermissionMode::Supervised] {
         let (_f, config) = fixture(mode);
