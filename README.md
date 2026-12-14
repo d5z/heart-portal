@@ -77,9 +77,9 @@ Download the latest binary from [Releases](https://github.com/d5z/heart-portal/r
 
 | Platform | Binary |
 |----------|--------|
-| macOS (Apple Silicon) | `heart-portal-aarch64-apple-darwin` |
-| macOS (Intel) | `heart-portal-x86_64-apple-darwin` |
-| Linux (x86_64) | `heart-portal-x86_64-unknown-linux-musl` |
+| macOS (Apple Silicon) | `heart-portal-macos-arm64` |
+| macOS (Intel) | `heart-portal-macos-x86_64` |
+| Linux (x86_64) | `heart-portal-linux-x86_64` |
 | Windows | `heart-portal-windows-x86_64.exe` |
 
 ```bash
@@ -388,7 +388,11 @@ cargo build --release
 
 ## License
 
-MIT
+Heart Portal is distributed under the [Apache License 2.0](LICENSE).
+See [NOTICE](NOTICE) for attribution and the original MIT terms for previously
+published code. Run `heart-portal --license` to read both files offline.
+For enterprise deployments and custom builds, see the
+[brand guidelines](https://github.com/d5z/portal-desktop/blob/main/BRAND_GUIDELINES.md).
 
 ---
 

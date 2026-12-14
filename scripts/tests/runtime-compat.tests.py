@@ -30,6 +30,11 @@ class RuntimeCompatibilityTests(unittest.TestCase):
                     if not key.startswith(('PORTAL_', 'HEART_PORTAL_'))}
         self.env.update(HOME=str(self.home), USERPROFILE=str(self.home))
 
+    def test_standalone_binary_includes_license_and_notices(self):
+        output = subprocess.check_output([str(BINARY), '--license'], cwd=self.root, env=self.env, timeout=10)
+        self.assertEqual(output, (REPO / 'LICENSE').read_bytes() + b'\n' + (REPO / 'NOTICE').read_bytes())
+        self.assertFalse((self.home / '.heart-portal/portal.toml').exists())
+
     def test_local_subagent_setup_preserves_all_permission_modes(self):
         # An existing local executable stands in for pi: setup must only save
         # configuration, without installing packages or starting a model.

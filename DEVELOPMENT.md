@@ -46,13 +46,11 @@ cp target/release/heart-portal /tmp/heart-portal-macos-arm64
 cargo build --release --target x86_64-unknown-linux-musl
 cp target/x86_64-unknown-linux-musl/release/heart-portal /tmp/heart-portal-linux-x86_64
 
-# 4. 创建 GitHub release
-gh release create v0.X.0 \
-  /tmp/heart-portal-macos-arm64 \
-  /tmp/heart-portal-linux-x86_64 \
-  --title "v0.X.0 — <title>" \
-  --notes "changelog..."
+# 4. 核对内嵌的 LICENSE 和 NOTICE
+target/release/heart-portal --license
 ```
+
+按[发布清单](docs/RELEASE.md)推送标签。Release 工作流会将该版本的 `LICENSE`、`NOTICE` 与各平台的可执行文件一起发布。
 
 ## 部署到 being 的机器
 

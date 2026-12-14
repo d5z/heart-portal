@@ -63,6 +63,9 @@ use crate::tools::ToolHost;
     about = "Heart Portal — Being's gateway to the world"
 )]
 struct Cli {
+    /// Print the license and attribution notices, then exit
+    #[arg(long, exclusive = true)]
+    license: bool,
     /// Prepare the stable user installation for OS installers without starting it
     #[arg(long, hide = true)]
     install_user_runtime: bool,
@@ -204,6 +207,14 @@ async fn main() -> Result<()> {
     }
     let runtime_started = std::time::Instant::now();
     let cli = Cli::parse();
+    if cli.license {
+        print!(
+            "{}\n{}",
+            include_str!("../../LICENSE"),
+            include_str!("../../NOTICE")
+        );
+        return Ok(());
+    }
     #[cfg(any(windows, target_os = "macos"))]
     let runtime_overrides = cli.runtime_overrides();
     #[cfg(windows)]

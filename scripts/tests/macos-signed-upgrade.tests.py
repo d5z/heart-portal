@@ -32,7 +32,7 @@ def main():
         root = Path(temporary)
         source = root / 'source'
         source.mkdir()
-        for name in ('Cargo.toml', 'Cargo.lock', 'portal.example.toml', 'LICENSE'):
+        for name in ('Cargo.toml', 'Cargo.lock', 'portal.example.toml', 'LICENSE', 'NOTICE'):
             shutil.copy2(REPO / name, source)
         for name in ('portal', 'scripts'):
             shutil.copytree(REPO / name, source / name, ignore=shutil.ignore_patterns('target', '__pycache__'))

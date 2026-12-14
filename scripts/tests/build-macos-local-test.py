@@ -60,7 +60,7 @@ def main():
     (REPO / 'target').mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='macos-user-source-', dir=REPO / 'target') as temporary:
         fixture = Path(temporary)
-        for name in ('Cargo.toml', 'Cargo.lock', 'portal.example.toml', 'LICENSE'):
+        for name in ('Cargo.toml', 'Cargo.lock', 'portal.example.toml', 'LICENSE', 'NOTICE'):
             shutil.copy2(REPO / name, fixture)
         shutil.copytree(REPO / 'portal', fixture / 'portal', ignore=shutil.ignore_patterns('target'))
         shutil.copytree(REPO / 'scripts', fixture / 'scripts', ignore=shutil.ignore_patterns('__pycache__'))

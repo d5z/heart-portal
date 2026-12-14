@@ -22,7 +22,9 @@ $package = Join-Path $dist 'heart-portal-windows-x86_64'
 [IO.Directory]::CreateDirectory((Join-Path $package 'scripts')) | Out-Null
 Copy-Item -LiteralPath $exe -Destination (Join-Path $package 'heart-portal.exe') -Force
 Copy-Item -LiteralPath $exe -Destination (Join-Path $dist 'heart-portal-windows-x86_64.exe') -Force
-Copy-Item -LiteralPath (Join-Path $Root 'portal.example.toml') -Destination $package -Force
+foreach ($name in @('portal.example.toml', 'LICENSE', 'NOTICE')) {
+    Copy-Item -LiteralPath (Join-Path $Root $name) -Destination $package -Force
+}
 foreach ($name in @('portal-lifecycle.ps1', 'portal-supervisor.ps1', 'portal-supervisor-bootstrap.ps1', 'portal-supervisor-hidden.vbs', 'portal-task-common.ps1', 'install-portal-task.ps1', 'install-portal-windows.ps1', 'uninstall-portal-task.ps1')) {
     Copy-Item -LiteralPath (Join-Path $Root "scripts\$name") -Destination (Join-Path $package 'scripts') -Force
 }

@@ -20,12 +20,14 @@
       cargo build --release --target x86_64-apple-darwin             # macOS x86_64
       cargo build --release --target x86_64-unknown-linux-musl       # Linux x86_64
 □ 4. git tag vX.Y.Z + push tag
-□ 5. gh release create vX.Y.Z ... --title "vX.Y.Z — Title" --notes "..."
-      上传三个 binary: heart-portal-darwin-arm64, heart-portal-darwin-x86_64, heart-portal-linux-x86_64
+□ 5. 确认 Release 工作流已上传标签对应的 LICENSE、NOTICE 和四个可执行文件
+      heart-portal-macos-arm64、heart-portal-macos-x86_64
+      heart-portal-linux-x86_64、heart-portal-windows-x86_64.exe
 □ 6. Town portal_info 更新（version + changelog）
       编辑 town/src/main.rs portal_info()
       cargo build + scp + systemctl restart town-server
 □ 7. 验证
+      heart-portal --license  (核对许可与历史署名)
       heart-portal --upgrade  (本地测)
       curl -sk https://beings.town/api/portal | python3 -c "..."  (Town 验证)
 ```

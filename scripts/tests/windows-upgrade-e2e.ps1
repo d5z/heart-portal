@@ -10,9 +10,10 @@ $nextVersion = '{0}.{1}.{2}' -f $parts[0], $parts[1], ([int]$parts[2] + 1)
 $fixture = Join-Path $repo ('target\upgrade-e2e-source-' + [guid]::NewGuid().ToString('N'))
 [IO.Directory]::CreateDirectory((Join-Path $fixture 'portal')) | Out-Null
 [IO.Directory]::CreateDirectory((Join-Path $fixture 'scripts')) | Out-Null
-foreach ($name in @('Cargo.toml','Cargo.lock','portal.example.toml')) { Copy-Item -LiteralPath (Join-Path $repo $name) -Destination $fixture }
+foreach ($name in @('Cargo.toml','Cargo.lock','portal.example.toml','LICENSE','NOTICE')) { Copy-Item -LiteralPath (Join-Path $repo $name) -Destination $fixture }
 Copy-Item -LiteralPath (Join-Path $repo 'portal\src') -Destination (Join-Path $fixture 'portal') -Recurse
 Copy-Item -LiteralPath (Join-Path $repo 'portal\Cargo.toml') -Destination (Join-Path $fixture 'portal')
+Copy-Item -LiteralPath (Join-Path $repo 'portal\build.rs') -Destination (Join-Path $fixture 'portal')
 Get-ChildItem -LiteralPath (Join-Path $repo 'scripts') -File | Where-Object { $_.Extension -in @('.ps1','.vbs') } | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $fixture 'scripts') }
 $manifestPath = Join-Path $fixture 'portal\Cargo.toml'
 $manifest = [IO.File]::ReadAllText($manifestPath).Replace(('version = "{0}"' -f $version), ('version = "{0}"' -f $nextVersion))

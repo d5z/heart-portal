@@ -83,6 +83,8 @@ def main():
         signing += ['--keychain', args.keychain]
     run(['/usr/bin/codesign', '--force', *signing, '--identifier', IDENTIFIER, '--options', 'runtime', raw])
     signature = verify_release_signature(raw)
+    for name in ('LICENSE', 'NOTICE'):
+        shutil.copy2(REPO / name, out)
     report = {'version': version, 'architecture': slug, 'identity': IDENTITY, 'identifier': IDENTIFIER,
               'notarized': False,
               **signature,
