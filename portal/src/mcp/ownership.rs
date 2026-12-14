@@ -12,17 +12,19 @@ pub(crate) struct ProcessOwner {
     sandbox_pid: Option<u32>,
     #[cfg(unix)]
     group: i32,
+    #[cfg(unix)]
+    command_pid: i32,
 }
 
 impl ProcessOwner {
     #[cfg(unix)]
-    fn exit_observed(&self) -> std::io::Result<bool> {
+    fn exit_observed(pid: i32) -> std::io::Result<bool> {
         loop {
             let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
             let result = unsafe {
                 libc::waitid(
                     libc::P_PID,
-                    self.group as libc::id_t,
+                    pid as libc::id_t,
                     &mut info,
                     libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
                 )
@@ -39,7 +41,7 @@ impl ProcessOwner {
 
     #[cfg(unix)]
     pub async fn wait_unreaped(&self) -> std::io::Result<()> {
-        while !self.exit_observed()? {
+        while !Self::exit_observed(self.command_pid)? {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         Ok(())
@@ -51,6 +53,39 @@ impl ProcessOwner {
 
     pub(crate) fn spawn_exec(command: &mut Command) -> Result<(Child, Self)> {
         Self::spawn_owned(command, false)
+    }
+
+    pub(crate) fn spawn_tool(command: &mut Command) -> Result<(Child, Self)> {
+        #[cfg(not(unix))]
+        return Self::spawn_exec(command);
+
+        #[cfg(unix)]
+        {
+            use std::process::Stdio;
+
+            // Drop cannot run if Portal is killed. Start a private group before
+            // launching the tool. Its leader waits on a pipe held only by Portal
+            // and on EOF signals its own group, never a PID from saved state.
+            let mut guard = Command::new("/bin/sh");
+            guard
+                .env_clear()
+                .current_dir("/")
+                .args(["-c", "trap '' TERM HUP INT; read -r unused; kill -KILL 0"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let (mut leader, mut owner) = Self::spawn_exec(&mut guard)?;
+            let child = command.process_group(owner.group).spawn()?;
+            owner.command_pid = child.id().expect("newly spawned tool") as i32;
+            // Child::wait closes stdin unless we take it first. Reap the leader
+            // even when a completed background session is retained for log reads.
+            let lifetime = leader.stdin.take();
+            tokio::spawn(async move {
+                let _ = leader.wait().await;
+                drop(lifetime);
+            });
+            Ok((child, owner))
+        }
     }
 
     fn spawn_owned(command: &mut Command, _kit: bool) -> Result<(Child, Self)> {
@@ -86,6 +121,7 @@ impl ProcessOwner {
                 Self {
                     stopped: AtomicBool::new(false),
                     group,
+                    command_pid: group,
                 },
             ))
         }
@@ -104,7 +140,7 @@ impl ProcessOwner {
             // McpConnection never waits/reaps before this one-shot cleanup.
             // The unreaped child pins its PID (and therefore its group number).
             // If ownership has already been lost, never signal a reusable ID.
-            if self.exit_observed().is_ok() {
+            if Self::exit_observed(self.group).is_ok() {
                 unsafe {
                     libc::kill(-self.group, libc::SIGKILL);
                 }
@@ -119,7 +155,7 @@ impl ProcessOwner {
     /// to SIGKILL without falling back to a reused PID.
     #[cfg(unix)]
     pub fn signal(&self, signal: libc::c_int) {
-        if self.stopped.load(Ordering::Acquire) || self.exit_observed().is_err() {
+        if self.stopped.load(Ordering::Acquire) || Self::exit_observed(self.group).is_err() {
             return;
         }
         unsafe {
@@ -162,11 +198,13 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(owner.exit_observed().unwrap());
+        assert!(ProcessOwner::exit_observed(owner.group).unwrap());
         owner.terminate();
         assert!(child.wait().await.unwrap().success());
         assert_eq!(
-            owner.exit_observed().unwrap_err().raw_os_error(),
+            ProcessOwner::exit_observed(owner.group)
+                .unwrap_err()
+                .raw_os_error(),
             Some(libc::ECHILD)
         );
         owner.terminate(); // Repeated cleanup cannot signal the now-reusable ID.
@@ -179,7 +217,9 @@ mod tests {
         let (mut child, owner) = ProcessOwner::spawn(&mut command).unwrap();
         child.wait().await.unwrap();
         assert_eq!(
-            owner.exit_observed().unwrap_err().raw_os_error(),
+            ProcessOwner::exit_observed(owner.group)
+                .unwrap_err()
+                .raw_os_error(),
             Some(libc::ECHILD)
         );
         owner.terminate();

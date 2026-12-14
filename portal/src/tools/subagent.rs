@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use crate::config::{SUBAGENT_PROVIDERS, SUBAGENT_THINKING_LEVELS};
 use crate::subagent::{
-    Budget, ModelConfigUpdate, SpawnRequest, SubagentManager, DEFAULT_LOG_LIMIT,
+    Budget, CapacityReached, ModelConfigUpdate, SpawnRequest, SubagentManager, DEFAULT_LOG_LIMIT,
     DEFAULT_SESSION_KEY, SETUP_GUIDANCE,
 };
 use crate::tools::{value_as_bool, value_as_u64, ToolInfo};
@@ -251,7 +251,14 @@ pub(crate) async fn handle_with_images(
     // errors: the being can read them and choose differently.
     Ok(match result {
         Ok(value) => ok(&value)?,
-        Err(e) => err(&format!("{e:#}")),
+        Err(e) => {
+            let mut reply = err(&format!("{e:#}"));
+            if let Some(CapacityReached(limit)) = e.downcast_ref() {
+                reply["structuredContent"] =
+                    json!({"code": "subagent_capacity_reached", "capacity": limit});
+            }
+            reply
+        }
     })
 }
 

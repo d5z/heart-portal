@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::ChildStdin;
-use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore};
 use tokio::time;
 use tracing::{debug, warn};
 
@@ -34,7 +34,7 @@ const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct ProcessManager {
     sessions: Arc<AsyncMutex<HashMap<String, ManagedProcess>>>,
-    max_sessions: usize,
+    slots: Arc<Semaphore>,
     max_output_bytes: usize,
     callback: HeartCallback,
 }
@@ -289,7 +289,7 @@ impl ProcessManager {
     pub fn new(callback: HeartCallback) -> Self {
         Self {
             sessions: Arc::new(AsyncMutex::new(HashMap::new())),
-            max_sessions: DEFAULT_MAX_SESSIONS,
+            slots: Arc::new(Semaphore::new(DEFAULT_MAX_SESSIONS)),
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
             callback,
         }
@@ -325,22 +325,13 @@ impl ProcessManager {
     ) -> Result<SessionInfo> {
         validate_exec_allowlist(command, &config.security.exec_allowlist)?;
 
-        let running = {
-            let g = self.sessions.lock().await;
-            let mut n = 0;
-            for s in g.values() {
-                if matches!(*s.status.lock().await, ProcessStatus::Running) {
-                    n += 1;
-                }
-            }
-            n
-        };
-        if running >= self.max_sessions {
-            anyhow::bail!(
-                "Maximum concurrent background sessions ({}) reached",
-                self.max_sessions
-            );
-        }
+        // Reserve before spawning: concurrent calls can all pass a session count
+        // check while the first child is still being created.
+        let slot = self.slots.clone().try_acquire_owned().map_err(|_| {
+            anyhow::anyhow!(
+                "Maximum concurrent background sessions ({DEFAULT_MAX_SESSIONS}) reached"
+            )
+        })?;
 
         let session_id = format!("sess_{}", uuid::Uuid::new_v4());
         let output = Arc::new(AsyncMutex::new(OutputBuffer::new(self.max_output_bytes)));
@@ -356,7 +347,7 @@ impl ProcessManager {
             cmd.env(k, v);
         }
 
-        let (mut child, process_owner) = crate::mcp::ProcessOwner::spawn_exec(&mut cmd)?;
+        let (mut child, process_owner) = crate::mcp::ProcessOwner::spawn_tool(&mut cmd)?;
         let process_owner = Arc::new(process_owner);
         let pid = child.id().unwrap_or_else(|| {
             tracing::warn!("Failed to get child process ID");
@@ -453,6 +444,7 @@ impl ProcessManager {
             stdin_wait.lock().await.take();
             let mut st = st_b.lock().await;
             *st = ProcessStatus::Exited(code);
+            drop(slot);
             drop(st);
 
             // Pollers first: they are waiting on this notify right now.
@@ -797,6 +789,40 @@ impl ProcessManager {
 mod tests {
     use super::*;
     use crate::heart_callback::{payload_with_tail, tail};
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_spawns_reserve_capacity_before_creating_processes() {
+        let manager = Arc::new(ProcessManager::new(HeartCallback::new()));
+        let _busy = manager
+            .slots
+            .try_acquire_many((DEFAULT_MAX_SESSIONS - 1) as u32)
+            .unwrap();
+        let barrier = Arc::new(tokio::sync::Barrier::new(4));
+        let mut calls = tokio::task::JoinSet::new();
+        for _ in 0..4 {
+            let manager = manager.clone();
+            let barrier = barrier.clone();
+            calls.spawn(async move {
+                let mut config = PortalConfig::default();
+                config.security.workspace_root = std::env::current_dir().unwrap();
+                barrier.wait().await;
+                manager.spawn(&config, "sleep 20", ".", &[]).await
+            });
+        }
+        let mut started = 0;
+        while let Some(call) = calls.join_next().await {
+            match call.unwrap() {
+                Ok(_) => started += 1,
+                Err(error) => assert!(error.to_string().contains("Maximum concurrent"), "{error}"),
+            }
+        }
+        manager.kill_all().await;
+        assert_eq!(started, 1);
+        let mut config = PortalConfig::default();
+        config.security.workspace_root = std::env::current_dir().unwrap();
+        manager.spawn(&config, "exit 0", ".", &[]).await.unwrap();
+    }
 
     #[test]
     fn snapshot_tail_returns_last_bytes_and_total() {

@@ -275,8 +275,6 @@ impl PiDaemon {
 
     /// Create `<state_dir>` and the pi subtree, 0700 on unix (§4.10).
     pub fn prepare_dirs(&self) -> Result<()> {
-        #[cfg(unix)]
-        self.check_socket_path()?;
         for dir in [
             self.config.state_dir.clone(),
             self.pi_dir(),
@@ -360,6 +358,8 @@ impl PiDaemon {
         // A dead client is dropped so the pieces below can be replaced wholesale.
         state.client = None;
 
+        #[cfg(unix)]
+        self.check_socket_path()?;
         self.prepare_dirs()?;
 
         #[cfg(unix)]
@@ -892,6 +892,11 @@ impl PiDaemon {
                     break;
                 }
             }
+            // A stream interrupted before message_end has newer visible text
+            // than the last completed turn. Completed replies keep their full text.
+            if !streamed_text.is_empty() {
+                result.last_assistant_text = Some(streamed_text);
+            }
             (result, budget_limit)
         });
         let stderr_reader = tokio::spawn(read_stderr_tail(stderr, STDIO_STDERR_TAIL_BYTES));
@@ -903,8 +908,8 @@ impl PiDaemon {
         };
         let (exit_code, timed_out) = tokio::select! {
             Ok(()) = stop_rx => (None, false),
-            _ = time::sleep(task.timeout), if !task.timeout.is_zero() => {
-                warn!("pi task exceeded {:?}; terminating", task.timeout);
+            _ = wait_for_deadline(task.deadline) => {
+                warn!("pi task reached its deadline; terminating");
                 (None, true)
             }
             status = wait => match status {
@@ -1370,12 +1375,19 @@ pub struct StdioTask {
     /// instead, which is why this is only needed here.
     pub api_key: Option<String>,
     pub thinking: Option<String>,
-    /// Whole-task deadline. Zero leaves termination to the runner and cancellation.
-    pub timeout: Duration,
+    /// Tool discovery and execution share the deadline set at registration.
+    pub deadline: Option<time::Instant>,
     /// Rendered transcript lines, pushed as pi emits them. The run dropping
     /// the sender is the reader's signal that the task is over.
     pub transcript: Option<mpsc::UnboundedSender<String>>,
     pub activity_file: Option<PathBuf>,
+}
+
+pub(super) async fn wait_for_deadline(deadline: Option<time::Instant>) {
+    match deadline {
+        Some(at) => time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
 }
 
 pub(super) struct TaskInput {
@@ -1394,7 +1406,7 @@ pub(super) struct BuiltinRun {
 }
 
 /// What one `pi --print --mode json` run produced.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct StdioRun {
     pub result: StdioResult,
     /// `None` when pi was killed (timeout) or never reported a code.
@@ -1692,11 +1704,24 @@ mod tests {
             });
             let started = time::Instant::now();
             let activity = root.join("activity.jsonl");
-            let run = daemon.run_stdio_task(StdioTask {
-                max_turns, max_tokens, count_cache_read, prompt: "test".into(), append_system_prompt: None, workdir: root.clone(),
-                provider: None, model: None, thinking: None, api_key: None,
-                timeout: Duration::from_secs(15), transcript: None, activity_file: Some(activity.clone()),
-            }).await.unwrap();
+            let run = daemon
+                .run_stdio_task(StdioTask {
+                    max_turns,
+                    max_tokens,
+                    count_cache_read,
+                    prompt: "test".into(),
+                    append_system_prompt: None,
+                    workdir: root.clone(),
+                    provider: None,
+                    model: None,
+                    thinking: None,
+                    api_key: None,
+                    deadline: Some(started + Duration::from_secs(15)),
+                    transcript: None,
+                    activity_file: Some(activity.clone()),
+                })
+                .await
+                .unwrap();
             assert_eq!(run.budget_exhausted, budget_limit.is_some(), "{run:?}");
             assert_eq!(run.budget_limit, budget_limit);
             assert_eq!(run.result.usage.total, 10);
@@ -1816,18 +1841,20 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn an_overlong_state_dir_is_refused_with_an_actionable_message() {
-        // Binding would fail with an opaque EINVAL; say what to change instead.
-        let deep = PathBuf::from("/tmp").join("d".repeat(120));
-        let d = daemon_for(deep);
-        let err = d.prepare_dirs().unwrap_err().to_string();
+    #[tokio::test]
+    async fn only_daemon_startup_requires_a_short_socket_path() {
+        let root = temp_dir("socket");
+        let d = daemon_for(root.join("工作区".repeat(12)));
+        // The desktop stdio runner uses the same directories without a socket.
+        d.prepare_dirs().unwrap();
+        assert!(d.sessions_dir().is_dir());
+        let err = match d.ensure_running().await {
+            Ok(_) => panic!("an overlong daemon socket path must be refused"),
+            Err(error) => error.to_string(),
+        };
         assert!(err.contains("unix sockets"), "{err}");
         assert!(err.contains("state_dir"), "{err}");
-
-        // A sane path passes the check.
-        let root = temp_dir("shortpath");
-        assert!(daemon_for(root.join("s")).prepare_dirs().is_ok());
+        daemon_for(root.join("s")).check_socket_path().unwrap();
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -2188,7 +2215,7 @@ JSON
                 model: Some("deepseek/deepseek-chat-v4-0324".to_string()),
                 api_key: Some("sk-or-test".to_string()),
                 thinking: None,
-                timeout: Duration::from_secs(30),
+                deadline: Some(time::Instant::now() + Duration::from_secs(30)),
                 transcript: Some(tx), activity_file: Some(root.join("task-activity.jsonl")),
             })
             .await
@@ -2254,7 +2281,7 @@ JSON
                 model: None,
                 api_key: None,
                 thinking: None,
-                timeout: Duration::from_millis(300),
+                deadline: Some(started + Duration::from_millis(300)),
                 transcript: None, activity_file: None,
             })
             .await
@@ -2297,7 +2324,7 @@ JSON
                 model: None,
                 api_key: None,
                 thinking: None,
-                timeout: Duration::from_secs(10),
+                deadline: Some(time::Instant::now() + Duration::from_secs(10)),
                 transcript: None, activity_file: None,
             })
             .await

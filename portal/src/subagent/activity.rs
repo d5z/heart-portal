@@ -1,7 +1,13 @@
 //! Task-local execution records for the desktop sidebar, independent of sessions.
-use std::{io::Write, path::Path, time::{SystemTime, UNIX_EPOCH}};
-use serde_json::{json, Value};
 use super::protocol::{assistant_text, SessionEventBody, Usage};
+use super::PARTIAL_RESULT_BYTES;
+use serde_json::{json, Value};
+use std::{
+    io::Write,
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use tokio::io::{AsyncBufReadExt, BufReader};
 
 pub fn append(file: &Path, mut value: Value) {
     value["at"] = json!(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64);
@@ -10,6 +16,43 @@ pub fn append(file: &Path, mut value: Value) {
     #[cfg(unix)]
     { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
     if let Ok(mut out) = options.open(file) { let _ = writeln!(out, "{value}"); }
+}
+
+/// Recover only visible assistant text from the interrupted turn. A complete
+/// message replaces its deltas. Tool output and previous turns stay in the log.
+pub(super) async fn interrupted_text(path: &Path) -> std::io::Result<String> {
+    let mut reader = BufReader::new(tokio::fs::File::open(path).await?);
+    let mut line = Vec::new();
+    let mut text = String::new();
+    loop {
+        line.clear();
+        reader.read_until(b'\n', &mut line).await?;
+        if !line.ends_with(b"\n") {
+            break;
+        }
+        let Ok(event) = serde_json::from_slice::<Value>(&line) else {
+            continue;
+        };
+        match event["kind"].as_str() {
+            Some("thinking" | "turn-end" | "model-recovery") => text.clear(),
+            Some("message" | "message-delta") => {
+                if event["kind"] == "message" {
+                    text.clear();
+                }
+                if let Some(output) = event["output"].as_str() {
+                    text.push_str(output);
+                    // Compact occasionally rather than on every token. Keep an
+                    // extra byte so the caller can detect a truncated result.
+                    if text.len() > PARTIAL_RESULT_BYTES * 2 {
+                        let start = text.floor_char_boundary(text.len() - PARTIAL_RESULT_BYTES - 1);
+                        text.drain(..start);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(text)
 }
 
 fn text(value: &Value) -> String {
@@ -84,6 +127,40 @@ pub fn record(file: &Path, event: &SessionEventBody) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn interrupted_turn_recovers_only_complete_visible_events() {
+        let file = std::env::temp_dir().join(format!(
+            "subagent-interrupted-{}.jsonl",
+            uuid::Uuid::new_v4()
+        ));
+        append(&file, json!({"kind":"message","output":"previous turn"}));
+        append(&file, json!({"kind":"turn-end"}));
+        assert_eq!(interrupted_text(&file).await.unwrap(), "");
+        append(
+            &file,
+            json!({"kind":"message-delta","output":"initial attempt"}),
+        );
+        append(&file, json!({"kind":"model-recovery"}));
+        append(&file, json!({"kind":"message-delta","output":"new "}));
+        append(&file, json!({"kind":"message-delta","output":"progress"}));
+        assert_eq!(interrupted_text(&file).await.unwrap(), "new progress");
+        append(&file, json!({"kind":"message","output":"new progress"}));
+        append(
+            &file,
+            json!({"kind":"tool-result","output":"private tool output"}),
+        );
+        assert_eq!(interrupted_text(&file).await.unwrap(), "new progress");
+        append(&file, json!({"kind":"thinking"}));
+        let mut out = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .unwrap();
+        out.write_all(br#"{"kind":"message-delta","output":"incomplete"#)
+            .unwrap();
+        assert_eq!(interrupted_text(&file).await.unwrap(), "");
+        let _ = std::fs::remove_file(file);
+    }
+
     #[test]
     fn records_visible_text_deltas_without_private_thinking() {
         let file = std::env::temp_dir().join(format!("subagent-stream-{}.jsonl", uuid::Uuid::new_v4()));

@@ -330,13 +330,13 @@ impl Ledger {
 
     /// Mark every open task interrupted — the honest outcome when the daemon
     /// is gone and the work cannot be recovered.
-    pub fn interrupt_open_tasks(&mut self, error: &str) -> Vec<TaskRecord> {
+    pub fn interrupt_open_tasks(&mut self, error: &str) -> Vec<&mut TaskRecord> {
         let mut changed = Vec::new();
         for t in self.tasks.iter_mut().filter(|t| t.status().is_open()) {
             t.status = Some(LedgerTaskStatus::Interrupted);
             t.ended_ms = Some(now_ms());
             t.error = Some(error.to_string());
-            changed.push(t.clone());
+            changed.push(t);
         }
         changed
     }

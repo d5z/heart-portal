@@ -88,7 +88,7 @@ pub async fn execute(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let (mut child, owner) = crate::mcp::ProcessOwner::spawn_exec(&mut cmd)
+    let (mut child, owner) = crate::mcp::ProcessOwner::spawn_tool(&mut cmd)
         .map_err(|e| anyhow::anyhow!("Failed to execute: {}", e))?;
     let stdout_pipe = child.stdout.take().expect("piped stdout");
     let stderr_pipe = child.stderr.take().expect("piped stderr");

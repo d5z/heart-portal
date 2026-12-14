@@ -4,6 +4,7 @@ import { join, extname, sep } from 'node:path';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
 import { once } from 'node:events';
+import { isDeepStrictEqual } from 'node:util';
 
 const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
 // The stdin pipe is owned by Portal. Its EOF also arrives on an abrupt Portal exit.
@@ -145,8 +146,15 @@ try {
       });
       // Each Portal task opens its own SDK session. A later prompt in the
       // saved conversation runs Pi's preflight compaction before inference.
-      pi.on('session_before_compact', () => {
+      pi.on('session_before_compact', ({ preparation }) => {
         if (completedReply && !session.agent.hasQueuedMessages()) return { cancel: true };
+        // Pi 0.65 discards the previous summary when only a split turn remains.
+        // Update that summary with the prefix, keeping the same recent messages.
+        if (preparation.previousSummary && preparation.isSplitTurn && !preparation.messagesToSummarize.length) {
+          preparation.messagesToSummarize = preparation.turnPrefixMessages;
+          preparation.turnPrefixMessages = [];
+          preparation.isSplitTurn = false;
+        }
       });
     }],
     agentsFilesOverride: ({ agentsFiles }) => ({
@@ -233,6 +241,31 @@ try {
     throw new Error(imageInputUnsupported);
   await session.bindExtensions({ onError: ({ error }) => write({ type: 'extension_error', error }) });
 
+  // Each worker owns one session. Pi's compactor calls completeSimple directly,
+  // bypassing agent events, and otherwise accepts even empty or truncated text.
+  const { getApiProvider, registerApiProvider } = await import(new URL('../../pi-ai/dist/index.js', cli));
+  const api = getApiProvider(session.model.api);
+  registerApiProvider({
+    ...api,
+    streamSimple(...args) {
+      const stream = api.streamSimple(...args);
+      if (!session.isCompacting) return stream;
+      const result = stream.result();
+      stream.result = async () => {
+        for await (const event of stream) {
+          if (event.delta && (event.type === 'text_delta' || event.type === 'thinking_delta')) write({ type: 'model_progress' });
+        }
+        const message = await result;
+        if (message.stopReason === 'length') throw new Error('The context summary reached the model output limit.');
+        if (message.stopReason === 'stop' && !message.content.some(part => part.type === 'text' && part.text.trim())) {
+          throw new Error('The model returned an empty context summary.');
+        }
+        return message;
+      };
+      return stream;
+    },
+  });
+
   for (const message of session.messages) rememberPrintedProtocol(message);
   const images = resumeRetry ? undefined : await loadImages(imagePaths);
 
@@ -242,6 +275,9 @@ try {
   let expectContinuation = false;
   let turn;
   let modelError;
+  let compactionError;
+  let failedTools;
+  let repeatedToolError;
   let incompleteTurn;
   let pendingWebCalls = 0;
   let oversizedWebBatch = false;
@@ -275,6 +311,8 @@ try {
       return;
     }
     if (event.type === 'agent_start') {
+      // prompt() proceeds after preflight compaction, even if it was aborted.
+      if (stopping || compactionError) session.agent.abort();
       ended = false;
       completedReply = false;
       expectContinuation = false;
@@ -285,6 +323,23 @@ try {
       successfulCalls++;
       const file = event.result.details?.saved_file;
       if (file) savedFiles.set(file.path, file);
+    }
+    if (event.type === 'turn_end') {
+      // Compare complete failed turns, ignoring fresh call IDs. Keep only references
+      // to the last batch's arguments and errors, never copies of tool output.
+      if (event.toolResults.length && event.toolResults.every(result => result.isError)) {
+        const batch = [
+          event.message.content.filter(part => part.type === 'toolCall').map(call => [call.name, call.arguments]),
+          event.toolResults.map(result => [result.toolName, result.content]),
+        ];
+        const count = isDeepStrictEqual(failedTools?.batch, batch) ? failedTools.count + 1 : 1;
+        failedTools = { batch, count };
+        if (count === 3) {
+          const names = [...new Set(event.toolResults.map(result => result.toolName))].join('、');
+          repeatedToolError = `工具 ${names} 连续 3 轮以相同参数调用并返回相同错误。请查看工具记录，修正参数或执行环境后重试。`;
+          session.agent.abort();
+        }
+      } else failedTools = undefined;
     }
     if (event.type === 'agent_end') {
       ended = true;
@@ -303,6 +358,7 @@ try {
       }
     }
     if (event.type === 'compaction_end') {
+      compactionError = event.errorMessage;
       // Pi can flag overflow from the usage of an already successful reply.
       // Its scheduled continue() only runs from an unfinished turn or queued input.
       const last = session.messages.at(-1);
@@ -324,11 +380,12 @@ try {
         settle();
         return;
       }
-      if (stopping || finished || (!session.isStreaming && !session.isRetrying && !session.isCompacting && !expectContinuation)) {
+      if (stopping || finished || repeatedToolError || (!session.isStreaming && !session.isRetrying && !session.isCompacting && !expectContinuation)) {
         throw new Error('The subagent is between turns or its turn has ended');
       }
       if (attached?.length && session.model?.input?.includes('image') === false) throw new Error(imageInputUnsupported);
       await (type === 'follow_up' ? session.followUp(message, attached) : session.steer(message, attached));
+      failedTools = undefined;
       write({ type: 'control_result', id });
     } catch (error) {
       write({ type: 'control_result', id, error: error.message });
@@ -347,7 +404,7 @@ try {
   // The same task can first encounter a runaway web batch and later a
   // provider repetition stop. Recover once per cause, within its original deadline.
   const recoveredCauses = new Set();
-  while (!stopping) {
+  while (!stopping && !compactionError && !repeatedToolError) {
     const cause = oversizedWebBatch ? 'unexecuted_web_batch' : incompleteTurn ?? (
       /exact token repetition/i.test(modelError ?? '') ? 'provider_token_repetition' : undefined);
     if (!cause) break;
@@ -435,6 +492,8 @@ try {
       await promptAndSettle('Continue the same task one operation at a time using its existing evidence.');
     }
   }
+  if (compactionError && !stopping) write({ type: 'error', message: compactionError });
+  if (repeatedToolError && !stopping) write({ type: 'error', message: repeatedToolError });
   if (oversizedWebBatch && !stopping) write({ type: 'error', message: 'The model again streamed an oversized batch of unexecuted web calls during serial recovery.' });
   if (incompleteTurn === 'provider_tool_protocol_text' && !stopping) write({ type: 'error', discard_final_text: true, message: 'The model returned tool protocol as final text again. The requested operation was not confirmed.' });
   if (incompleteTurn === 'provider_output_length' && !stopping) write({ type: 'error', message: 'The model reached its output limit again before completing the task.' });

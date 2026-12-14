@@ -46,3 +46,26 @@ Portal installation and upgrades otherwise retain upstream behavior.
 `HEART_PORTAL_READY_NONCE` and `HEART_PORTAL_READY_FILE` identify the supervised
 launch. Both macOS and Windows publish PID/nonce-bound connection telemetry;
 readiness remains independent of cloud reachability. The client owns rollback.
+
+## Verifying a paired change
+
+Run these commands in the Town-Client checkout with this repository at
+`heart-portal/`. Build first so the tests exercise the edited engine and the
+bundled Pi runtime. The macOS runtime tests use a local model fixture.
+
+```sh
+npm run build:portal
+node tests/portal/pi-tool-bridge.mjs
+npm run test:subagent-runtime
+npm run test:subagent-runtime -- --work-default-directory
+```
+
+The queue test fills the available slots, reloads the Work service, checks that
+the waiting task remains queued, then verifies a single launch and acceptance.
+When changing the worker's context handling, run
+`npm run test:subagent-runtime -- --compaction-only`
+to exercise compaction, cancellation and recovery in isolation.
+
+Publish the Portal commit before updating Town-Client's submodule reference.
+Check the pair from a fresh recursive checkout. A local build includes unstaged
+Portal changes that a contributor cloning the client cannot see.

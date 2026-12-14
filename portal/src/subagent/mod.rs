@@ -75,7 +75,7 @@ const TASK_RETENTION: Duration = Duration::from_secs(5 * 60);
 const CANCEL_IDLE_WAIT: Duration = Duration::from_secs(10);
 /// Window for reconnecting after a mid-task socket loss (PRD §9 risk 8).
 const RECONNECT_WINDOW: Duration = Duration::from_secs(60);
-/// Partial result handed back by `cancel`.
+/// Partial result handed back on cancellation or interruption.
 const PARTIAL_RESULT_BYTES: usize = 8 * 1024;
 /// `result_head` in the single-task status form.
 const RESULT_HEAD_BYTES: usize = 2 * 1024;
@@ -270,7 +270,9 @@ impl TaskState {
     async fn record_stdio_progress(&self, event: &Value, result: &protocol::StdioResult, streamed_text: &mut String) {
         let kind = event["type"].as_str();
         let tool = if kind == Some("tool_execution_start") { event["toolName"].as_str() } else { None };
-        if kind == Some("message_start") && event["message"]["role"] == "assistant" {
+        if matches!(kind, Some("message_start" | "message_end"))
+            && event["message"]["role"] == "assistant"
+        {
             streamed_text.clear();
         }
         let text = match kind {
@@ -554,6 +556,21 @@ impl Drop for SpawnGuard {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct CapacityReached(pub usize);
+
+impl std::fmt::Display for CapacityReached {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{0}/{0} sub-agent tasks already running; retry after a running task completes",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for CapacityReached {}
+
 impl SubagentManager {
     pub fn set_approval_handler(&self, handler: Arc<dyn crate::tools::client::ClientHandler>) {
         *self.approval_handler.lock().unwrap_or_else(|e| e.into_inner()) = handler;
@@ -561,7 +578,8 @@ impl SubagentManager {
     /// Build the manager. Never fails: a missing pi binary makes the sub-agent
     /// unavailable, which is reported through `portal_status`, not a crash.
     pub fn new(config: &PortalConfig, callback: HeartCallback) -> Arc<Self> {
-        let sub = config.subagent.clone();
+        let mut sub = config.subagent.clone();
+        sub.max_concurrent = sub.max_concurrent.max(1);
         let state_dir = sub.resolved_state_dir();
         let command = PiDaemon::resolve_command(sub.command.as_deref());
 
@@ -591,7 +609,7 @@ impl SubagentManager {
         }));
 
         let ledger = Ledger::load(state_dir.join("ledger.json"));
-        let max_concurrent = sub.max_concurrent.max(1);
+        let running = Arc::new(Semaphore::new(sub.max_concurrent));
 
         Arc::new(Self {
             portal_config: config.clone(),
@@ -610,7 +628,7 @@ impl SubagentManager {
             ledger: AsyncMutex::new(ledger),
             task_finished: watch::channel(()).0,
             callback,
-            running: Arc::new(Semaphore::new(max_concurrent)),
+            running,
             pump_generation: AsyncMutex::new(None),
             last_activity: AsyncMutex::new(time::Instant::now()),
             auth_checked: AtomicBool::new(false),
@@ -1280,13 +1298,7 @@ impl SubagentManager {
         // Capacity before anything is started, so a refusal costs nothing.
         let permit = Arc::clone(&self.running)
             .try_acquire_owned()
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "{}/{} sub-agent tasks already running; retry after a running task completes",
-                    self.config.max_concurrent,
-                    self.config.max_concurrent
-                )
-            })?;
+            .map_err(|_| CapacityReached(self.config.max_concurrent))?;
 
         let transport = self.transport().await?;
         anyhow::ensure!(images.is_empty() || matches!(&transport, Transport::Stdio), "当前内置运行方式不支持附图");
@@ -1791,7 +1803,8 @@ impl SubagentManager {
             model: choice.model,
             api_key: choice.api_key,
             thinking: choice.thinking,
-            timeout: Duration::from_secs(task.budget.timeout_secs),
+            deadline: (task.budget.timeout_secs > 0)
+                .then(|| task.started_at + Duration::from_secs(task.budget.timeout_secs)),
             transcript: Some(lines_tx),
             activity_file: Some(self.config.resolved_state_dir().join(format!("task-{}.jsonl", task.task_id))),
         };
@@ -1818,6 +1831,7 @@ impl SubagentManager {
             let bridge = tokio::select! {
                 biased;
                 _ = starting_task.wait_for_stop() => anyhow::bail!("The subagent was cancelled before startup"),
+                _ = pi_daemon::wait_for_deadline(spec.deadline) => return Ok(StdioRun { timed_out: true, ..Default::default() }),
                 bridge = tool_bridge::ToolBridge::start(
                     config, handler, scene, task_id, daemon.agent_dir().join("portal-tools"), research_id,
                 ) => bridge?,
@@ -2792,12 +2806,48 @@ impl SubagentManager {
             return;
         }
 
+        let state = self.config.resolved_state_dir();
         let (changed, pending) = {
             let mut ledger = self.ledger.lock().await;
             let pending: Vec<_> = ledger.tasks.iter()
                 .filter(|t| !t.status().is_open() && t.callback == Some(LedgerCallbackState::Pending))
                 .map(|t| t.task_id.clone()).collect();
-            let changed = ledger.interrupt_open_tasks("Portal restarted while the task was running");
+            let mut changed = Vec::new();
+            for record in ledger.interrupt_open_tasks("Portal restarted while the task was running")
+            {
+                // finalize writes the result before committing the ledger. Keep
+                // that file intact even when a restart split the two writes.
+                let path = state.join(format!("task-{}.result", record.task_id));
+                let mut restore = false;
+                let output = match tokio::fs::read_to_string(&path).await {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        restore = true;
+                        activity::interrupted_text(&path.with_extension("jsonl")).await
+                    }
+                    existing => existing,
+                };
+                let mut text = match output {
+                    Ok(text) => text,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+                    Err(error) => {
+                        warn!(task_id = %record.task_id, %error, "Could not read interrupted task output");
+                        restore = false;
+                        String::new()
+                    }
+                };
+                let truncated = text.len() > PARTIAL_RESULT_BYTES;
+                if truncated {
+                    text = clamp_str_tail(&text, PARTIAL_RESULT_BYTES);
+                }
+                if restore {
+                    if let Err(error) = transcript::save_task_text(&path, &text).await {
+                        warn!(task_id = %record.task_id, %error, "Could not save interrupted task output");
+                    }
+                }
+                record.result_head =
+                    (!text.is_empty()).then(|| clamp_str(&text, RESULT_HEAD_BYTES));
+                changed.push((record.clone(), text, truncated));
+            }
             if changed.is_empty() && pending.is_empty() { return; }
             ledger.prune();
             ledger.save_lossy();
@@ -2805,8 +2855,7 @@ impl SubagentManager {
         };
         self.task_finished.send_replace(());
 
-        let state = self.config.resolved_state_dir();
-        for record in &changed {
+        for (record, _, _) in &changed {
             activity::append(&state.join(format!("task-{}.jsonl", record.task_id)),
                 json!({"kind":"finished", "status":"interrupted", "error":record.error, "turns":record.turns}));
         }
@@ -2825,7 +2874,7 @@ impl SubagentManager {
                 ledger.save_lossy();
             }
         }
-        for record in changed {
+        for (record, text, truncated) in changed {
             if record.callback == Some(LedgerCallbackState::Suppressed) { continue; }
             let payload = json!({
                 "source": "portal",
@@ -2841,8 +2890,8 @@ impl SubagentManager {
                     "task_id": record.task_id,
                     "session": record.session,
                     "status": TaskStatus::Interrupted.as_str(),
-                    "result": "",
-                    "truncated": false,
+                    "result": text,
+                    "truncated": truncated,
                     "error": record.error,
                     "brief": record.brief_head,
                     "workdir": record.workdir,
@@ -3795,7 +3844,35 @@ exit /b 0
         let mut ledger = Ledger::empty(state_dir.join("ledger.json"));
         ledger.upsert_session("scene-42", &ws.display().to_string(), None);
         ledger.start_task("sub_orphan", "scene-42", "Refactor auth", &ws.display().to_string(), None);
+        ledger.start_task(
+            "sub_saved",
+            "scene-43",
+            "Save a result",
+            &ws.display().to_string(),
+            None,
+        );
         ledger.save().unwrap();
+        let activity_path = state_dir.join("task-sub_orphan.jsonl");
+        activity::append(
+            &activity_path,
+            json!({"kind":"message","output":"previous turn"}),
+        );
+        activity::append(&activity_path, json!({"kind":"thinking"}));
+        activity::append(
+            &activity_path,
+            json!({"kind":"message-delta","output":"current "}),
+        );
+        activity::append(
+            &activity_path,
+            json!({"kind":"message-delta","output":"progress"}),
+        );
+        activity::append(
+            &state_dir.join("task-sub_saved.jsonl"),
+            json!({"kind":"message","output":"stale"}),
+        );
+        transcript::save_task_text(&state_dir.join("task-sub_saved.result"), "already saved")
+            .await
+            .unwrap();
 
         let m = manager_for(&ws, |c| c.command = Some(test_shell_command()));
         m.reconcile().await;
@@ -3809,6 +3886,21 @@ exit /b 0
         assert_eq!(status["status"], "interrupted");
         assert_eq!(status["session"], "scene-42");
         assert!(status["error"].as_str().unwrap().contains("Portal restarted"));
+        assert_eq!(status["result_head"], "current progress");
+        let output = restarted
+            .read_saved_output("sub_orphan", 0, 1024, "result")
+            .await
+            .unwrap();
+        assert_eq!(output["output"], "current progress");
+        let saved = restarted
+            .read_saved_output("sub_saved", 0, 1024, "result")
+            .await
+            .unwrap();
+        assert_eq!(saved["output"], "already saved");
+        assert_eq!(
+            reloaded.task("sub_saved").unwrap().result_head.as_deref(),
+            Some("already saved")
+        );
 
         // Idempotent: a second pass changes nothing.
         m.reconcile().await;
@@ -3861,7 +3953,11 @@ exit /b 0
             let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
             let m = manager_for(&ws, |c| c.command = Some(test_shell_command()));
             m.callback.set(format!("http://{addr}/api/callback"), "test-token".into(), "test-pc".into());
+            let progress = "文".repeat(PARTIAL_RESULT_BYTES);
             let task = if reconcile {
+                let log = ws.join("state/task-sub_result.jsonl");
+                activity::append(&log, json!({"kind":"message-delta","output":progress}));
+                activity::append(&log, json!({"kind":"message-delta","output":" latest"}));
                 m.reconcile().await;
                 None
             } else {
@@ -3880,6 +3976,19 @@ exit /b 0
             };
             time::timeout(Duration::from_secs(5), received.notified()).await.unwrap();
             assert_eq!(m.ledger.lock().await.task("sub_result").unwrap().callback, Some(LedgerCallbackState::Pending));
+            if reconcile {
+                let bytes = std::fs::read(ws.join("state/task-sub_result.callback")).unwrap();
+                let entry: Value = serde_json::from_slice(&bytes).unwrap();
+                let result = &entry["payload"]["result"];
+                let expected = clamp_str_tail(&format!("{progress} latest"), PARTIAL_RESULT_BYTES);
+                assert_eq!(result["status"], "interrupted");
+                assert_eq!(result["truncated"], true);
+                assert_eq!(result["result"], expected);
+                assert_eq!(
+                    std::fs::read_to_string(ws.join("state/task-sub_result.result")).unwrap(),
+                    expected
+                );
+            }
             if let Some(task) = &task { assert_eq!(task.inner.lock().await.callback, CallbackState::Pending); }
             respond.notify_one();
             let expected = if code.is_success() { LedgerCallbackState::Sent } else { LedgerCallbackState::Failed };
@@ -5270,6 +5379,39 @@ JSON
         fn cleanup(&self) {
             let _ = std::fs::remove_dir_all(&self.workspace);
         }
+    }
+
+    #[tokio::test]
+    async fn task_deadline_includes_tool_discovery_and_releases_the_slot() {
+        struct PendingCatalog;
+        impl crate::tools::client::ClientHandler for PendingCatalog {
+            fn is_desktop(&self) -> bool {
+                true
+            }
+            fn handle_client_command<'a>(
+                &'a self,
+                verb: &'a str,
+                _: &'a str,
+                _: Option<&'a str>,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + 'a>>
+            {
+                assert_eq!(verb, crate::tools::client::HOME_WEB_COMMAND);
+                Box::pin(std::future::pending())
+            }
+        }
+        let h = stdio_harness("catalog-timeout", 0).await;
+        h.manager.set_approval_handler(Arc::new(PendingCatalog));
+        let slots = h.manager.running.available_permits();
+        let mut request = h.request("Wait for tools");
+        request.budget.timeout_secs = 1;
+        let receipt = h.manager.spawn(request).await.unwrap();
+        let status = h
+            .wait_for_status(&receipt.task_id, "timeout", Duration::from_secs(4))
+            .await;
+        assert_eq!(status, "timeout");
+        assert_eq!(h.manager.running.available_permits(), slots);
+        assert!(!h.workspace.join("finished.marker").exists());
+        h.cleanup();
     }
 
     #[tokio::test]
