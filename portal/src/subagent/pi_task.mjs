@@ -10,6 +10,8 @@ const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
 // The stdin pipe is owned by Portal. Its EOF also arrives on an abrupt Portal exit.
 process.stdin.once('end', () => process.exit(1));
 const write = event => process.stdout.write(JSON.stringify(event) + '\n');
+let modelKey;
+const redactError = message => modelKey && message ? message.replaceAll(modelKey, '[redacted]') : message;
 // Import the SDK while the standby process waits for its task.
 const cli = pathToFileURL(process.argv[1]);
 const piPromise = import(new URL('./index.js', cli));
@@ -23,9 +25,12 @@ const loadImages = paths => Promise.all((paths ?? []).map(async path => ({
 try {
   const [line] = await once(input, 'line');
   const {
-    cwd: targetCwd, toolPort, toolToken, taskKey, portalApiKey, retry,
-    prompt, systemPrompt, provider, modelId, thinkingLevel, extension, sessionFile, imagePaths,
+    cwd: targetCwd, toolPort, toolToken, taskKey, portalApiKey, profile, retry,
+    prompt, systemPrompt, provider: configuredProvider, modelId, thinkingLevel, extension, sessionFile, imagePaths,
   } = JSON.parse(line);
+  modelKey = taskKey || portalApiKey;
+  // Desktop accepts both names. Pi indexes this provider and its credentials by "google".
+  const provider = configuredProvider === 'gemini' ? 'google' : configuredProvider;
   if (targetCwd) process.chdir(targetCwd);
   if (toolPort) process.env.PORTAL_TOOL_PORT = String(toolPort);
   if (toolToken) process.env.PORTAL_TOOL_TOKEN = toolToken;
@@ -37,12 +42,28 @@ try {
   } = await piPromise;
   const cwd = await realpath(process.cwd());
   const agentDir = process.env.PI_CODING_AGENT_DIR;
-  const authStorage = AuthStorage.create(join(agentDir, 'auth.json'));
-  const runtimeKey = taskKey || process.env.PORTAL_SUBAGENT_TASK_KEY;
-  if (provider && provider !== 'portal-custom' && runtimeKey) {
-    authStorage.setRuntimeApiKey(provider, runtimeKey);
+  // Each worker executes one task. Explicit profiles must not read another
+  // profile's auth.json, models.json overrides, or inherited provider keys.
+  const authStorage = profile ? AuthStorage.inMemory() : AuthStorage.create(join(agentDir, 'auth.json'));
+  const modelRegistry = profile ? ModelRegistry.inMemory(authStorage)
+    : ModelRegistry.create(authStorage, join(agentDir, 'models.json'));
+  if (profile) {
+    authStorage.setRuntimeApiKey(provider, taskKey || 'portal-keyless');
+    if (provider === 'portal-custom') {
+      modelRegistry.registerProvider(provider, {
+        baseUrl: profile.baseUrl, api: profile.api, apiKey: 'portal-keyless',
+        models: [{
+          id: modelId, name: modelId, reasoning: thinkingLevel !== 'off', input: ['text', 'image'],
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 128000, maxTokens: 16384,
+        }],
+      });
+    }
+  } else {
+    const runtimeKey = taskKey || process.env.PORTAL_SUBAGENT_TASK_KEY;
+    if (provider && provider !== 'portal-custom' && runtimeKey) {
+      authStorage.setRuntimeApiKey(provider, runtimeKey);
+    }
   }
-  const modelRegistry = ModelRegistry.create(authStorage, join(agentDir, 'models.json'));
   const settingsManager = SettingsManager.create(cwd, agentDir);
   const imageTools = settingsManager.getImageAutoResize() ? await import(new URL('./utils/image-resize.js', cli)) : undefined;
   const { default: portalTools, definitions } = await import(pathToFileURL(extension));
@@ -63,6 +84,11 @@ try {
   let model = modelId && (provider ? modelRegistry.find(provider, modelId)
     : modelRegistry.getAll().find(model => model.id === modelId || `${model.provider}/${model.id}` === modelId));
   if (modelId && !model) throw new Error(`Configured model ${modelId} was not found`);
+  // Pi expects the Google API version in the base URL. Match Desktop's probe.
+  if (provider === 'portal-custom' && model?.api === 'google-generative-ai') {
+    const base = model.baseUrl.replace(/\/+$/, '');
+    model = { ...model, baseUrl: /\/v1(?:beta|alpha)?$/.test(base) ? base : base + '/v1beta' };
+  }
   const loomFlash = provider === 'portal-custom' && model?.api === 'openai-completions' &&
     model.id === 'glm5.3flash' && /^https:\/\/101\.132\.86\.87\/llm\/[\w-]+\/v1\/?$/.test(model.baseUrl);
   // Pi otherwise promotes the system prompt to developer on a reasoning model.
@@ -291,7 +317,12 @@ try {
     // User input stays in the SDK session. Tool output has its own execution event.
     if ((event.type === 'message_start' || event.type === 'message_end') && event.message.role !== 'assistant') return;
     if (event.type === 'message_start') pendingWebCalls = 0;
-    if (event.type === 'message_end') rememberPrintedProtocol(event.message);
+    if (event.type === 'message_end') {
+      // A gateway may echo the API key in a rejection. Pi persists this same
+      // message after notifying listeners, before Portal records the failure.
+      if (event.message.errorMessage) event.message.errorMessage = redactError(event.message.errorMessage);
+      rememberPrintedProtocol(event.message);
+    }
     if (event.type === 'message_update') {
       const update = event.assistantMessageEvent;
       // Completed call arguments in an unfinished model response have not run.
@@ -358,6 +389,7 @@ try {
       }
     }
     if (event.type === 'compaction_end') {
+      if (event.errorMessage) event.errorMessage = redactError(event.errorMessage);
       compactionError = event.errorMessage;
       // Pi can flag overflow from the usage of an already successful reply.
       // Its scheduled continue() only runs from an unfinished turn or queued input.
@@ -501,7 +533,7 @@ try {
   unsubscribe();
   session.dispose();
 } catch (error) {
-  write({ type: 'error', message: error.message });
+  write({ type: 'error', message: redactError(error.message) });
   process.exitCode = 1;
 } finally {
   input.close();

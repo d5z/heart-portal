@@ -29,6 +29,8 @@ const DEFAULT_WAIT_TIMEOUT_MS: u64 = 45_000;
 const MAX_WAIT_TIMEOUT_MS: u64 = 90_000;
 const MAX_WAIT_TASKS: usize = 16;
 
+pub(super) const TASK_SCOPE: &str = "Independent desktop tasks start in a fresh local session without the parent conversation. Tools depend on the local environment and task permissions. Do not assume access to Being's app authorizations. Supply only necessary, authorized context and never pass credentials.";
+
 pub const TOOL_NAMES: [&str; 6] = [
     "portal_subagent_spawn",
     "portal_subagent_status",
@@ -58,7 +60,7 @@ pub fn list_tools() -> Vec<ToolInfo> {
     vec![
         ToolInfo {
             name: "portal_subagent_spawn".to_string(),
-            description: "Delegate a self-contained task to your subagent. Returns its task_id and session immediately. Launch independent tasks in separate sessions. In chat, acknowledge the accepted tasks and end the dispatch turn immediately. Completion triggers a separate inbox callback for SBS to read the saved outcome and report back to the originating scene. The built-in desktop runtime creates a fresh conversation for independent tasks. Reuse the returned session in the same scene and working directory to continue with its prior messages and tool results. Use this for work that needs judgment and several steps; use portal_exec for a single command.".to_string(),
+            description: format!("Delegate a self-contained task. {TASK_SCOPE} Returns task_id and session immediately. In chat, acknowledge accepted tasks and end the dispatch turn. Completion triggers an inbox callback for SBS to read the saved outcome and report back to the originating scene. Reuse the returned session in the same scene and working directory to continue with its prior messages and tool results."),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -76,7 +78,7 @@ pub fn list_tools() -> Vec<ToolInfo> {
                     },
                     "workdir": {
                         "type": "string",
-                        "description": "Working directory inside the workspace root or a user-added Work project directory. Use portal_exec @work projects to discover projects, then pass their directory here. Default: workspace root. Session cwd is fixed once set; use a distinct session for independent work."
+                        "description": "Working directory inside the workspace root or a user-added Work project directory. Use portal_work with operation=project.list to discover authorized directories. Default: workspace root. Session cwd is fixed once set; use a distinct session for independent work."
                     },
                     "budget": {
                         "type": "object",
@@ -216,15 +218,14 @@ pub async fn handle(
     tool_name: &str,
     arguments: Value,
 ) -> Result<Value> {
-    handle_with_images(manager, tool_name, arguments, Vec::new(), false, None).await
+    handle_submission(manager, tool_name, arguments, Default::default(), None).await
 }
 
-pub(crate) async fn handle_with_images(
+pub(crate) async fn handle_submission(
     manager: &Arc<SubagentManager>,
     tool_name: &str,
     arguments: Value,
-    images: Vec<crate::subagent::work::WorkImage>,
-    defer_callback: bool,
+    submission: crate::subagent::work::WorkSubmission,
     scene: Option<&str>,
 ) -> Result<Value> {
     if tool_name == "portal_subagent_setup" && manager.inherits_model() && arguments.as_object().is_some_and(|a| !a.is_empty()) {
@@ -238,11 +239,11 @@ pub(crate) async fn handle_with_images(
         }
     }
     let result = match tool_name {
-        "portal_subagent_spawn" => spawn(manager, arguments, images, defer_callback, scene).await,
+        "portal_subagent_spawn" => spawn(manager, arguments, submission, scene).await,
         "portal_subagent_status" => status(manager, arguments, scene).await,
         "portal_subagent_wait" => wait(manager, arguments, scene).await,
         "portal_subagent_log" => log(manager, arguments).await,
-        "portal_subagent_control" => control(manager, arguments, images).await,
+        "portal_subagent_control" => control(manager, arguments, submission).await,
         "portal_subagent_setup" => setup(manager, arguments).await,
         other => anyhow::bail!("Unknown tool: {other}"),
     };
@@ -262,7 +263,7 @@ pub(crate) async fn handle_with_images(
     })
 }
 
-async fn spawn(manager: &Arc<SubagentManager>, arguments: Value, images: Vec<crate::subagent::work::WorkImage>, defer_callback: bool, scene: Option<&str>) -> Result<Value> {
+async fn spawn(manager: &Arc<SubagentManager>, arguments: Value, submission: crate::subagent::work::WorkSubmission, scene: Option<&str>) -> Result<Value> {
     let brief = match arguments.get("brief") {
         Some(Value::String(value)) => value.clone(),
         Some(value) => anyhow::bail!("'brief' must be a string, got {value}"),
@@ -292,12 +293,12 @@ async fn spawn(manager: &Arc<SubagentManager>, arguments: Value, images: Vec<cra
         anyhow::ensure!(!id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b)),
             "request_id 必须是 1–128 个字母、数字或 -_.: 字符");
         anyhow::ensure!(scene.is_some(), "request_id 必须在当前聊天中使用");
-        let attachments: Vec<_> = images.iter().map(|image| image.submission_identity()).collect();
-        let mut identity = json!([arguments, attachments, defer_callback]);
+        let attachments: Vec<_> = submission.images.iter().map(|image| image.submission_identity()).collect();
+        let mut identity = json!([arguments, attachments, submission.defer_callback]);
         identity.sort_all_objects();
         Some((id, format!("{:x}", Sha256::digest(serde_json::to_vec(&identity)?))))
     } else { None };
-    manager.spawn_with_images(req, images, defer_callback, launch).await
+    manager.spawn_submission(req, submission, launch).await
 }
 
 async fn status(manager: &Arc<SubagentManager>, arguments: Value, scene: Option<&str>) -> Result<Value> {
@@ -358,7 +359,7 @@ async fn log(manager: &Arc<SubagentManager>, arguments: Value) -> Result<Value> 
     }
 }
 
-async fn control(manager: &Arc<SubagentManager>, arguments: Value, images: Vec<crate::subagent::work::WorkImage>) -> Result<Value> {
+async fn control(manager: &Arc<SubagentManager>, arguments: Value, submission: crate::subagent::work::WorkSubmission) -> Result<Value> {
     let action = arguments
         .get("action")
         .and_then(|v| v.as_str())
@@ -372,20 +373,20 @@ async fn control(manager: &Arc<SubagentManager>, arguments: Value, images: Vec<c
         "steer" | "follow_up" => {
             let message = match arguments.get("message") {
                 Some(Value::String(s)) => s.as_str(),
-                None if !images.is_empty() => "",
+                None if !submission.images.is_empty() => "",
                 _ => anyhow::bail!("Missing 'message' for {action}"),
             };
             manager
-                .steer_with_images(task_id, message, action == "follow_up", images)
+                .steer_with_images(task_id, message, action == "follow_up", submission.images)
                 .await?;
             Ok(json!({ "ok": true, "queued": action }))
         }
         "continue" => {
             let message = arguments.get("message").and_then(Value::as_str)
                 .ok_or_else(|| anyhow::anyhow!("Missing 'message' for continue"))?;
-            manager.continue_task_with_images(task_id, message, images).await
+            manager.continue_or_retry_task(task_id, message, submission, None).await
         }
-        "retry" => manager.retry_work(task_id).await,
+        "retry" => manager.retry_work(task_id, submission).await,
         "cancel" => manager.cancel(task_id).await,
         other => anyhow::bail!("Unknown action '{other}' (expected steer, follow_up, continue, retry or cancel)"),
     }

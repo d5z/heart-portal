@@ -81,6 +81,8 @@ pub struct TaskRecord {
     pub task_id: String,
     pub parent_task_id: Option<String>,
     pub user_message: Option<String>,
+    #[serde(rename = "modelSelection", skip_serializing_if = "Option::is_none")]
+    pub model_selection: Option<super::profiles::ModelSelection>,
     pub native_session: bool,
     pub session: String,
     pub brief_head: String,

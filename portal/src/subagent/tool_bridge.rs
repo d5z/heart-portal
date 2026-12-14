@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{path::PathBuf, sync::Arc};
 use tokio::{io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader}, net::TcpListener, task::{JoinHandle, JoinSet}};
-use crate::{config::PortalConfig, tools::{ToolHost, client::{ClientHandler, HOME_WEB_COMMAND}, security::{self, Decision}}};
+use crate::{config::PortalConfig, tools::{ToolHost, client::{parse_command, ClientHandler, HOME_WEB_COMMAND}, security::{self, Decision}}};
 use subtle::ConstantTimeEq;
 
 const ALLOWED: &[&str] = &["portal_exec", "portal_process", "portal_file_read", "portal_file_copy", "portal_file_write", "portal_file_edit", "portal_file_list", "portal_search", "portal_web_fetch", "portal_screenshot"];
@@ -92,6 +92,7 @@ impl ToolBridge {
                 && security::decide(config.security.permission_mode, &tool.name) != Decision::Deny)
             .map(|mut tool| {
                 if tool.name == "portal_exec" {
+                    tool.description = "Run a shell command in the task workspace. Desktop commands are unavailable. Use shell='powershell' for PowerShell on Windows. Background commands return a session_id for portal_process.".into();
                     tool.input_schema["properties"]["max_output_bytes"]["description"] =
                         json!("Foreground output budget in UTF-8 bytes (default 16000); request more only if needed.");
                 }
@@ -186,6 +187,10 @@ impl ToolBridge {
                                         let response = handler.handle_client_command(HOME_WEB_COMMAND, &request.to_string(), scene.as_deref()).await?;
                                         Ok(serde_json::from_str(&response)?)
                                     } else {
+                                        if name == "portal_exec" {
+                                            let command = value["arguments"]["command"].as_str().unwrap_or_default();
+                                            anyhow::ensure!(parse_command(command).is_none(), "Desktop commands are unavailable to subagents");
+                                        }
                                         host.call_with_scene(name, value["arguments"].clone(), scene.as_deref()).await
                                     }
                                 } => result,
@@ -290,6 +295,32 @@ mod tests {
         assert_ne!(request(&bridge,&bridge.token,"portal_file_read",json!({"path":"notes.txt"})).await.unwrap()["isError"],true);
         drop(bridge);
         tokio::task::yield_now().await;
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn desktop_commands_are_unavailable_in_task_shells_even_with_full_access() {
+        let root = std::env::temp_dir().join(format!("portal-task-scope-{}", uuid::Uuid::new_v4()));
+        let mut config = PortalConfig::default();
+        config.security.workspace_root = root.join("workspace");
+        config.prepare_workspace().unwrap();
+        config.security.permission_mode = PermissionMode::FullAccess;
+        let handler = Arc::new(HomeClient { tools: vec![], requests: Mutex::new(vec![]) });
+        let bridge = ToolBridge::start(config, handler.clone(), Some("child-task".into()), "test-task".into(), root.join("bridge"), None).await.unwrap();
+        let source = std::fs::read_to_string(&bridge.extension).unwrap();
+        for command in ["@context", "@scenes", "@work", "@plugins", "heart-portal work", "heart-portal scene"] {
+            assert!(!source.contains(command));
+            let result = request(&bridge, &bridge.token, "portal_exec", json!({"command":format!("  {command} --help"), "background":true})).await.unwrap();
+            assert_eq!(result["isError"], true);
+            assert!(result["content"][0]["text"].as_str().unwrap().contains("Desktop commands"));
+        }
+        for tool in ["portal_client", "portal_work"] {
+            assert!(request(&bridge, &bridge.token, tool, json!({})).await.is_none());
+        }
+        let shell = request(&bridge, &bridge.token, "portal_exec", json!({"command":"echo task-shell"})).await.unwrap();
+        assert_eq!(shell["isError"], false);
+        assert_eq!(handler.requests.lock().unwrap().len(), 1); // Home catalog only
+        drop(bridge);
         std::fs::remove_dir_all(root).unwrap();
     }
 

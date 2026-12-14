@@ -22,6 +22,7 @@ pub mod ledger;
 mod activity;
 pub mod pi_client;
 pub mod pi_daemon;
+mod profiles;
 pub mod protocol;
 pub mod transcript;
 mod tool_bridge;
@@ -57,6 +58,7 @@ use protocol::{
     SessionRuntimeConfig, SessionSummary, Usage, CAP_SESSION_INPUT_ADMISSION, LIFECYCLE_RESIDENT,
 };
 use transcript::Transcript;
+use work::WorkSubmission;
 
 /// Session key used when the being does not choose one.
 pub const DEFAULT_SESSION_KEY: &str = "default";
@@ -362,11 +364,12 @@ pub struct SpawnReceipt {
     pub workdir: PathBuf,
     pub budget: Budget,
     delivery_note: &'static str,
+    model_selection: Option<profiles::ModelSelection>,
 }
 
 impl SpawnReceipt {
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut receipt = json!({
             "task_id": self.task_id,
             "session": self.session,
             "status": self.status.as_str(),
@@ -375,7 +378,9 @@ impl SpawnReceipt {
             "workdir": self.workdir.display().to_string(),
             "budget": self.budget.to_json(),
             "note": self.delivery_note,
-        })
+        });
+        if let Some(model) = &self.model_selection { receipt["modelSelection"] = json!(model); }
+        receipt
     }
 }
 
@@ -384,6 +389,7 @@ impl SpawnReceipt {
 /// stdio transport needs it — a daemon session is *created* with it instead.
 #[derive(Debug, Clone, Default)]
 struct ModelChoice {
+    profile: Option<profiles::ProfileRoute>,
     provider: Option<String>,
     model: Option<String>,
     thinking: Option<String>,
@@ -1016,6 +1022,7 @@ impl SubagentManager {
     fn model_choice(&self, req: &SpawnRequest) -> ModelChoice {
         let model = self.model();
         ModelChoice {
+            profile: None,
             provider: model.provider,
             model: if self.config.inherit_model { model.model } else { req.model.clone().or(model.model) },
             thinking: req.thinking.clone().or(model.thinking),
@@ -1137,15 +1144,24 @@ impl SubagentManager {
 
     // ── spawn ───────────────────────────────────────────────────────
 
-    /// Delegate a task. Returns as soon as the prompt is in flight; the result
-    /// is delivered to Heart's callback inbox (PRD §4.3).
-    async fn reload_inherited_model(self: &Arc<Self>) -> Result<()> {
+    async fn desktop_model(
+        self: &Arc<Self>,
+        builtin: bool,
+        selection: Option<&profiles::ModelSelection>,
+    ) -> Result<Option<ModelChoice>> {
         let path = self.config_path.as_ref().context("Desktop model configuration is missing")?;
-        let loaded = crate::config::PortalConfig::load(path.to_str().context("Invalid config path")?)
+        let (loaded, catalog) = crate::config::PortalConfig::load_with_catalog(path.to_str().context("Invalid config path")?)
             .map_err(|_| anyhow::anyhow!("Cannot read Desktop model configuration; refresh model settings"))?;
+        // An implicit default follows the current catalog at each admission.
+        // Only an explicit selection is recorded for the next turn.
+        if selection.is_some() || (builtin && catalog.default_profile.is_some()) {
+            return catalog.resolve(selection).map(Some);
+        }
+
+        // Without a catalog, retain the legacy daemon and model reload rules.
         let next = ModelConfigUpdate::default().apply_to(&loaded.subagent.model)?;
         let current = self.model();
-        if next == current { return Ok(()); }
+        if next == current { return Ok(None); }
         let credentials_changed = next.provider != current.provider || next.api_key != current.api_key
             || next.base_url != current.base_url || next.api != current.api;
         if credentials_changed && self.has_running_tasks().await {
@@ -1154,16 +1170,18 @@ impl SubagentManager {
         *self.model.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
         if credentials_changed { self.replace_daemon(&next).await; }
         self.publish_desktop_status();
-        Ok(())
+        Ok(None)
     }
 
+    /// Delegate a task. Returns as soon as the prompt is in flight; the result
+    /// is delivered to Heart's callback inbox (PRD §4.3).
     pub async fn spawn(self: &Arc<Self>, req: SpawnRequest) -> Result<SpawnReceipt> {
-        self.spawn_work(req, None, Vec::new(), false).await
+        self.spawn_work(req, None, WorkSubmission::default()).await
     }
 
-    pub(crate) async fn spawn_with_images(self: &Arc<Self>, req: SpawnRequest, images: Vec<work::WorkImage>, defer_callback: bool, launch: Option<(String, String)>) -> Result<Value> {
+    pub(crate) async fn spawn_submission(self: &Arc<Self>, req: SpawnRequest, submission: WorkSubmission, launch: Option<(String, String)>) -> Result<Value> {
         let Some((request_id, fingerprint)) = launch else {
-            return self.spawn_work(req, None, images, defer_callback).await.map(|receipt| receipt.to_json());
+            return self.spawn_work(req, None, submission).await.map(|receipt| receipt.to_json());
         };
         let manager = Arc::clone(self);
         // Once admitted, finish registration even if the caller loses its reply.
@@ -1183,20 +1201,16 @@ impl SubagentManager {
                     return Ok(receipt);
                 }
             }
-            manager.spawn_run(req, None, images, defer_callback, false, false, Some((request_id, fingerprint)))
+            manager.spawn_run(req, None, submission, false, false, Some((request_id, fingerprint)))
                 .await.map(|receipt| receipt.to_json())
         }).await.context("Could not register the subagent launch")?
     }
 
-    async fn spawn_work(self: &Arc<Self>, req: SpawnRequest, continuation: Option<(&TaskRecord, &str)>, images: Vec<work::WorkImage>, defer_callback: bool) -> Result<SpawnReceipt> {
-        self.spawn_run(req, continuation, images, defer_callback, false, false, None).await
+    async fn spawn_work(self: &Arc<Self>, req: SpawnRequest, continuation: Option<(&TaskRecord, &str)>, submission: WorkSubmission) -> Result<SpawnReceipt> {
+        self.spawn_run(req, continuation, submission, false, false, None).await
     }
 
-    pub(crate) async fn continue_task_with_images(self: &Arc<Self>, id: &str, message: &str, images: Vec<work::WorkImage>) -> Result<Value> {
-        self.continue_or_retry_task(id, message, images, None).await
-    }
-
-    pub(crate) async fn continue_or_retry_task(self: &Arc<Self>, id: &str, message: &str, images: Vec<work::WorkImage>, original_brief: Option<&str>) -> Result<Value> {
+    pub(crate) async fn continue_or_retry_task(self: &Arc<Self>, id: &str, message: &str, submission: WorkSubmission, original_brief: Option<&str>) -> Result<Value> {
         let retry = original_brief.is_some();
         if !retry { anyhow::ensure!(!message.trim().is_empty() && message.len() <= 16_000, "请输入 1–16000 字节的消息"); }
         let parent = self.ledger.lock().await.task(id).context("任务不存在或已过期")?.clone();
@@ -1208,7 +1222,7 @@ impl SubagentManager {
             let receipt = self.spawn_run(SpawnRequest {
                 brief: message.to_owned(), session: parent.session.clone(), workdir: Some(parent.workdir.clone()),
                 scene_id: parent.scene_id.clone(), budget: self.default_budget(), model: None, thinking: None,
-            }, Some((&parent, message)), images, false, true, retry, None).await?;
+            }, Some((&parent, message)), submission, true, retry, None).await?;
             return Ok(receipt.to_json());
         }
         if let Some(brief) = original_brief {
@@ -1216,29 +1230,35 @@ impl SubagentManager {
             let receipt = self.spawn_work(SpawnRequest {
                 brief: brief.to_owned(), session: parent.session.clone(), workdir: Some(parent.workdir.clone()),
                 scene_id: parent.scene_id.clone(), budget: self.default_budget(), model: None, thinking: None,
-            }, Some((&parent, message)), images, false).await?;
+            }, Some((&parent, message)), submission).await?;
             return Ok(receipt.to_json());
         }
-        self.continue_work_with_images(id, message, images).await
+        self.continue_stateless(id, message, submission).await
     }
 
-    async fn spawn_run(self: &Arc<Self>, mut req: SpawnRequest, continuation: Option<(&TaskRecord, &str)>, images: Vec<work::WorkImage>, defer_callback: bool, resume_native: bool, retry_run: bool, launch: Option<(String, String)>) -> Result<SpawnReceipt> {
+    async fn spawn_run(self: &Arc<Self>, mut req: SpawnRequest, continuation: Option<(&TaskRecord, &str)>, submission: WorkSubmission, resume_native: bool, retry_run: bool, launch: Option<(String, String)>) -> Result<SpawnReceipt> {
         if let Some(thinking) = req.thinking.as_mut() {
             *thinking = thinking.to_ascii_lowercase();
         }
-        // Keep model activation and task registration together so parallel spawns
-        // cannot replace a daemon before the first task becomes visible.
-        let _inherited = if self.config.inherit_model {
-            let guard = self.inherited_spawn.lock().await;
-            self.reload_inherited_model().await?;
-            Some(guard)
+        let WorkSubmission { images, defer_callback, model } = submission;
+        let selection = model.resolve(continuation.and_then(|(parent, _)| parent.model_selection.as_ref()));
+        let builtin = self.uses_task_bridge() && self.daemon().has_builtin_runner();
+        anyhow::ensure!(selection.is_none() || builtin, "Model selection requires the built-in Desktop Pi runner");
+        // Serialize legacy model activation through registration. A private
+        // worker needs only its own snapshot and can release the lock at once.
+        let inherited = if selection.is_none() && self.config.inherit_model {
+            Some(self.inherited_spawn.lock().await)
         } else { None };
+        let profile = if selection.is_some() || self.config.inherit_model {
+            self.desktop_model(builtin, selection.as_ref()).await?
+        } else { None };
+        if profile.is_some() { drop(inherited); }
         self.ensure_available()?;
         if self.shutting_down.load(Ordering::SeqCst) {
             anyhow::bail!("Portal is shutting down");
         }
         // First use: say how to configure, not which provider call failed.
-        if self.needs_setup() {
+        if profile.is_none() && self.needs_setup() {
             anyhow::bail!("{SETUP_GUIDANCE}");
         }
 
@@ -1262,7 +1282,6 @@ impl SubagentManager {
         }
         req.session = normalize_session_key(&req.session)?;
         let task_id = format!("sub_{}", uuid::Uuid::new_v4());
-        let builtin = self.uses_task_bridge() && self.daemon().has_builtin_runner();
         // Custom runners do not provide the built-in model progress watchdog.
         if !builtin && req.budget.timeout_secs == 0 {
             req.budget.timeout_secs = LEGACY_TASK_TIMEOUT_SECS;
@@ -1300,7 +1319,7 @@ impl SubagentManager {
             .try_acquire_owned()
             .map_err(|_| CapacityReached(self.config.max_concurrent))?;
 
-        let transport = self.transport().await?;
+        let transport = if profile.is_some() { Transport::Stdio } else { self.transport().await? };
         anyhow::ensure!(images.is_empty() || matches!(&transport, Transport::Stdio), "当前内置运行方式不支持附图");
         anyhow::ensure!(req.budget.max_tokens == 0 || req.budget.count_cache_read || matches!(&transport, Transport::Stdio),
             "budget.count_cache_read=false requires the stdio subagent transport");
@@ -1338,6 +1357,7 @@ impl SubagentManager {
         let receipt = SpawnReceipt {
             task_id: task_id.clone(), session: key.clone(), status: TaskStatus::Running,
             resumed, session_file, workdir: workdir.clone(), budget: req.budget,
+            model_selection: selection,
             delivery_note: if defer_callback {
                 "Acknowledge dispatch and end this turn now. Work will send the workflow outcome after review."
             } else if self.callback.config().is_some() {
@@ -1366,6 +1386,7 @@ impl SubagentManager {
             }
             let record = ledger.tasks.last_mut().expect("task was just inserted");
             record.native_session = task.builtin_session_file.is_some();
+            record.model_selection = receipt.model_selection.clone();
             record.launch = launch.map(|(request_id, fingerprint)| RecordedLaunch { request_id, fingerprint, receipt: receipt.to_json() });
             let keyed = record.launch.is_some();
             if let Some((parent, message)) = continuation {
@@ -1398,7 +1419,13 @@ impl SubagentManager {
         let manager = Arc::clone(self);
         let run_task = Arc::clone(&task);
         let run_session = Arc::clone(&session);
-        let choice = self.model_choice(&req);
+        let choice = match profile {
+            Some(mut choice) => {
+                choice.thinking = req.thinking.or(choice.thinking);
+                choice
+            }
+            None => self.model_choice(&req),
+        };
         let message = render_prompt(&task, &brief);
         tokio::spawn(async move {
             manager
@@ -1818,6 +1845,7 @@ impl SubagentManager {
         let task_id = task.task_id.clone();
         let research_id = scene.as_deref().and_then(|scene| self.session_scope(&task.session_key, &task.workdir, Some(scene)));
         let builtin = input.map(|input| BuiltinRun {
+            profile: choice.profile,
             task: task.clone(), input, session_file: task.builtin_session_file.clone(), retry: task.retry_run.clone(),
             model_idle_timeout: Duration::from_secs(self.config.model_idle_timeout_secs.get().into()),
         });
@@ -3572,7 +3600,8 @@ exit /b 0
             base_url: Some("http://127.0.0.1:9900/v1".into()), api: Some("openai-completions".into()),
             api_key: Some("fixture-key".into()), thinking: Some("high".into()) };
         crate::config::write_subagent_model(&path, &next).unwrap();
-        m.reload_inherited_model().await.unwrap();
+        assert!(m.desktop_model(false, None).await.unwrap().is_none());
+        assert!(m.desktop_model(true, None).await.unwrap().is_none());
         assert_eq!(m.model_config(), next);
         assert_eq!(m.daemon().config().api_key.as_deref(), Some("fixture-key"));
         let choice = m.model_choice(&SpawnRequest { brief: "test".into(), session: "test".into(),
@@ -5495,7 +5524,7 @@ JSON
         let state = h.manager.config.resolved_state_dir();
         std::fs::create_dir_all(&state).unwrap();
         activity::append(&state.join(format!("task-{id}.jsonl")), json!({"kind":"started","input":brief}));
-        let retry = h.manager.retry_work(id).await.unwrap();
+        let retry = h.manager.retry_work(id, WorkSubmission::default()).await.unwrap();
         let child = retry["task_id"].as_str().unwrap();
         let activity = std::fs::read_to_string(state.join(format!("task-{child}.jsonl"))).unwrap();
         let started: Value = serde_json::from_str(activity.lines().next().unwrap()).unwrap();

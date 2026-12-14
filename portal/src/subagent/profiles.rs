@@ -1,0 +1,84 @@
+//! Desktop model requests name a saved profile. Only the current worker receives
+//! its resolved route and key. The ledger and receipts keep just the selection.
+use super::{ModelChoice, ModelConfigUpdate};
+use crate::config::SubagentCatalog;
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ModelSelection {
+    pub provider: String,
+    pub model: String,
+}
+
+/// An omitted field follows the parent, an explicit null returns to the default.
+#[derive(Default, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum RequestedModel {
+    Profile(ModelSelection),
+    CurrentDefault,
+    #[default]
+    #[serde(skip)]
+    Inherit,
+}
+
+impl RequestedModel {
+    pub(super) fn resolve(self, parent: Option<&ModelSelection>) -> Option<ModelSelection> {
+        match self {
+            Self::Profile(selection) => Some(selection),
+            Self::CurrentDefault => None,
+            Self::Inherit => parent.cloned(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ProfileRoute {
+    base_url: Option<String>,
+    api: Option<String>,
+}
+
+impl SubagentCatalog {
+    pub(super) fn resolve(self, selection: Option<&ModelSelection>) -> Result<ModelChoice> {
+        let id = match selection {
+            Some(model) => &model.provider,
+            None => self
+                .default_profile
+                .as_ref()
+                .context("Missing default model profile")?,
+        };
+        let mut profiles = self.profiles.into_iter().filter(|p| p.id == *id);
+        let unavailable =
+            "Selected subagent model is unavailable. Refresh the saved models and select again.";
+        let profile = profiles.next().context(unavailable)?;
+        let model_id = profile.model.model.as_deref().context(unavailable)?;
+        anyhow::ensure!(
+            !profile.id.is_empty()
+                && profile.id.is_ascii()
+                && profiles.next().is_none()
+                && !model_id.is_empty()
+                && selection.is_none_or(|selected| selected.model == model_id),
+            unavailable
+        );
+        let model = ModelConfigUpdate::default().apply_to(&profile.model)?;
+        let provider = model
+            .provider
+            .context("Missing provider in selected model profile")?;
+        anyhow::ensure!(
+            provider == "portal-custom" || (model.base_url.is_none() && model.api.is_none()),
+            "Custom model profiles require provider portal-custom"
+        );
+        Ok(ModelChoice {
+            provider: Some(provider),
+            model: model.model,
+            thinking: model.thinking,
+            api_key: model.api_key,
+            profile: Some(ProfileRoute {
+                base_url: model.base_url,
+                api: model.api,
+            }),
+        })
+    }
+}

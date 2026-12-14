@@ -1,5 +1,6 @@
 //! Desktop Work uses the same ToolHost, session ledger, policy and callbacks as Being tools.
 use super::{ledger::{LedgerTaskStatus, TaskRecord}, SubagentManager};
+use super::profiles::RequestedModel;
 use crate::tools::ToolHost;
 use anyhow::{Context, Result};
 use axum::{body::Body, extract::{Path, Query, State}, http::{HeaderMap, StatusCode}, routing::post, Json, Router};
@@ -18,6 +19,13 @@ const MAX_FILE_BYTES: usize = 128 * 1024 * 1024;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SubmittedImage { name: String, media_type: String, data: String }
+
+#[derive(Default)]
+pub(crate) struct WorkSubmission {
+    pub images: Vec<WorkImage>,
+    pub defer_callback: bool,
+    pub(super) model: RequestedModel,
+}
 
 pub(crate) struct WorkImage { name: String, extension: String, bytes: Vec<u8> }
 
@@ -77,7 +85,7 @@ pub(super) async fn store_images(state: &FsPath, id: &str, images: Vec<WorkImage
 }
 
 impl SubagentManager {
-    pub(crate) async fn retry_work(self: &Arc<Self>, id: &str) -> Result<Value> {
+    pub(crate) async fn retry_work(self: &Arc<Self>, id: &str, mut submission: WorkSubmission) -> Result<Value> {
         let task = self.ledger.lock().await.task(id).context("任务不存在或已过期")?.clone();
         anyhow::ensure!(!task.status().is_open() && task.status() != LedgerTaskStatus::Done, "只能重试未成功结束的任务");
         let file = self.config.resolved_state_dir().join(format!("task-{id}.jsonl"));
@@ -86,29 +94,28 @@ impl SubagentManager {
             .find(|row| row["kind"] == "started").context("找不到原始运行指令")?;
         let brief = original["input"].as_str().context("找不到原始运行指令")?;
         let message = task.user_message.as_deref().unwrap_or(brief);
-        let mut images = Vec::new();
         if let Some(records) = original.get("attachments").filter(|value| !value.is_null()) {
             let directory = self.config.resolved_state_dir().join(format!("task-{id}-attachments"));
             for StoredImage { name, file } in serde_json::from_value::<Vec<StoredImage>>(records.clone())? {
                 let (index, extension) = file.split_once('.').context("附件记录无效")?;
                 anyhow::ensure!(!index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit()) &&
                     matches!(extension, "png" | "jpg" | "gif" | "webp"), "附件记录无效");
-                images.push(WorkImage { name, extension: extension.into(), bytes: tokio::fs::read(directory.join(file)).await.context("原始附图无法读取")? });
+                submission.images.push(WorkImage { name, extension: extension.into(), bytes: tokio::fs::read(directory.join(file)).await.context("原始附图无法读取")? });
             }
         }
-        self.continue_or_retry_task(id, message, images, Some(brief)).await
+        self.continue_or_retry_task(id, message, submission, Some(brief)).await
     }
 
     pub async fn continue_work(self: &Arc<Self>, id: &str, message: &str) -> Result<Value> {
-        self.continue_work_with_images(id, message, Vec::new()).await
+        self.continue_stateless(id, message, WorkSubmission::default()).await
     }
 
-    pub(crate) async fn continue_work_with_images(self: &Arc<Self>, id: &str, message: &str, images: Vec<WorkImage>) -> Result<Value> {
+    pub(super) async fn continue_stateless(self: &Arc<Self>, id: &str, message: &str, submission: WorkSubmission) -> Result<Value> {
         let (parent, brief) = self.continuation(id, message).await?;
         let receipt = self.spawn_work(super::SpawnRequest {
             brief, session: parent.session.clone(), workdir: Some(parent.workdir.clone()), scene_id: parent.scene_id.clone(),
             budget: self.default_budget(), model: None, thinking: None,
-        }, Some((&parent, message)), images, false).await?;
+        }, Some((&parent, message)), submission).await?;
         Ok(receipt.to_json())
     }
     async fn continuation(&self, id: &str, message: &str) -> Result<(TaskRecord, String)> {
@@ -242,6 +249,8 @@ async fn attach_files(state: &WorkState, receipts: &[String], scene: &str, workd
 #[serde(deny_unknown_fields)]
 struct FollowUp {
     message: String,
+    #[serde(default, rename = "modelSelection")]
+    model: RequestedModel,
     #[serde(default)]
     attachments: Vec<SubmittedImage>,
     #[serde(default)]
@@ -259,6 +268,8 @@ impl FollowUp {
 #[serde(deny_unknown_fields)]
 struct NewWork {
     brief: String,
+    #[serde(default, rename = "modelSelection")]
+    model: RequestedModel,
     workdir: String,
     scene_id: String,
     #[serde(default)]
@@ -353,7 +364,9 @@ async fn create(State(state): State<WorkState>, headers: HeaderMap, Json(body): 
                 let session = format!("work-{launch}");
                 let ledger = state.host.subagent.ledger.lock().await;
                 if let Some(task) = ledger.tasks.iter().find(|row| row.session == session && row.parent_task_id.is_none()) {
-                    return Ok(Json(json!({"task_id":task.task_id, "session":session, "status":task.status()})));
+                    let mut receipt = json!({"task_id":task.task_id, "session":session, "status":task.status()});
+                    if let Some(model) = &task.model_selection { receipt["modelSelection"] = json!(model); }
+                    return Ok(Json(receipt));
                 }
                 if fs::read_to_string(&file).is_ok_and(|phase| phase == "retired") {
                     return Err((StatusCode::CONFLICT, Json(json!({"error":"Work dispatch was already retired"}))));
@@ -366,7 +379,8 @@ async fn create(State(state): State<WorkState>, headers: HeaderMap, Json(body): 
     };
     let reply = match attach_files(&state, &body.file_receipts, &body.scene_id, &body.workdir, body.brief).await {
         Ok((brief, staged)) => {
-            let reply = state.host.call_with_images("portal_subagent_spawn", json!({"brief":brief, "workdir":body.workdir, "scene_id":body.scene_id, "session":format!("work-{launch}")}), Some(&body.scene_id), images, body.defer_callback).await;
+            let reply = state.host.call_with_submission("portal_subagent_spawn", json!({"brief":brief, "workdir":body.workdir, "scene_id":body.scene_id, "session":format!("work-{launch}")}), Some(&body.scene_id),
+                WorkSubmission { images, defer_callback: body.defer_callback, model: body.model }).await;
             if reply.as_ref().is_ok_and(|result| result["isError"] != true) { staged.keep(); }
             reply
         }
@@ -388,7 +402,8 @@ async fn follow_up(State(state): State<WorkState>, Path(id): Path<String>, heade
     authorize(&state, &headers)?;
     let images = image_bytes(body.attachments).map_err(|error| (StatusCode::BAD_REQUEST, Json(json!({"error":error.to_string()}))))?;
     let (message, staged) = FollowUp::with_file_paths(&state, &id, &body.file_receipts, body.message).await.map_err(failure)?;
-    let result = state.host.call_with_images("portal_subagent_control", json!({"action":"continue", "task_id":id, "message":message}), None, images, false).await.map_err(failure)?;
+    let result = state.host.call_with_submission("portal_subagent_control", json!({"action":"continue", "task_id":id, "message":message}), None,
+        WorkSubmission { images, model: body.model, ..Default::default() }).await.map_err(failure)?;
     if result["isError"] == true { return Err((StatusCode::CONFLICT, Json(result))); }
     staged.keep();
     let receipt: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap_or("")).map_err(failure)?;
@@ -402,17 +417,34 @@ async fn cancel(State(state): State<WorkState>, Path(id): Path<String>, headers:
 }
 async fn steer(State(state): State<WorkState>, Path(id): Path<String>, headers: HeaderMap, Json(body): Json<FollowUp>) -> WorkResult {
     authorize(&state, &headers)?;
+    if !matches!(body.model, RequestedModel::Inherit) {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({"error":"Cannot switch models during a running turn"}))));
+    }
     let images = image_bytes(body.attachments).map_err(|error| (StatusCode::BAD_REQUEST, Json(json!({"error":error.to_string()}))))?;
     let (message, staged) = FollowUp::with_file_paths(&state, &id, &body.file_receipts, body.message).await.map_err(failure)?;
     // The running task may use the files even if its acknowledgement times out.
     staged.keep();
-    let result = state.host.call_with_images("portal_subagent_control", json!({"action":"steer", "task_id":id, "message":message}), None, images, false).await.map_err(failure)?;
+    let result = state.host.call_with_submission("portal_subagent_control", json!({"action":"steer", "task_id":id, "message":message}), None, WorkSubmission { images, ..Default::default() }).await.map_err(failure)?;
     if result["isError"] == true { Err((StatusCode::CONFLICT, Json(result))) } else { Ok(Json(result)) }
 }
-async fn retry(State(state): State<WorkState>, Path(id): Path<String>, headers: HeaderMap) -> WorkResult {
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct Retry {
+    #[serde(default, rename = "modelSelection")]
+    model: RequestedModel,
+}
+
+async fn retry(State(state): State<WorkState>, Path(id): Path<String>, headers: HeaderMap, body: axum::body::Bytes) -> WorkResult {
     authorize(&state, &headers)?;
-    let result = state.host.call_with_scene("portal_subagent_control", json!({"action":"retry", "task_id":id}), None).await.map_err(failure)?;
-    if result["isError"] == true { Err((StatusCode::CONFLICT, Json(result))) } else { Ok(Json(result)) }
+    let retry = if body.is_empty() { Retry::default() } else {
+        serde_json::from_slice::<Retry>(&body)
+            .map_err(|_| (StatusCode::BAD_REQUEST, Json(json!({"error":"Invalid Work retry request"}))))?
+    };
+    let result = state.host.call_with_submission("portal_subagent_control", json!({"action":"retry", "task_id":id}), None,
+        WorkSubmission { model: retry.model, ..Default::default() }).await.map_err(failure)?;
+    if result["isError"] == true { return Err((StatusCode::CONFLICT, Json(result))); }
+    let receipt: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap_or("")).map_err(failure)?;
+    Ok(Json(receipt))
 }
 async fn publish_result(State(state): State<WorkState>, headers: HeaderMap, Json(body): Json<NativeResult>) -> WorkResult {
     authorize(&state, &headers)?;
@@ -434,11 +466,11 @@ async fn publish_result(State(state): State<WorkState>, headers: HeaderMap, Json
         return Err((StatusCode::BAD_REQUEST, Json(json!({"error":"Invalid Work result"}))));
     }
     let lookup = match &body.workflow {
-        Some(workflow) => format!("@work results {}", workflow.work_id),
-        None => format!("@work {}", body.task_id),
+        Some(workflow) => json!({"operation":"delivery.for-task","id":workflow.work_id}),
+        None => json!({"operation":"run.history","id":body.task_id}),
     };
     let summary = format!("Work {}: {}{}", body.executor, body.status,
-        crate::heart_callback::sbs_handoff(Some(&body.scene_id), &lookup));
+        crate::heart_callback::sbs_handoff(Some(&body.scene_id), &format!("portal_work {lookup}")));
     let mut result = json!({
         "kind": "subagent", "task_id": body.task_id, "scene_id": body.scene_id, "executor": body.executor,
         "brief": body.title, "status": body.status, "result": body.summary, "event_id": body.event_id, "truncated": true,
@@ -482,7 +514,7 @@ pub async fn start(host: ToolHost) -> Result<Option<tokio::task::JoinHandle<()>>
         Ok(admission) => Some(admission),
         Err(error) => { tracing::warn!(%error, "Work dispatch admission recovery is unavailable"); None }
     };
-    let steer_images = state.host.subagent.uses_task_bridge() && state.host.subagent.daemon().has_builtin_runner();
+    let builtin = state.host.subagent.uses_task_bridge() && state.host.subagent.daemon().has_builtin_runner();
     let router = Router::new()
         .route("/api/subagent/attachments", post(upload_file))
         .route("/api/subagent/tasks", post(create))
@@ -499,7 +531,7 @@ pub async fn start(host: ToolHost) -> Result<Option<tokio::task::JoinHandle<()>>
     let mut options = std::fs::OpenOptions::new();
     options.create(true).truncate(true).write(true);
     #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
-    options.open(&file)?.write_all(serde_json::to_string(&json!({"pid":std::process::id(), "nonce":nonce, "port":port, "token":token, "launchAdmission":admission, "images":true, "files":true, "steerAttachments":steer_images, "workflowCallbacks":true, "questionCallbacks":true}))?.as_bytes())?;
+    options.open(&file)?.write_all(serde_json::to_string(&json!({"pid":std::process::id(), "nonce":nonce, "port":port, "token":token, "launchAdmission":admission, "images":true, "files":true, "steerAttachments":builtin, "modelSelection":builtin, "workflowCallbacks":true, "questionCallbacks":true}))?.as_bytes())?;
     Ok(Some(tokio::spawn(async move { let _ = axum::serve(listener, router).await; })))
 }
 
@@ -562,7 +594,7 @@ mod tests {
         for (index, brief) in ["First independent task", "Second independent task"].into_iter().enumerate() {
             if index == 1 { headers.insert("x-work-launch", launch.to_string().parse().unwrap()); }
             let attachments = if index == 0 { vec![SubmittedImage { name: "shot.png".into(), media_type: "image/png".into(), data: picture.into() }] } else { Vec::new() };
-            let Json(receipt) = create(State(state.clone()), headers.clone(), Json(NewWork { brief: brief.into(), workdir: root.display().to_string(), scene_id: "desktop-main".into(), attachments, file_receipts: Vec::new(), defer_callback: index == 1 })).await.unwrap();
+            let Json(receipt) = create(State(state.clone()), headers.clone(), Json(NewWork { model: RequestedModel::Inherit, brief: brief.into(), workdir: root.display().to_string(), scene_id: "desktop-main".into(), attachments, file_receipts: Vec::new(), defer_callback: index == 1 })).await.unwrap();
             let ledger = state.host.subagent.ledger.lock().await;
             let task = ledger.task(receipt["task_id"].as_str().unwrap()).unwrap();
             assert_eq!(task.scene_id.as_deref(), Some("desktop-main"));
@@ -585,7 +617,7 @@ mod tests {
         let repeat = |key: uuid::Uuid| {
             let mut headers = headers.clone();
             headers.insert("x-work-launch", key.to_string().parse().unwrap());
-            create(State(state.clone()), headers, Json(NewWork { brief: "Repeated dispatch".into(), workdir: root.display().to_string(), scene_id: "desktop-main".into(), attachments: Vec::new(), file_receipts: Vec::new(), defer_callback: false }))
+            create(State(state.clone()), headers, Json(NewWork { model: RequestedModel::Inherit, brief: "Repeated dispatch".into(), workdir: root.display().to_string(), scene_id: "desktop-main".into(), attachments: Vec::new(), file_receipts: Vec::new(), defer_callback: false }))
         };
         let Json(replayed) = repeat(launch).await.unwrap();
         assert_eq!(replayed["task_id"], accepted["task_id"]);
@@ -687,7 +719,7 @@ mod tests {
             assert_eq!(payload["result"]["executor"], executor);
             assert_eq!(payload["result"]["scene_id"], "desktop-main");
             assert_eq!(payload["scene_id"], "desktop-main");
-            assert!(payload["summary"].as_str().unwrap().contains(&format!("@work agent_{executor}_session")));
+            assert!(payload["summary"].as_str().unwrap().contains(&format!("portal_work {}", json!({"operation":"run.history","id":format!("agent_{executor}_session")}))));
             assert_eq!(payload["result"]["result"], "Work result");
             assert_eq!(payload["result"]["portal_name"], "Test Portal");
         }
@@ -704,7 +736,7 @@ mod tests {
         let payload = receiver.try_recv().unwrap();
         assert_eq!(payload["task_id"], "sub_worker:workflow");
         assert_eq!(payload["scene_id"], "desktop-main");
-        assert!(payload["summary"].as_str().unwrap().contains(&format!("@work results {work_id}")));
+        assert!(payload["summary"].as_str().unwrap().contains(&format!("portal_work {}", json!({"operation":"delivery.for-task","id":work_id}))));
         assert_eq!(payload["result"]["workflow"]["work_id"], work_id);
         assert_eq!(payload["result"]["workflow"]["review_task_id"], "agent_codex_review");
         let question_id = Uuid::new_v4().to_string();
@@ -725,3 +757,6 @@ mod tests {
         server.abort();
     }
 }
+
+#[cfg(test)]
+mod model_tests;

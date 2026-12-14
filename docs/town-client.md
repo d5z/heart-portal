@@ -27,8 +27,48 @@ preserves the saved permission mode; remote `portal_subagent_setup` tool calls
 still require approval in restricted modes. Cancelling setup or stopping Portal
 cancels the installer and its child processes.
 
+Being can call `portal_client` with `{"operation":"/help"}` to discover Desktop
+services and the built-in tools advertised by this Portal. This read-only lookup
+runs inside Portal without opening a conversation, executing a command or
+granting access. The empty object still returns registered capability names.
+Pass `{"capability":"scene"}` for the conversation catalog or add
+`"operation":"scene.create.help"` to look up one operation.
+
+The service catalog and the spawn tool describe the same subagent limits.
+Independent tasks start with a separate conversation. The local task environment
+determines tool access. Being should provide only the necessary authorized
+context and keep credentials out of the task brief.
+
+Being uses `portal_work` for Work requests and result lookups. The desktop
+keeps legacy CLI calls available to the parent and routes both formats through
+the same handlers. The task bridge rejects desktop commands inside
+`portal_exec` even in full-access mode. Shell, file and task-scoped Home web
+tools retain their existing permissions. This check controls access through
+the bridge and provides no additional OS isolation.
+
+For the built-in Pi executor, Desktop saves verified models in
+`[[subagent.profiles]]` and selects the default with `subagent.default_profile`.
+The Work capability advertises `modelSelection: true`. Query `run.models` with
+`executor: "internal"` to obtain the group and model IDs. A task can pin a
+model with `modelSelection: {"provider":"<group ID>","model":"<model ID>"}`.
+The group ID refers to a saved configuration. Requests cannot supply a URL
+or credentials in this field.
+
+Portal reads the selected configuration at admission and passes it to that
+task's Pi worker. A new task without a selection uses the current default.
+Follow-ups and retries inherit an explicit choice when omitted. Send
+`modelSelection: null` to return to the default. Steering an active task
+keeps its current model. Changing a default leaves running tasks alone.
+Receipts and task records carry only explicit IDs. If a saved selection is
+no longer available, select another model before submitting again.
+
+For custom Google Generative AI endpoints, Desktop and the built-in Pi worker
+use the API version in the base URL (`/v1`, `/v1alpha` or `/v1beta`) and default
+to `/v1beta` when it is absent. Pi masks the selected key in provider errors
+before saving the conversation or reporting a failure to Portal.
+
 Runtime CLI overrides survive installation delegation and supervisor restarts
-on macOS and Windows. Only `@context`, `@scenes`, and `@plugins` are desktop
+on macOS and Windows. `@context`, `@scenes`, `@work` and `@plugins` are desktop
 commands (`@security-approve` is reserved internally). Other prefixes, such as
 cmd's `@echo` and PowerShell's `@(...)`, remain ordinary shell input and follow
 the selected shell permission policy.
@@ -55,6 +95,7 @@ bundled Pi runtime. The macOS runtime tests use a local model fixture.
 
 ```sh
 npm run build:portal
+PORTAL_TEST_RUNTIME="$PWD/resources/portal-runtime" cargo test --locked --manifest-path heart-portal/Cargo.toml parallel_profiles_and_model_changes_use_private_pi_workers -- --ignored
 node tests/portal/pi-tool-bridge.mjs
 npm run test:subagent-runtime
 npm run test:subagent-runtime -- --work-default-directory

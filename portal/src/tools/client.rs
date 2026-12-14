@@ -43,7 +43,9 @@ pub(super) fn capability_command(arguments: serde_json::Value, fixed_capability:
         anyhow::ensure!(call.id.is_none() && call.input.is_none() && call.input_json.is_none(),
             "Pass only operation when requesting help");
     }
-    let mut command = format!("heart-portal {capability}");
+    // Preserve the caller's help format while sharing Work's command parser and permissions.
+    let mut command = if capability == "work" { "@work tool".to_owned() }
+        else { format!("heart-portal {capability}") };
     if let Some(operation) = help_operation.or(call.operation.as_deref()) {
         let (group, action) = operation.split_once('.').unwrap_or((operation, "--help"));
         anyhow::ensure!(!group.is_empty() && group.bytes().all(|byte| byte.is_ascii_lowercase())
@@ -235,6 +237,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn service_help_is_local_read_only_and_tracks_enabled_tools() {
+        let mut config = PortalConfig::default();
+        config.security.permission_mode = PermissionMode::ReadOnly;
+        config.tools.file = false;
+        let help = json!({"operation":"/help"});
+        assert!(ToolHost::new(&config).call("portal_client", help.clone()).await.is_err());
+        let host = ToolHost::new(&config).with_client_handler(Arc::new(Echo));
+        let reply = host.call("portal_client", help.clone()).await.unwrap();
+        let catalog: serde_json::Value = serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
+        let tools = catalog["built_in_tools"].as_array().unwrap();
+        assert!(tools.contains(&json!("portal_client")));
+        assert!(!tools.contains(&json!("portal_file_read")));
+        assert!(host.call("portal_client", json!({"operation":"/help","input":{}})).await.is_err());
+        assert!(host.call("portal_work", help.clone()).await.is_err());
+        config.tools.exec = false;
+        let disabled = ToolHost::new(&config).with_client_handler(Arc::new(Echo));
+        assert!(disabled.call("portal_client", help).await.is_err());
+    }
+
+    #[tokio::test]
     async fn dispatches_client_commands_and_preserves_metadata() {
         let config = PortalConfig::default();
         let host = ToolHost::new(&config).with_client_handler(Arc::new(Echo));
@@ -263,16 +285,17 @@ mod tests {
             "params":{"name":"portal_client", "arguments":{"capability":"work","operation":"task.create","input":{"title":"待处理"}},
             "_meta":{"scene_id":"scene-a"}}})).unwrap();
         let response = crate::handle_request(&request, &host, "test").await;
-        assert_eq!(response.result.unwrap()["content"][0]["text"], "work|cli task create --input {\"title\":\"待处理\"}|scene-a");
+        assert_eq!(response.result.unwrap()["content"][0]["text"], "work|tool task create --input {\"title\":\"待处理\"}|scene-a");
         let result = host.call_with_scene("portal_client", json!({
             "capability":"scene", "operation":"scene.update", "input":{"scene_id":"desktop-a","name":"项目讨论"}
         }), Some("scene-a")).await.unwrap();
         assert_eq!(result["content"][0]["text"], "scene|cli scene update --input {\"name\":\"项目讨论\",\"scene_id\":\"desktop-a\"}|scene-a");
         for (args, expected) in [
-            (json!({}), "work|cli --help|scene-a"),
-            (json!({"operation":"task"}), "work|cli task --help|scene-a"),
-            (json!({"operation":"task.get.help"}), "work|cli task get --help|scene-a"),
-            (json!({"operation":"task.get","id":"work_example"}), "work|cli task get work_example|scene-a"),
+            (json!({}), "work|tool --help|scene-a"),
+            (json!({"operation":"task"}), "work|tool task --help|scene-a"),
+            (json!({"operation":"task.get.help"}), "work|tool task get --help|scene-a"),
+            (json!({"operation":"task.get","id":"work_example"}), "work|tool task get work_example|scene-a"),
+            (json!({"operation":"run.models","input":{"executor":"internal"}}), r#"work|tool run models --input {"executor":"internal"}|scene-a"#),
         ] {
             let response = host.call_with_scene("portal_work", args, Some("scene-a")).await.unwrap();
             assert_eq!(response["content"][0]["text"], expected);

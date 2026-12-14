@@ -331,21 +331,21 @@ impl ToolHost {
             },"additionalProperties":false});
             tools.push(ToolInfo {
                 name: "portal_work".into(),
-                description: "Manage goals, projects, tasks, runs, and deliveries on the connected Desktop. Call with {} for the catalog, operation=task for task help, or operation=task.get.help for exact fields. Start with task.get for a known task ID or task.attention for the current scene. Use project.list to find a directory, task.create to save a to-do, run.executors to check availability, and run.start to dispatch when asked. Read run.list, run.history, delivery.for-task, and delivery.get only as needed. Continue a page with next_cursor as cursor in the same operation. Desktop applies current permissions and scene rules.".into(),
+                description: "Manage goals, projects, tasks, runs, and deliveries on the connected Desktop. Call with {} for the catalog, operation=task for task help, or operation=task.get.help for exact fields. Start with task.get for a known task ID or task.attention for the current scene. Use project.list to find a directory, task.create to save a to-do, run.executors to check availability, run.models with input {\"executor\":\"internal\"} to list saved Subagent models, and run.start to dispatch when asked. Read run.list, run.history, delivery.for-task, and delivery.get only as needed. Continue a page with next_cursor as cursor in the same operation. Desktop applies current permissions and scene rules.".into(),
                 input_schema: work_schema.clone(),
             });
             work_schema["properties"]["capability"] = serde_json::json!({"type":"string","description":"Registered Desktop capability: work or scene. For Work calls, prefer portal_work."});
-            work_schema["properties"]["operation"]["description"] = serde_json::json!("Omit for capability help. For scene, use scene.list, scene.get, scene.create (optional activate: true to open), scene.select, scene.update or scene.delete. Append .help for exact fields.");
+            work_schema["properties"]["operation"]["description"] = serde_json::json!("Pass /help alone for Desktop services and current built-in tools. With a capability, omit operation for its catalog or append .help to an operation for exact fields.");
             tools.push(ToolInfo {
                 name: "portal_client".into(),
-                description: "Discover registered Desktop capabilities with {}. Use capability=scene from the current Desktop main conversation to list, read, create, rename, or remove conversation scenes. The main conversation is permanent. Prefer portal_work for Work operations.".into(),
+                description: "Discover Desktop services with operation=/help, or list registered capability names with {}. Use capability=scene to manage conversations. The main conversation is permanent. Prefer portal_work for Work operations.".into(),
                 input_schema: work_schema,
             });
         }
         if self.config.tools.exec {
             tools.push(ToolInfo {
                 name: "portal_exec".to_string(),
-                description: "Execute a shell command. Client releases bundle Python and Node on PATH; sandbox HOME, temp and caches are prepared automatically. Use python3/python or node directly without an environment setup tool. Or execute a client command: @context [scene_id] reads recent scene conversation history (defaults to the calling scene); @scenes lists available scenes. Run heart-portal work --help to discover Work commands. Use project list to find registered directories, task create to record a task, run start to dispatch, and delivery get to read a specific result. These commands run through the authenticated Desktop connection of the calling scene. Legacy @work remains available. Client commands never run in a shell. With background=true it returns a session_id immediately and, when the task finishes, Portal notifies you automatically — you will be woken with the exit code and output, so you can let go of it instead of polling. Prefer background=true for anything slow (builds, tests, long downloads). On Windows, select shell='powershell' and pass the script directly for PowerShell; do not invoke powershell.exe from the default cmd shell.".to_string(),
+                description: "Execute a shell command. Client releases bundle Python and Node on PATH; sandbox HOME, temp and caches are prepared automatically. Use python3/python or node directly without an environment setup tool. Desktop commands: @context [scene_id] reads recent messages (default: calling scene), @scenes lists conversations, @plugins lists enabled plugins. Use portal_work for Work operations. With background=true it returns a session_id immediately and, when the task finishes, Portal notifies you automatically — you will be woken with the exit code and output, so you can let go of it instead of polling. Prefer background=true for anything slow (builds, tests, long downloads). On Windows, select shell='powershell' and pass the script directly for PowerShell; do not invoke powershell.exe from the default cmd shell.".to_string(),
                 input_schema: serde_json::json!({
                     "type": "object",
                     "properties": {
@@ -693,22 +693,39 @@ impl ToolHost {
         arguments: Value,
         scene_id: Option<&str>,
     ) -> Result<Value> {
-        self.call_with_images(tool_name, arguments, scene_id, Vec::new(), false).await
+        self.call_with_submission(tool_name, arguments, scene_id, Default::default()).await
     }
 
-    pub(crate) async fn call_with_images(
+    pub(crate) async fn call_with_submission(
         &self,
         tool_name: &str,
         arguments: Value,
         scene_id: Option<&str>,
-        images: Vec<crate::subagent::work::WorkImage>,
-        defer_callback: bool,
+        submission: crate::subagent::work::WorkSubmission,
     ) -> Result<Value> {
         let (tool_name, arguments) = if matches!(tool_name, "portal_client" | "portal_work") {
             anyhow::ensure!(self.config.tools.exec, "Desktop capability tools are disabled");
             anyhow::ensure!(self.client_handler.is_desktop(), "Desktop client unavailable");
             if tool_name == "portal_client" && arguments.as_object().is_some_and(|args| args.is_empty()) {
                 let result = serde_json::json!({"capabilities":client::CLIENT_CAPABILITIES});
+                return Ok(serde_json::json!({"content":[{"type":"text","text":result.to_string()}]}));
+            }
+            if tool_name == "portal_client" && arguments == serde_json::json!({"operation":"/help"}) {
+                let tools: Vec<_> = self.list_builtin_tools().into_iter().map(|tool| tool.name).collect();
+                let result = serde_json::json!({
+                    "services": {
+                        "scene": "Conversation management: portal_client with capability=scene. Use operation=scene.create.help for field details.",
+                        "context": "Recent messages: portal_exec with command @context [scene_id]. Defaults to the calling scene.",
+                        "plugins": "Discover enabled plugins available to Being: portal_exec with command @plugins.",
+                        "files": "Use the listed portal_file_* tools for local files within the permitted workspace.",
+                        "web": "If listed, portal_web_fetch reads public URLs without local credentials.",
+                        "subagent": format!("If listed, portal_subagent_spawn accepts self-contained tasks with the originating scene_id. {}", subagent::TASK_SCOPE),
+                        "work": "Goals, tasks, execution and delivery: portal_work with {} for help. Reuse the existing task and session for follow-ups.",
+                        "connector": "Search Being Home with kit_search_tools using the exact export without the app prefix and effect=write for changes. If no tool is callable, check diagnostics.enablement or kit_list_installed. Pass installation_id, component_id, connection_id and export to Home's kit_prepare_tool_enablement. On confirmation_required wait for user confirmation, then rediscover tools. Do not request enablement again for the same installation, account and tool while confirmation is pending. Verify uncertain writes before retrying."
+                    },
+                    "built_in_tools": tools,
+                    "scope": "Listed tools reflect this Portal's configuration. Service access, local permissions and user approval still apply."
+                });
                 return Ok(serde_json::json!({"content":[{"type":"text","text":result.to_string()}]}));
             }
             let fixed_capability = (tool_name == "portal_work").then_some("work");
@@ -847,7 +864,7 @@ impl ToolHost {
                         return Ok(serde_json::json!({"isError":true,"content":[{"type":"text","text":"任务尚未派发。请用原参数重试，并传入本轮客户端场景提示里的 scene_id。仅在确实没有发起聊天的自动任务中显式传 null。"}]}));
                     }
                 }
-                subagent::handle_with_images(&self.subagent, name, arguments, images, defer_callback, scene_id).await
+                subagent::handle_submission(&self.subagent, name, arguments, submission, scene_id).await
             }
             "portal_tools_reload" => self.handle_tools_reload().await,
             "portal_kits_setup" => {

@@ -736,7 +736,10 @@ impl PiDaemon {
                 "toolPort": bridge.port,
                 "toolToken": bridge.token,
                 "taskKey": task.api_key,
-                "portalApiKey": task.api_key.as_deref().or(self.config.api_key.as_deref()).unwrap_or("portal-keyless"),
+                "profile": builtin.profile,
+                "portalApiKey": if builtin.profile.is_some() { None } else {
+                    task.api_key.as_deref().or(self.config.api_key.as_deref()).or(Some("portal-keyless"))
+                },
                 "retry": builtin.retry,
                 "prompt": task.prompt, "systemPrompt": task.append_system_prompt,
                 "provider": task.provider, "modelId": task.model, "thinkingLevel": task.thinking,
@@ -1398,6 +1401,7 @@ pub(super) struct TaskInput {
 }
 
 pub(super) struct BuiltinRun {
+    pub profile: Option<super::profiles::ProfileRoute>,
     pub task: Arc<TaskState>,
     pub input: mpsc::Receiver<TaskInput>,
     pub session_file: Option<PathBuf>,

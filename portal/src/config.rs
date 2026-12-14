@@ -69,10 +69,34 @@ struct RawConfig {
 
     /// Native sub-agent runtime (`[subagent]`).
     #[serde(default)]
-    subagent: Option<SubagentConfig>,
+    subagent: Option<RawSubagent>,
 
     #[serde(flatten)]
     ignored_fields: std::collections::BTreeMap<String, serde::de::IgnoredAny>,
+}
+
+// Keep the saved credentials out of PortalConfig and all of its tool-host
+// clones. Only the task choosing a Desktop model needs the catalog.
+#[derive(Debug, Deserialize, Default)]
+struct RawSubagent {
+    #[serde(flatten)]
+    runtime: SubagentConfig,
+    #[serde(flatten)]
+    catalog: SubagentCatalog,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub(crate) struct SubagentCatalog {
+    pub default_profile: Option<String>,
+    #[serde(default)]
+    pub profiles: Vec<SubagentProfile>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct SubagentProfile {
+    pub id: String,
+    #[serde(flatten)]
+    pub model: SubagentModelConfig,
 }
 
 #[derive(Debug, Deserialize)]
@@ -557,6 +581,10 @@ impl Default for SecurityConfig {
 
 impl PortalConfig {
     pub fn load(path: &str) -> Result<Self> {
+        Self::load_with_catalog(path).map(|(config, _)| config)
+    }
+
+    pub(crate) fn load_with_catalog(path: &str) -> Result<(Self, SubagentCatalog)> {
         let content = crate::bounded_file::text(std::path::Path::new(path), crate::bounded_file::CONFIG_LIMIT)?;
         let raw: RawConfig = toml::from_str(content.trim_start_matches('\u{feff}'))
             .map_err(|_| anyhow::anyhow!("Invalid TOML configuration in {}", path))?;
@@ -626,7 +654,8 @@ impl PortalConfig {
             .transpose()?
             .or_else(|| Some(default_kits_dir()));
 
-        Ok(PortalConfig {
+        let subagent = raw.subagent.unwrap_or_default();
+        Ok((PortalConfig {
             name,
             connect_link,
             bind_host: host,
@@ -637,9 +666,9 @@ impl PortalConfig {
             kits_dir,
             kits_enabled: raw.kits_enabled.unwrap_or(true),
             warnings,
-            subagent: raw.subagent.unwrap_or_default(),
+            subagent: subagent.runtime,
             config_path: Some(PathBuf::from(path)),
-        })
+        }, subagent.catalog))
     }
 
     /// Initialize only the configured root, before exposing any tools. Tool
