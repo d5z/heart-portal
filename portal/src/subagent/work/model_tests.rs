@@ -90,6 +90,51 @@ api_key = "test-private-key"
     fs::remove_file(path).unwrap();
 }
 
+#[test]
+fn gateway_accepts_an_unsaved_id_without_reusing_custom_keys() {
+    let custom = r#"[[subagent.profiles]]
+id = "custom"
+provider = "portal-custom"
+model = "saved"
+base_url = "http://localhost:9876/custom"
+api = "openai-completions"
+api_key = "custom-key"
+"#;
+    let gateway = r#"
+provider = "portal-custom"
+model = "initial"
+base_url = "http://localhost:9876/loom"
+api = "openai-completions"
+api_key = "loom-key"
+"#;
+    let path = std::env::temp_dir().join(format!("gateway-{}.toml", Uuid::new_v4()));
+    let resolve = |config: &str, id: &str| {
+        fs::write(&path, config).unwrap();
+        PortalConfig::load_with_catalog(path.to_str().unwrap())
+            .unwrap()
+            .1
+            .resolve(Some(&ModelSelection {
+                provider: "self-hosted".into(),
+                model: id.into(),
+            }))
+    };
+    assert!(resolve(custom, "other").is_err());
+    for source in [
+        "[subagent.self_hosted_gateway]",
+        "[[subagent.profiles]]\nid='saved'\nself_hosted=true",
+    ] {
+        let config = format!("{custom}{source}{gateway}");
+        let choice = resolve(&config, "other").unwrap();
+        assert_eq!(choice.model.as_deref(), Some("other"));
+        assert_eq!(choice.api_key.as_deref(), Some("loom-key"));
+        assert!(resolve(&config, " ").is_err());
+        assert!(resolve(&config, "invalid id").is_err());
+        assert!(resolve(&config, &"模".repeat(256)).is_ok());
+        assert!(resolve(&config, &"模".repeat(257)).is_err());
+    }
+    fs::remove_file(path).unwrap();
+}
+
 async fn finished(host: &ToolHost, receipt: &Value, status: &str) -> String {
     let id = receipt["task_id"].as_str().unwrap();
     let outcome = host

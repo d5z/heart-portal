@@ -89,8 +89,9 @@ try {
     const base = model.baseUrl.replace(/\/+$/, '');
     model = { ...model, baseUrl: /\/v1(?:beta|alpha)?$/.test(base) ? base : base + '/v1beta' };
   }
-  const loomFlash = provider === 'portal-custom' && model?.api === 'openai-completions' &&
-    model.id === 'glm5.3flash' && /^https:\/\/101\.132\.86\.87\/llm\/[\w-]+\/v1\/?$/.test(model.baseUrl);
+  const loomGateway = provider === 'portal-custom' && model?.api === 'openai-completions' &&
+    /^https:\/\/101\.132\.86\.87\/llm\/[\w-]{1,128}\/v1\/?$/.test(model.baseUrl);
+  const loomFlash = loomGateway && model.id === 'glm5.3flash';
   // Pi otherwise promotes the system prompt to developer on a reasoning model.
   // This self-hosted chat template returned printed tool calls with that role.
   if (loomFlash) model = { ...model, compat: { ...model.compat, supportsDeveloperRole: false } };
@@ -118,7 +119,6 @@ try {
       printedProtocolTurns.add(message.timestamp);
     }
   }
-  let mediumEffort = 50;
   let completedReply = false;
   let serialWebRecovery = false;
   const resourceLoader = new DefaultResourceLoader({
@@ -159,9 +159,11 @@ try {
         };
       });
       pi.on('before_provider_request', ({ payload }) => {
-        if (loomFlash && thinkingLevel) {
-          const effort = { off: 'none', minimal: 'low', medium: mediumEffort, xhigh: 'max' };
-          payload = { ...payload, reasoning_effort: effort[thinkingLevel] ?? thinkingLevel };
+        if (loomGateway && thinkingLevel) {
+          // The gateway's named levels correspond to 50, 75 and 100.
+          const off = ['glm5.4', 'minimaxm4'].includes(model.id) ? 'low' : 'none';
+          const effort = { off, minimal: 'low', low: 'low', medium: 'high', high: 'max', xhigh: 'max', max: 'max' };
+          payload = { ...payload, reasoning_effort: effort[thinkingLevel] };
         }
         if (requireNativeTool && payload.tools?.length) {
           payload = { ...payload, tool_choice: 'required' };
@@ -219,42 +221,25 @@ try {
         codec ??= await import(new URL('./utils/image-resize.js', cli));
         return codec.resizeImage(image, options);
       });
-      const post = async requestBody => {
-        const bytes = Buffer.byteLength(requestBody);
-        if (requestBody !== original || bytes > MODEL_BODY_LIMIT) {
-          write({ type: 'model_request_budget', bytes_before: Buffer.byteLength(original), bytes_after: bytes, blocked: bytes > MODEL_BODY_LIMIT });
-        }
-        if (bytes > MODEL_BODY_LIMIT) return new Response('Local Pi request exceeds the 2 MiB model limit. Reduce the current prompt or tool arguments.', {
-          status: 413, headers: { 'content-type': 'text/plain', 'x-should-retry': 'false' },
-        });
-        if (rejected?.body === requestBody) return rejected.response.clone();
-        const headers = new Headers(init.headers);
-        if (original !== requestBody) headers.delete('content-length');
-        const response = await send(target, { ...init, body: requestBody, headers });
-        if (response.status !== 413) return response;
-        // Tell the HTTP SDK to stop retrying a rejected body. Keep the upstream
-        // status and response body so the actual provider error remains visible.
-        const replyHeaders = new Headers(response.headers);
-        replyHeaders.set('x-should-retry', 'false');
-        const reply = new Response(response.body, { status: response.status, statusText: response.statusText, headers: replyHeaders });
-        rejected = { body: requestBody, response: reply.clone() };
-        return reply;
-      };
-      const response = await post(body);
-      // The gateway can use different reasoning validators for short and long requests.
-      if (!loomFlash || thinkingLevel !== 'medium' || response.status !== 400) return response;
-      const error = await response.clone().text();
-      const payload = JSON.parse(body);
-      const wantsEnum = payload.reasoning_effort === 50 && /reasoning_effort: Invalid option: expected one of[^}]*medium/i.test(error);
-      const wantsNumber = payload.reasoning_effort === 'medium' && /reasoning_effort must be low, high, max, or an integer/i.test(error);
-      if (!wantsEnum && !wantsNumber) return response;
-      const alternate = wantsEnum ? 'medium' : 50;
-      const next = await post(JSON.stringify({ ...payload, reasoning_effort: alternate }));
-      if (next.ok) {
-        mediumEffort = alternate;
-        write({ type: 'model_recovery', reason: 'reasoning_effort_format' });
+      const bytes = Buffer.byteLength(body);
+      if (body !== original || bytes > MODEL_BODY_LIMIT) {
+        write({ type: 'model_request_budget', bytes_before: Buffer.byteLength(original), bytes_after: bytes, blocked: bytes > MODEL_BODY_LIMIT });
       }
-      return next;
+      if (bytes > MODEL_BODY_LIMIT) return new Response('Local Pi request exceeds the 2 MiB model limit. Reduce the current prompt or tool arguments.', {
+        status: 413, headers: { 'content-type': 'text/plain', 'x-should-retry': 'false' },
+      });
+      if (rejected?.body === body) return rejected.response.clone();
+      const headers = new Headers(init.headers);
+      if (original !== body) headers.delete('content-length');
+      const response = await send(target, { ...init, body, headers });
+      if (response.status !== 413) return response;
+      // Tell the HTTP SDK to stop retrying a rejected body. Keep the upstream
+      // status and response body so the actual provider error remains visible.
+      const replyHeaders = new Headers(response.headers);
+      replyHeaders.set('x-should-retry', 'false');
+      const reply = new Response(response.body, { status: response.status, statusText: response.statusText, headers: replyHeaders });
+      rejected = { body, response: reply.clone() };
+      return reply;
     };
   }
   const { session } = await createAgentSession({

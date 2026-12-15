@@ -87,6 +87,7 @@ struct RawSubagent {
 
 #[derive(Debug, Deserialize, Default)]
 pub(crate) struct SubagentCatalog {
+    pub self_hosted_gateway: Option<SubagentModelConfig>,
     pub default_profile: Option<String>,
     #[serde(default)]
     pub profiles: Vec<SubagentProfile>,
@@ -94,6 +95,8 @@ pub(crate) struct SubagentCatalog {
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct SubagentProfile {
+    #[serde(default)]
+    pub self_hosted: bool,
     pub id: String,
     #[serde(flatten)]
     pub model: SubagentModelConfig,

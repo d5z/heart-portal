@@ -1,5 +1,5 @@
-//! Desktop model requests name a saved profile. Only the current worker receives
-//! its resolved route and key. The ledger and receipts keep just the selection.
+//! Desktop names a saved profile or the shared Being gateway. Only the current
+//! worker receives its route and key. Receipts keep just the selection.
 use super::{ModelChoice, ModelConfigUpdate};
 use crate::config::SubagentCatalog;
 use anyhow::{Context, Result};
@@ -42,27 +42,58 @@ pub(super) struct ProfileRoute {
 
 impl SubagentCatalog {
     pub(super) fn resolve(self, selection: Option<&ModelSelection>) -> Result<ModelChoice> {
-        let id = match selection {
-            Some(model) => &model.provider,
-            None => self
-                .default_profile
-                .as_ref()
-                .context("Missing default model profile")?,
-        };
-        let mut profiles = self.profiles.into_iter().filter(|p| p.id == *id);
         let unavailable =
             "Selected subagent model is unavailable. Refresh the saved models and select again.";
-        let profile = profiles.next().context(unavailable)?;
-        let model_id = profile.model.model.as_deref().context(unavailable)?;
-        anyhow::ensure!(
-            !profile.id.is_empty()
-                && profile.id.is_ascii()
-                && profiles.next().is_none()
-                && !model_id.is_empty()
-                && selection.is_none_or(|selected| selected.model == model_id),
-            unavailable
-        );
-        let model = ModelConfigUpdate::default().apply_to(&profile.model)?;
+        let route = if let Some(selected) = selection.filter(|s| s.provider == "self-hosted") {
+            // Only a Desktop-managed gateway may accept a different model ID.
+            // A custom profile, even the default, must always match exactly.
+            let mut route = self
+                .profiles
+                .into_iter()
+                .filter(|p| p.self_hosted)
+                .max_by_key(|p| {
+                    (
+                        p.model.model.as_ref() == Some(&selected.model),
+                        self.default_profile.as_ref() == Some(&p.id),
+                    )
+                })
+                .map(|p| p.model)
+                .or(self.self_hosted_gateway)
+                .context(unavailable)?;
+            anyhow::ensure!(
+                route.provider.as_deref() == Some("portal-custom")
+                    && route.api.as_deref() == Some("openai-completions")
+                    && route.api_key.as_deref().is_some_and(|key| !key.is_empty())
+                    && !selected.model.is_empty()
+                    // Match the Desktop catalog’s JavaScript string length limit.
+                    && selected.model.encode_utf16().count() <= 256
+                    && !selected.model.chars().any(char::is_control),
+                unavailable
+            );
+            route.model = Some(selected.model.clone());
+            route
+        } else {
+            let id = match selection {
+                Some(model) => &model.provider,
+                None => self
+                    .default_profile
+                    .as_ref()
+                    .context("Missing default model profile")?,
+            };
+            let mut profiles = self.profiles.into_iter().filter(|p| p.id == *id);
+            let profile = profiles.next().context(unavailable)?;
+            let model_id = profile.model.model.as_deref().context(unavailable)?;
+            anyhow::ensure!(
+                !profile.id.is_empty()
+                    && profile.id.is_ascii()
+                    && profiles.next().is_none()
+                    && !model_id.is_empty()
+                    && selection.is_none_or(|selected| selected.model == model_id),
+                unavailable
+            );
+            profile.model
+        };
+        let model = ModelConfigUpdate::default().apply_to(&route)?;
         let provider = model
             .provider
             .context("Missing provider in selected model profile")?;
