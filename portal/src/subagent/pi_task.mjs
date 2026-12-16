@@ -49,9 +49,16 @@ try {
     : ModelRegistry.create(authStorage, join(agentDir, 'models.json'));
   if (profile) {
     authStorage.setRuntimeApiKey(provider, taskKey || 'portal-keyless');
-    if (provider === 'portal-custom') {
+    // Desktop can verify an ID newer than Pi's bundled catalog. Only a custom
+    // endpoint supplies its own route. Named providers keep Pi's trusted origin.
+    const route = provider === 'portal-custom' ? profile
+      : !modelRegistry.find(provider, modelId) && modelRegistry.getAll().find(m => m.provider === provider);
+    if (route) {
       modelRegistry.registerProvider(provider, {
-        baseUrl: profile.baseUrl, api: profile.api, apiKey: 'portal-keyless',
+        baseUrl: route.baseUrl,
+        // Desktop probes OpenAI via chat completions, Pi's listed models use Responses.
+        api: provider === 'openai' ? 'openai-completions' : route.api,
+        apiKey: 'portal-keyless',
         models: [{
           id: modelId, name: modelId, reasoning: thinkingLevel !== 'off', input: ['text', 'image'],
           cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 128000, maxTokens: 16384,
