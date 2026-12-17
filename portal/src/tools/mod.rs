@@ -43,6 +43,7 @@ pub struct ToolInfo {
 #[derive(Clone)]
 pub struct ToolHost {
     config: PortalConfig,
+    pub(crate) approval_task: Option<String>,
     client_handler: Arc<dyn client::ClientHandler>,
     custom: CustomToolHost,
     kits: KitManager,
@@ -89,6 +90,7 @@ impl ToolHost {
         Self {
             runtime: Arc::new(runtime),
             config: config.clone(),
+            approval_task: None,
             client_handler: Arc::new(client::NoClientHandler),
             custom: CustomToolHost::new(),
             kits: KitManager::new(loaded_kits),
@@ -738,8 +740,8 @@ impl ToolHost {
             "portal_web_fetch" => anyhow::ensure!(self.config.tools.web_fetch, "Web fetch is disabled"),
             _ => {},
         }
-        // A displayed approval keeps its original scope. A queued request
-        // may reach Desktop after the user has changed the signed policy.
+        // Read the signed policy before planning. Once a request is pending,
+        // only a decision for that exact operation can release it.
         let mut invocation_config = self.config.clone();
         let mut live_permission_mode = false;
         if invocation_config.security.permission_mode == crate::config::PermissionMode::Supervised {
@@ -748,27 +750,40 @@ impl ToolHost {
                 live_permission_mode = true;
             }
         }
-        let plan = security::plan(&invocation_config, tool_name, &arguments)?;
+        if self.approval_task.is_some()
+            && invocation_config.security.permission_mode == crate::config::PermissionMode::FullAccess
+            && self.client_handler.supervise_subagent().await
+        {
+            invocation_config.security.permission_mode = crate::config::PermissionMode::Supervised;
+            live_permission_mode = true;
+        }
+        let mut plan = security::plan(&invocation_config, tool_name, &arguments)?;
         let decision = &plan.decision;
         info!(tool = tool_name, mode = ?invocation_config.security.permission_mode,
             decision = ?decision, "tool authorization");
         match decision {
             security::Decision::Allow => {},
             security::Decision::Deny => anyhow::bail!("Tool denied by permission mode; change permissions in Desktop settings if intended"),
-            security::Decision::Ask => {
-                let request = serde_json::json!({"tool": tool_name, "arguments": &arguments,
+            security::Decision::Ask => loop {
+                let request = serde_json::json!({"tool": tool_name, "arguments": &arguments, "taskId": self.approval_task,
                     "workspace": self.config.security.workspace_root,
                     "isolation": plan.isolation, "target": plan.file, "reason": plan.reason, "livePermissionMode": live_permission_mode});
                 let request = serde_json::to_string(&request)?;
                 anyhow::ensure!(request.len() <= 16000, "Approval request too large; split the operation");
                 let approved = self.client_handler.handle_client_command("security-approve", &request, scene_id).await;
                 match approved {
-                    Ok(answer) if answer == "allow-once" => info!(tool = tool_name, allowed = true, outcome = "allowed", "tool approval resolved"),
-                    Ok(answer) if answer == "use-current-mode" && live_permission_mode => {
-                        anyhow::ensure!(
-                            self.client_handler.live_permission_mode().await == Some(crate::config::PermissionMode::FullAccess),
-                            "Full access could not be verified; operation was not executed"
-                        );
+                    Ok(answer) if answer == "allow-once" => {
+                        // The arguments are owned by this call, but a symlink may
+                        // point somewhere else by the time the user returns.
+                        let current = security::plan(&invocation_config, tool_name, &arguments)?;
+                        if current != plan {
+                            anyhow::ensure!(current.decision != security::Decision::Deny,
+                                "Operation scope changed while waiting for approval; operation was not executed");
+                            plan = current;
+                            continue;
+                        }
+                        info!(tool = tool_name, allowed = true, outcome = "allowed", "tool approval resolved");
+                        break;
                     }
                     Ok(answer) if answer == "deny" => {
                         info!(tool = tool_name, allowed = false, outcome = "denied", "tool approval resolved");

@@ -1359,7 +1359,7 @@ impl SubagentManager {
             resumed, session_file, workdir: workdir.clone(), budget: req.budget,
             model_selection: selection,
             delivery_note: if defer_callback {
-                "Acknowledge dispatch and end this turn now. Work will send the workflow outcome after review."
+                "Acknowledge dispatch and end this turn now. No direct completion callback will be sent for this run."
             } else if self.callback.config().is_some() {
                 "Acknowledge dispatch and end this turn now. Portal will send the outcome to your inbox for a separate SBS reply."
             } else {

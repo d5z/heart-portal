@@ -77,6 +77,10 @@ pub(super) fn capability_command(arguments: serde_json::Value, fixed_capability:
 pub trait ClientHandler: Send + Sync {
     fn is_desktop(&self) -> bool { false }
 
+    fn supervise_subagent(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(async { false })
+    }
+
     fn live_permission_mode(&self) -> Pin<Box<dyn Future<Output = Option<PermissionMode>> + Send + '_>> {
         Box::pin(async { None })
     }
@@ -118,8 +122,28 @@ struct SavedPolicy {
 #[serde(rename_all = "camelCase")]
 struct PolicySettings { endpoint: String, permission_mode: String }
 
+// A local executor override can only restrict the signed desktop grant.
+fn subagent_allows_full_access(file: &std::path::Path) -> bool {
+    let bytes = match std::fs::read(file) {
+        Ok(bytes) => bytes,
+        Err(error) => return error.kind() == std::io::ErrorKind::NotFound,
+    };
+    let Ok(settings) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return false };
+    if settings.is_array() { return true } // Legacy disabled executor IDs.
+    if !settings["disabled"].is_array() { return false }
+    let Some(permissions) = settings.get("permissions") else { return true };
+    permissions.is_object() && permissions.get("internal").is_none_or(|mode| mode == "full-access")
+}
+
 impl ClientHandler for DesktopClientHandler {
     fn is_desktop(&self) -> bool { true }
+
+    fn supervise_subagent(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        let file = self.file.with_file_name("work-agent-connections.json");
+        Box::pin(async move {
+            !tokio::task::spawn_blocking(move || subagent_allows_full_access(&file)).await.unwrap_or(false)
+        })
+    }
 
     fn live_permission_mode(&self) -> Pin<Box<dyn Future<Output = Option<PermissionMode>> + Send + '_>> {
         Box::pin(async move {
@@ -146,14 +170,6 @@ impl ClientHandler for DesktopClientHandler {
         scene_id: Option<&'a str>,
     ) -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
         Box::pin(async move {
-            // Queue before opening the transport, with a total approval budget
-            // below the cloud's 120s deadline, including parallel tool wait time.
-            static APPROVAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(70);
-            let _approval = if verb == "security-approve" {
-                Some(tokio::time::timeout_at(deadline, APPROVAL.lock()).await
-                    .context("Approval queue exceeded 70s; operation was not executed. Retry when ready to approve.")?)
-            } else { None };
             let bytes = tokio::fs::read(&self.file)
                 .await
                 .context("Desktop client unavailable")?;
@@ -166,14 +182,17 @@ impl ClientHandler for DesktopClientHandler {
             let token = registration["token"]
                 .as_str()
                 .context("Missing client token")?;
-            let response = reqwest::Client::builder()
+            // Approval lifetime belongs to the live invocation. Dropping it closes
+            // the socket and revokes the Desktop request, including on cancellation.
+            let client = reqwest::Client::builder()
                 .no_proxy().redirect(reqwest::redirect::Policy::none())
-                .timeout(match verb {
-                    // Desktop applies each Work command's own deadline, including file pickers and confirmations.
-                    "security-approve" | "work" => deadline.saturating_duration_since(tokio::time::Instant::now()),
-                    HOME_WEB_COMMAND => std::time::Duration::from_secs(40),
-                    _ => std::time::Duration::from_secs(10),
-                }).build()?
+                .connect_timeout(std::time::Duration::from_secs(5));
+            let client = match verb {
+                "security-approve" | "work" => client,
+                HOME_WEB_COMMAND => client.timeout(std::time::Duration::from_secs(40)),
+                _ => client.timeout(std::time::Duration::from_secs(10)),
+            };
+            let response = client.build()?
                 .post(format!("http://127.0.0.1:{port}/command"))
                 .bearer_auth(token)
                 .json(&serde_json::json!({"verb": verb, "args": args, "sceneId": scene_id, "endpoint": self.endpoint}))
@@ -332,7 +351,7 @@ mod tests {
             .contains("disabled"));
     }
     #[tokio::test]
-    async fn approval_queue_waits_before_starting_transport_and_does_not_block_reads() {
+    async fn parallel_approvals_reach_desktop_and_do_not_block_reads() {
         use axum::{routing::post, Json, Router};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -358,13 +377,11 @@ mod tests {
         assert_eq!(requests.recv().await.unwrap(), "security-approve");
         let second_handler = handler.clone();
         let second = tokio::spawn(async move { second_handler.handle_client_command("security-approve", "{}", None).await });
+        assert_eq!(requests.recv().await.unwrap(), "security-approve");
         handler.handle_client_command("context", "", None).await.unwrap();
         assert_eq!(requests.recv().await.unwrap(), "context");
-        assert!(tokio::time::timeout(std::time::Duration::from_millis(50), requests.recv()).await.is_err());
-        release.add_permits(1);
+        release.add_permits(2);
         assert_eq!(first.await.unwrap().unwrap(), "allow-once");
-        assert_eq!(requests.recv().await.unwrap(), "security-approve");
-        release.add_permits(1);
         assert_eq!(second.await.unwrap().unwrap(), "allow-once");
         tokio::fs::remove_file(file).await.unwrap();
         server.abort();

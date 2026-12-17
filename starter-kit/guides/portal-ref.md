@@ -50,7 +50,7 @@ environment values and credential file contents are omitted.
 
 ## Computer operation permissions
 
-Desktop offers Always allow and Ask every time (the default). Ask every time
+Desktop offers Full access and Ask every time (the default). Ask every time
 requires consent before each command, file modification/copy or external tool call. Consent applies only to that invocation;
 repeated operations ask again. There is no automatic reviewer or remembered
 per-operation grant. Approved default commands still use the offline sandbox.
@@ -207,7 +207,7 @@ An MCP failure, capacity error or service authorization error should be handled
 within that kit; use `portal_status` to inspect the host separately.
 
 The `portal_` namespace belongs to the host. Kits run as the same OS user and
-use the selected permission mode; Always allow grants host command access,
+use the selected permission mode; Full access grants host command access,
 while Ask every time requires consent and defaults to sandbox execution.
 Neither kit authorship nor the manifest defines a per-Being access boundary.
 See [kit reliability and trust](../../docs/kit-configuration.md#portal-reliability-and-trust-boundary).

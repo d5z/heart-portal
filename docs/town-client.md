@@ -14,12 +14,25 @@ an explicitly configured exec allowlist, and OS permissions still apply.
 
 Town-Client passes `--permission-mode` on every launch, overriding the config's
 mode with the user's saved `supervised` (Ask every time, the client default) or
-`full-access` (Always allow) policy. The client migrates old `auto-review` and
+`full-access` (Full access) policy. The client migrates old `auto-review` and
 read-only settings to `supervised`; the engine accepts `auto-review` only as a
 compatibility alias for `supervised`. Commands and file modifications each need
 consent in this mode, with no automatic reviewer or remembered per-operation grants. Client registration via `HEART_PORTAL_CLIENT_FILE` provides
 scene commands and tool approvals. Absence of a client handler does not bypass
 an explicitly selected restricted mode.
+
+The bundled runtime advertises `executorPermissions` through the local Work
+capability file. For desktop Pi tool calls, `permissions.internal` in
+`work-agent-connections.json` may restrict Full access to Ask every time.
+An absent override follows the desktop setting. A stored full-access value
+cannot grant access beyond the desktop policy. Existing requests stay pending.
+
+Each approval travels on its own cancellable local request. Desktop may park a
+dialog while the original invocation stays pending. A permission change cannot
+release an existing request. Only an explicit `allow-once` permits execution,
+and Portal checks the resolved file target again before applying consent.
+Closing the caller's transport or stopping the task cancels the request.
+Task budgets and deadlines set by external callers still apply.
 
 The local `subagent-setup` CLI is an explicit administrator operation and can
 save the model configuration without a running desktop approval service. It

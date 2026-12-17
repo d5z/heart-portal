@@ -276,7 +276,7 @@ pub(crate) fn authorize_write(config: &PortalConfig, path: &Path) -> Result<()> 
         // restoring a previously valid full-access decision.
         if let Some(registration) = std::env::var_os("HEART_PORTAL_CLIENT_FILE") {
             let profile = Path::new(&registration).parent().context("Missing Desktop profile directory")?;
-            for name in ["connection.json", "connection.json.tmp"] {
+            for name in ["connection.json", "connection.json.tmp", "work-agent-connections.json", "work-agent-connections.json.tmp"] {
                 let in_profile = path.ancestors().any(|part|
                     part.file_name().is_some_and(|leaf| leaf.to_string_lossy().eq_ignore_ascii_case(name))
                     && part.parent().is_some_and(|parent| same_file::is_same_file(parent, profile).unwrap_or(false)));

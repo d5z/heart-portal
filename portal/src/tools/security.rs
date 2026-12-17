@@ -8,6 +8,7 @@ use std::path::PathBuf;
 #[derive(Debug, PartialEq)]
 pub enum Decision { Allow, Ask, Deny }
 
+#[derive(PartialEq)]
 pub struct Plan {
     pub decision: Decision,
     pub file: Option<PathBuf>,

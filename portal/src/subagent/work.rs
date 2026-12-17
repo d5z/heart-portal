@@ -249,6 +249,8 @@ async fn attach_files(state: &WorkState, receipts: &[String], scene: &str, workd
 #[serde(deny_unknown_fields)]
 struct FollowUp {
     message: String,
+    #[serde(default)]
+    defer_callback: bool,
     #[serde(default, rename = "modelSelection")]
     model: RequestedModel,
     #[serde(default)]
@@ -403,7 +405,7 @@ async fn follow_up(State(state): State<WorkState>, Path(id): Path<String>, heade
     let images = image_bytes(body.attachments).map_err(|error| (StatusCode::BAD_REQUEST, Json(json!({"error":error.to_string()}))))?;
     let (message, staged) = FollowUp::with_file_paths(&state, &id, &body.file_receipts, body.message).await.map_err(failure)?;
     let result = state.host.call_with_submission("portal_subagent_control", json!({"action":"continue", "task_id":id, "message":message}), None,
-        WorkSubmission { images, model: body.model, ..Default::default() }).await.map_err(failure)?;
+        WorkSubmission { images, model: body.model, defer_callback: body.defer_callback }).await.map_err(failure)?;
     if result["isError"] == true { return Err((StatusCode::CONFLICT, Json(result))); }
     staged.keep();
     let receipt: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap_or("")).map_err(failure)?;
@@ -430,6 +432,8 @@ async fn steer(State(state): State<WorkState>, Path(id): Path<String>, headers: 
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct Retry {
+    #[serde(default)]
+    defer_callback: bool,
     #[serde(default, rename = "modelSelection")]
     model: RequestedModel,
 }
@@ -441,7 +445,7 @@ async fn retry(State(state): State<WorkState>, Path(id): Path<String>, headers: 
             .map_err(|_| (StatusCode::BAD_REQUEST, Json(json!({"error":"Invalid Work retry request"}))))?
     };
     let result = state.host.call_with_submission("portal_subagent_control", json!({"action":"retry", "task_id":id}), None,
-        WorkSubmission { model: retry.model, ..Default::default() }).await.map_err(failure)?;
+        WorkSubmission { model: retry.model, defer_callback: retry.defer_callback, ..Default::default() }).await.map_err(failure)?;
     if result["isError"] == true { return Err((StatusCode::CONFLICT, Json(result))); }
     let receipt: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap_or("")).map_err(failure)?;
     Ok(Json(receipt))
@@ -531,7 +535,7 @@ pub async fn start(host: ToolHost) -> Result<Option<tokio::task::JoinHandle<()>>
     let mut options = std::fs::OpenOptions::new();
     options.create(true).truncate(true).write(true);
     #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
-    options.open(&file)?.write_all(serde_json::to_string(&json!({"pid":std::process::id(), "nonce":nonce, "port":port, "token":token, "launchAdmission":admission, "images":true, "files":true, "steerAttachments":builtin, "modelSelection":builtin, "workflowCallbacks":true, "questionCallbacks":true}))?.as_bytes())?;
+    options.open(&file)?.write_all(serde_json::to_string(&json!({"pid":std::process::id(), "nonce":nonce, "port":port, "token":token, "launchAdmission":admission, "images":true, "files":true, "steerAttachments":builtin, "modelSelection":builtin, "executorPermissions":true, "workflowCallbacks":true, "questionCallbacks":true}))?.as_bytes())?;
     Ok(Some(tokio::spawn(async move { let _ = axum::serve(listener, router).await; })))
 }
 

@@ -86,7 +86,8 @@ impl ToolBridge {
         config.kits_enabled = false;
         config.tools.custom_tools_enabled = false;
         let runtime = crate::tools::status::RuntimeStatus::for_bridge(&config);
-        let host = ToolHost::new_with_runtime(&config, runtime).with_client_handler(handler.clone());
+        let mut host = ToolHost::new_with_runtime(&config, runtime).with_client_handler(handler.clone());
+        host.approval_task = Some(session_id.clone());
         let mut definitions: Vec<_> = host.list_tools().await.into_iter()
             .filter(|tool| ALLOWED.contains(&tool.name.as_str())
                 && security::decide(config.security.permission_mode, &tool.name) != Decision::Deny)

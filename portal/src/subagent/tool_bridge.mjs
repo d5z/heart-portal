@@ -18,7 +18,9 @@ export default function portalTools(pi, imageTools, acceptsImages) {
         const abort = () => finish(new Error('Tool call cancelled'));
         if (signal?.aborted) { abort(); return; }
         signal?.addEventListener('abort', abort, { once: true });
-        socket.setTimeout(430000, () => finish(new Error('Portal tool timed out')));
+        // Execution limits belong to Portal. A connected call can be waiting for human consent.
+        socket.setTimeout(5000, () => finish(new Error('Portal tool connection timed out')));
+        socket.once('connect', () => socket.setTimeout(0));
         socket.setEncoding('utf8');
         const toolArgs = tool.name === 'portal_exec' && args.max_output_bytes === undefined
           ? { ...args, max_output_bytes: 16000 } : args;

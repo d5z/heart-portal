@@ -28,7 +28,7 @@ impl ClientHandler for Approver {
 }
 
 #[tokio::test]
-async fn queued_call_requires_verified_full_access_before_skipping_the_prompt() {
+async fn changing_mode_never_releases_an_already_requested_approval() {
     struct Queued(std::sync::atomic::AtomicBool, bool);
     impl ClientHandler for Queued {
         fn live_permission_mode(&self) -> Pin<Box<dyn Future<Output = Option<PermissionMode>> + Send + '_>> {
@@ -48,8 +48,8 @@ async fn queued_call_requires_verified_full_access_before_skipping_the_prompt() 
         let (_root, config) = fixture(PermissionMode::Supervised);
         let host = ToolHost::new(&config).with_client_handler(Arc::new(Queued(false.into(), verified)));
         let write = host.call("portal_file_write", json!({"path":"report.txt","content":"ready"})).await;
-        assert_eq!(write.is_ok(), verified);
-        assert_eq!(config.security.workspace_root.join("report.txt").exists(), verified);
+        assert!(write.is_err());
+        assert!(!config.security.workspace_root.join("report.txt").exists());
     }
 }
 
@@ -221,4 +221,37 @@ fn shell_escalation_is_explicit_and_never_creates_persistent_host_sessions() {
     let mut no_reason = args; no_reason["justification"] = json!("");
     assert!(plan(&config, "portal_exec", &no_reason).is_err());
     assert!(plan(&config, "portal_exec", &json!({"command":"echo", "sandbox_permissions":"approve-me"})).is_err());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_changed_file_target_requires_another_decision_before_writing() {
+    struct Redirect(PathBuf, Mutex<Vec<String>>);
+    impl ClientHandler for Redirect {
+        fn handle_client_command<'a>(&'a self, verb: &'a str, args: &'a str, _: Option<&'a str>)
+            -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
+            Box::pin(async move {
+                assert_eq!(verb, "security-approve");
+                let mut targets = self.1.lock().unwrap();
+                let request: Value = serde_json::from_str(args)?;
+                targets.push(request["target"].as_str().unwrap().to_owned());
+                if targets.len() == 1 {
+                    std::fs::remove_file(self.0.join("current"))?;
+                    std::os::unix::fs::symlink(self.0.join("second"), self.0.join("current"))?;
+                    return Ok("allow-once".into());
+                }
+                Ok("deny".into())
+            })
+        }
+    }
+    let (_fixture, config) = fixture(PermissionMode::Supervised);
+    let root = config.security.workspace_root.canonicalize().unwrap();
+    for name in ["first", "second"] { std::fs::create_dir(root.join(name)).unwrap(); }
+    std::os::unix::fs::symlink(root.join("first"), root.join("current")).unwrap();
+    let client = Arc::new(Redirect(root.clone(), Mutex::new(vec![])));
+    let host = ToolHost::new(&config).with_client_handler(client.clone());
+    let result = host.call("portal_file_write", json!({"path":"current/report","content":"test"})).await;
+    assert!(result.unwrap_err().to_string().contains("denied by user"));
+    assert_eq!(*client.1.lock().unwrap(), ["first/report", "second/report"].map(|name| root.join(name).display().to_string()));
+    assert!(!root.join("first/report").exists() && !root.join("second/report").exists());
 }
