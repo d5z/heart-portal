@@ -352,7 +352,16 @@ where
                     code,
                     reason: reason.into(),
                 }))
-                .await
+                .await?;
+                // Dropping a Windows TCP socket with an unread pong can reset the
+                // connection before the peer receives our close. Finish the handshake
+                // within the same deadline as the write.
+                while let Some(Ok(message)) = ws.next().await {
+                    if message.is_close() {
+                        break;
+                    }
+                }
+                Ok(())
             }
             // Tungstenite already queued the reply. Never overwrite a peer close.
             None => ws.flush().await,
@@ -688,6 +697,25 @@ mod tests {
                 .await
                 .unwrap();
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_drains_a_pending_pong_until_the_peer_acknowledges_close() {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        let (client, server) = tokio::io::duplex(1024);
+        let mut ws = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let mut peer = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        peer.send(Message::Pong(Default::default())).await.unwrap();
+        let close = finish_socket(&mut ws, Some(CloseCode::Normal), "shutdown");
+        tokio::pin!(close);
+        tokio::select! {
+            biased;
+            result = &mut close => panic!("finished before peer acknowledgement: {result}"),
+            message = peer.next() => assert!(message.unwrap().unwrap().is_close()),
+        }
+        peer.flush().await.unwrap();
+        assert_eq!(close.await, "flushed");
     }
 
     #[tokio::test(start_paused = true)]

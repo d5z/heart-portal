@@ -526,6 +526,11 @@ pub(super) fn destination(config: &PortalConfig, source: &Path, args: &Value, co
     // Copy always stages inside the workspace. A move binds both paths to the approval.
     if copy {
         target_config.security.permission_mode = crate::config::PermissionMode::Supervised;
+        if config.security.approved_file.is_some() {
+            // ToolHost passes the canonical destination back after approval. On Windows
+            // it has a verbatim prefix, unlike the workspace used for user input.
+            target_config.security.workspace_root = canonical_workspace_root(config)?;
+        }
     } else {
         let resolved = approval_target(config, &destination, true)?;
         if config.security.approved_file.is_some() {
@@ -537,6 +542,9 @@ pub(super) fn destination(config: &PortalConfig, source: &Path, args: &Value, co
         target_config.security.approved_file = Some(resolved);
     }
     let target = resolve_write_path(&target_config, &destination)?;
+    if copy && config.security.approved_file.is_some() {
+        anyhow::ensure!(target == Path::new(&destination), "Copy destination changed after approval");
+    }
     authorize_write(&target_config, &target)?;
     Ok(target)
 }
