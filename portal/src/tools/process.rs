@@ -25,7 +25,7 @@ fn session_row(s: SessionInfo) -> Value {
     })
 }
 
-pub async fn handle(process_manager: &Arc<ProcessManager>, arguments: Value) -> Result<Value> {
+pub async fn handle(process_manager: &Arc<ProcessManager>, scene: Option<&str>, arguments: Value) -> Result<Value> {
     let action = arguments
         .get("action")
         .and_then(|v| v.as_str())
@@ -33,7 +33,7 @@ pub async fn handle(process_manager: &Arc<ProcessManager>, arguments: Value) -> 
 
     match action {
         "list" => {
-            let sessions = process_manager.list().await;
+            let sessions = process_manager.list(scene).await;
             let rows: Vec<Value> = sessions.into_iter().map(session_row).collect();
             Ok(serde_json::json!({
                 "content": [{

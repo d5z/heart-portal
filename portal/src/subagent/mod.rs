@@ -3157,8 +3157,8 @@ impl SubagentManager {
         anyhow::ensure!(resolved.is_dir(), "workdir {} is not a directory", resolved.display());
         if !resolved.starts_with(&root) {
             let handler = self.approval_handler.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let args = format!("directory {}", serde_json::to_string(&resolved)?);
-            let response = handler.handle_client_command("work", &args, None).await
+            let args = serde_json::to_string(&resolved)?;
+            let response = handler.handle_client_command("workdir-check", &args, None).await
                 .with_context(|| format!("workdir {} is outside the workspace root; add its project directory in Work first", resolved.display()))?;
             let decision: serde_json::Value = serde_json::from_str(&response)?;
             anyhow::ensure!(decision["allowed"] == true, "workdir {} is outside the workspace root and registered Work projects", resolved.display());
@@ -5449,8 +5449,8 @@ JSON
         impl crate::tools::client::ClientHandler for ProjectClient {
             fn handle_client_command<'a>(&'a self, verb: &'a str, args: &'a str, _: Option<&'a str>) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + 'a>> {
                 Box::pin(async move {
-                    assert_eq!(verb, "work");
-                    let directory: PathBuf = serde_json::from_str(args.strip_prefix("directory ").unwrap())?;
+                    assert_eq!(verb, "workdir-check");
+                    let directory: PathBuf = serde_json::from_str(args)?;
                     Ok(json!({"allowed": directory.starts_with(&self.0)}).to_string())
                 })
             }

@@ -12,6 +12,7 @@ pub enum Decision { Allow, Ask, Deny }
 pub struct Plan {
     pub decision: Decision,
     pub file: Option<PathBuf>,
+    pub destination: Option<PathBuf>,
     pub host_command: bool,
     pub isolation: &'static str,
     pub reason: &'static str,
@@ -21,34 +22,41 @@ pub struct Plan {
 /// never become capabilities; only ToolHost may apply a successfully reviewed plan.
 pub fn plan(config: &PortalConfig, name: &str, args: &Value) -> Result<Plan> {
     let mode = config.security.permission_mode;
-    let mut plan = Plan { decision: decide(mode, name), file: None, host_command: false,
+    let mut plan = Plan { decision: decide(mode, name), file: None, destination: None, host_command: false,
         isolation: "host-tool", reason: "External tool or host operation" };
     if mode == PermissionMode::FullAccess { return Ok(plan); }
-    if matches!(name, "portal_file_read" | "portal_file_write" | "portal_file_edit" | "portal_file_list" | "portal_search" | "portal_file_copy") {
+    if matches!(name, "portal_file_read" | "portal_file_write" | "portal_file_edit" | "portal_file_list" | "portal_search" | "portal_file_copy" | "portal_file_manage") {
         if name == "portal_file_copy" && mode == PermissionMode::ReadOnly { return Ok(plan); }
-        let write = matches!(name, "portal_file_write" | "portal_file_edit");
+        let write = matches!(name, "portal_file_write" | "portal_file_edit" | "portal_file_manage");
         if write && mode == PermissionMode::ReadOnly { return Ok(plan); }
         let path = args.get("path").and_then(Value::as_str)
             .or_else(|| matches!(name, "portal_file_list" | "portal_search").then_some("."))
             .context("Missing file path")?;
         #[cfg(windows)]
-        if let Some(std::path::Component::Prefix(prefix)) = std::path::Path::new(path).components().next() {
+        for candidate in std::iter::once(path).chain(args.get("destination").and_then(Value::as_str)) {
+            let Some(std::path::Component::Prefix(prefix)) = std::path::Path::new(candidate).components().next() else { continue };
             use std::path::Prefix;
             anyhow::ensure!(!matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..) | Prefix::DeviceNS(..)),
                 "Network/device paths require full access; they cannot be inspected before approval");
         }
-        let target = super::file::approval_target(config, path, name == "portal_file_write")?;
-        if mode == PermissionMode::ReadOnly && !target.starts_with(super::file::canonical_workspace_root(config)?) {
+        let create = name == "portal_file_write" || (name == "portal_file_manage" && args["action"] == "mkdir");
+        let target = super::file::approval_target(config, path, create)?;
+        if name == "portal_file_copy" || (name == "portal_file_manage" && args["action"] == "move") {
+            plan.destination = Some(super::file::destination(config, &target, args, name == "portal_file_copy")?);
+        }
+        let outside = !target.starts_with(super::file::canonical_workspace_root(config)?);
+        if mode == PermissionMode::ReadOnly && outside {
             plan.decision = Decision::Deny;
             return Ok(plan);
         }
-        let needs_approval = write || name == "portal_file_copy" || super::file::sensitive_read(config, &target)?;
+        let needs_approval = outside || write || name == "portal_file_copy" || super::file::sensitive_read(config, &target)?;
         plan.decision = if needs_approval {
             if mode == PermissionMode::ReadOnly { Decision::Deny } else { Decision::Ask }
         } else { Decision::Allow };
         plan.isolation = "file-scope";
         plan.reason = if write { "Modify this file; every modification requires consent" }
             else if name == "portal_file_copy" { "Copy this input file into the workspace" }
+            else if outside { "Read local data outside the workspace" }
             else { "Read sensitive local data" };
         plan.file = Some(target);
     } else if name == "portal_exec" && mode != PermissionMode::ReadOnly {
@@ -121,9 +129,18 @@ mod tests {
 
     struct Approver { requests: Mutex<Vec<String>>, allow: bool }
     impl ClientHandler for Approver {
+        fn is_desktop(&self) -> bool { true }
         fn handle_client_command<'a>(&'a self, verb: &'a str, args: &'a str, scene: Option<&'a str>)
             -> Pin<Box<dyn Future<Output = anyhow::Result<String>> + Send + 'a>> {
             Box::pin(async move {
+                if verb == "capability" {
+                    let call:serde_json::Value=serde_json::from_str(args)?;
+                    assert_eq!(call["supervised"],true);
+                    assert_eq!(call["capability"],"plugins");
+                    assert_eq!(scene, Some("test-scene"));
+                    self.requests.lock().unwrap().push(args.to_owned());
+                    anyhow::bail!("approval_denied");
+                }
                 assert_eq!(verb, "security-approve");
                 assert_eq!(scene, Some("test-scene"));
                 self.requests.lock().unwrap().push(args.to_owned());
@@ -177,7 +194,7 @@ mod tests {
         let client: serde_json::Value = serde_json::from_str(&requests[2]).unwrap();
         assert_eq!(requests.len(), 3);
         assert_eq!(shell["isolation"], "host-tool");
-        assert_eq!(client["isolation"], "host-tool");
+        assert_eq!(client["command"], "list");
     }
 
     #[tokio::test]

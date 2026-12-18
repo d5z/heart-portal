@@ -13,6 +13,31 @@ current credential, credential assignments and URLs are removed; raw handshake
 and response objects are never logged. Missing reasons appear as
 `reason_not_provided` and require relay-side logs to explain the rejection.
 
+## Relay disconnects
+
+After the WebSocket upgrade, look for `relay disconnected` under the session
+PID and attempt number. For a local disconnect, `reason` matches the Close
+frame text. Portal sends only fixed labels, with diagnostic details kept local.
+
+| Reason | Meaning |
+| --- | --- |
+| `shutdown` | Graceful stop or controlled restart (1000). |
+| `heartbeat_timeout` | No incoming frame for more than 90 seconds, checked every 15 seconds. |
+| `recv_bridge_closed` | Portal could no longer write incoming messages to MCP. |
+| `send_bridge_closed` | The outgoing MCP stream or handler ended. |
+| `error:handshake_send_timeout` | Sending the initial JSON took over 10 seconds. |
+| `error:handshake_response_timeout` | No response arrived within 10 seconds after sending the JSON. |
+| `error:handshake_rejected` | The relay explicitly rejected the handshake. |
+| Other `error:<type>` | The named operation failed, for example `error:ws_receive` or `error:heartbeat_write_timeout`. |
+| `peer_close` | The relay initiated closure. Portal flushes the protocol reply and logs only the peer code. This label is local. |
+
+Portal uses private code 4000 for local failures. The close attempt has a
+one-second limit. `close_status=flushed` indicates a local flush, without
+confirmation of receipt. A broken transport may yield `failed` or `timeout`.
+An aborted process or a failed WebSocket upgrade cannot send a Close frame.
+
+## Log volume and rotation
+
 Kit scans still run every five seconds. Unchanged validation/conflict warnings
 are suppressed across successful scans. A changed or recurring problem is
 reported again, and resolved problems generate an INFO event. Repeated failures

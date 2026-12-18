@@ -666,30 +666,20 @@ async fn main() -> Result<()> {
         publish_supervisor_ready()?;
         #[cfg(any(windows, target_os = "macos"))]
         drop(startup_guard);
-        let tool_shutdown = tool_host.clone();
-        let restart_waiter = tool_host.clone();
-        tokio::select! {
-            _ = async {
-                let _ = tokio::signal::ctrl_c().await;
-            } => {
-                info!("Portal shutting down (Ctrl+C)");
-                #[cfg(target_os = "macos")]
-                macos_supervisor::stop_on_interrupt();
-                warmup.shutdown().await;
-                tool_shutdown.kill_all_managed_processes().await;
+        let shutdown = async {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    info!("Portal shutting down (Ctrl+C)");
+                    #[cfg(target_os = "macos")]
+                    macos_supervisor::stop_on_interrupt();
+                }
+                _ = wait_sigterm() => info!("Portal shutting down (termination signal)"),
+                _ = tool_host.wait_for_restart() => info!("Portal restarting after a controlled tool request"),
             }
-            _ = wait_sigterm() => {
-                info!("Portal shutting down (termination signal)");
-                warmup.shutdown().await;
-                tool_shutdown.kill_all_managed_processes().await;
-            }
-            _ = restart_waiter.wait_for_restart() => {
-                info!("Portal restarting after a controlled tool request");
-                warmup.shutdown().await;
-                tool_shutdown.kill_all_managed_processes().await;
-            }
-            _ = relay_client::connect_and_serve(loom, &tool_host, &relay_portal_name) => {}
-        }
+        };
+        relay_client::connect_and_serve(loom, &tool_host, &relay_portal_name, shutdown).await;
+        warmup.shutdown().await;
+        tool_host.kill_all_managed_processes().await;
         return Ok(());
     }
 
@@ -1342,12 +1332,14 @@ async fn handle_request(
                         tool_name, elapsed
                     );
                     let message = format!("Tool error: {e:#}");
+                    let detail = tool_error_detail(tool_name, &e.to_string());
                     JsonRpcResponse {
                         jsonrpc: "2.0".to_string(),
                         id,
                         result: Some(serde_json::json!({
                             "content": [{"type": "text", "text": message}],
                             "isError": true,
+                            "error":detail,
                             "next_action": "查看错误详情并修正原因后再试；不要原样反复调用。审批未完成时，操作尚未执行。"
                         })),
                         error: None,
@@ -1374,6 +1366,33 @@ async fn handle_request(
             }),
         },
     }
+}
+
+// Keep the original MCP text for older callers. Machine consumers do not need to parse it.
+fn tool_error_detail(tool: &str, message: &str) -> serde_json::Value {
+    if matches!(tool, "portal_work" | "portal_client") {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(message) {
+            if value["error"].is_string() {
+                return value;
+            }
+        }
+    }
+    let code = if message.starts_with("file_conflict:") {
+        "file_conflict"
+    } else if message.starts_with("request_conflict:") {
+        "request_conflict"
+    } else if message.contains("denied by user") {
+        "approval_denied"
+    } else if message.contains("denied by permission mode") || message.contains("disabled") {
+        "permission_denied"
+    } else if message.contains("approval did not complete") {
+        "approval_unavailable"
+    } else if message.starts_with("Missing ") || message.starts_with("Invalid ") {
+        "invalid_parameter"
+    } else {
+        "tool_failed"
+    };
+    serde_json::json!({"error":code,"message":message,"retryable":false})
 }
 
 /// Send a JSON-RPC response (newline-delimited)

@@ -4,6 +4,8 @@
 |------|------------|---------|---------|
 | `portal_status` | (none) | Running version/build ID, effective configuration, live connection state and loaded kit summary; no credential values | `{}` |
 | `portal_exec` | `command`, optional `shell`, `workdir`, `timeout_secs`, `background`, `output_encoding` | Shell output or background session info | `{"command": "uname -a"}` |
+| `portal_work` | Desktop only, optional `operation`, `input` | Catalog, operation help or result | `{"operation":"task.create.help"}` |
+| `portal_file_manage` | `action`, `path`, optional `destination`, `request_id` | Move, mkdir, Desktop trash or status | `{"action":"move","path":"out.txt","destination":"report.txt"}` |
 | `portal_file_copy` | `path`, optional `destination` | Stage a local input into the workspace, with path and SHA-256 | `{"path":"/source/report.pdf","destination":"inputs/report.pdf"}` |
 | `portal_process` | `action` (`list` \| `poll` \| `log` \| `write` \| `kill`), optional `session_id`, `timeout_ms`, `offset`, `limit`, `data` | Session/output bytes | `{"action": "list"}` |
 | `portal_file_read` | `path` | File text | `{"path": "notes.txt"}` |
@@ -62,6 +64,23 @@ Desktop bundles pinned Python and Node interpreters beside Portal. Invoke
 HOME, temporary and cache directories automatically. No environment tool,
 interpreter search or generated launcher is needed. The initial bundle contains
 only the interpreters, without document or plotting packages.
+
+For existing text use `portal_file_read` with `include_metadata:true`, then pass
+the whole-file `sha256` as `expected_sha256` to write or edit. For a new file use
+`create_only:true`. On `file_conflict`, reread before applying the intended change.
+Supervised access asks before reading, listing or searching outside the workspace.
+A path in a message confers no access.
+
+For a file write, edit, copy or management action, choose a fresh `request_id`
+(1–80 ASCII letters, digits, underscores or hyphens). Check uncertain results with
+`portal_file_manage {"action":"status","request_id":"save-1"}`. The current host
+retains up to 1024 recent receipts scoped to the originating conversation and task.
+Wait on pending. After restart, eviction or an unknown outcome verify the file on
+disk before issuing another operation. Never automatically replay a shell command.
+The optional `operations` array supports 1–16 move, mkdir or trash steps, each
+separately authorized. Use one request ID on the batch. Failure stops further steps
+and preserves completed changes. Move requires a new destination with an existing
+parent. Trash requires a supporting Desktop and never falls back to unlink.
 
 Stage local files with `portal_file_copy` instead of shell escalation or binary
 round-trips through the model. Copies require consent in Ask every time mode; destinations

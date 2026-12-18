@@ -5,10 +5,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{path::PathBuf, sync::Arc};
 use tokio::{io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader}, net::TcpListener, task::{JoinHandle, JoinSet}};
-use crate::{config::PortalConfig, tools::{ToolHost, client::{parse_command, ClientHandler, HOME_WEB_COMMAND}, security::{self, Decision}}};
+use crate::{config::PortalConfig, tools::{ToolHost, client::{ClientHandler, HOME_WEB_COMMAND}, security::{self, Decision}}};
 use subtle::ConstantTimeEq;
 
-const ALLOWED: &[&str] = &["portal_exec", "portal_process", "portal_file_read", "portal_file_copy", "portal_file_write", "portal_file_edit", "portal_file_list", "portal_search", "portal_web_fetch", "portal_screenshot"];
+const ALLOWED: &[&str] = &["portal_exec", "portal_process", "portal_file_read", "portal_file_copy", "portal_file_manage", "portal_file_write", "portal_file_edit", "portal_file_list", "portal_search", "portal_web_fetch", "portal_screenshot"];
 
 const MAX_CONCURRENT_TOOL_CALLS: usize = 32;
 // A single desktop Portal serves one Being. Home admission is shared by its tasks.
@@ -43,6 +43,7 @@ fn tool_prompt_metadata(name: &str) -> (Option<String>, Vec<String>) {
         ),
         "portal_file_write" => ("Create or atomically overwrite files (creates parent dirs and returns preview_link)",
             &["Compose the deliverable directly in the content argument of portal_file_write with its path. Start with a complete concise version. Preserve the requested filename. Treat surrounding quotation marks or Chinese title brackets as punctuation unless explicitly requested as literal characters. After saving the deliverable, finish with its path once the requested checks are complete."]),
+        "portal_file_manage" => ("Move or rename a file, create a directory or send a file to system trash", &[]),
         "portal_file_copy" => ("Stage a local binary or large input file into the workspace without reading it into context", &[]),
         "portal_exec" => (
             "Execute shell commands (bundled Python 3 and Node.js are on PATH; supports background=true)",
@@ -188,10 +189,6 @@ impl ToolBridge {
                                         let response = handler.handle_client_command(HOME_WEB_COMMAND, &request.to_string(), scene.as_deref()).await?;
                                         Ok(serde_json::from_str(&response)?)
                                     } else {
-                                        if name == "portal_exec" {
-                                            let command = value["arguments"]["command"].as_str().unwrap_or_default();
-                                            anyhow::ensure!(parse_command(command).is_none(), "Desktop commands are unavailable to subagents");
-                                        }
                                         host.call_with_scene(name, value["arguments"].clone(), scene.as_deref()).await
                                     }
                                 } => result,

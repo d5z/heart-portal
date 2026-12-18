@@ -27,11 +27,13 @@ Portal connects **outbound** to Hearth's relay endpoint — no port forwarding n
 | `portal_status` | none | Read running version/build ID, capabilities, effective config and warnings, connection and kit process/call status; no credential values. |
 | `portal_exec` | `command`, `workdir`, `timeout_secs`, `background` | Execute shell commands with allowlist-based security. |
 | `portal_process` | `action`, `session_id`, `data` | Manage background command sessions. |
-| `portal_file_read` | `path`, `offset`, `limit` | Read files from the workspace. |
-| `portal_file_write` | `path`, `content` | Write files inside the workspace. |
+| `portal_work` | `operation`, `input` | Desktop Work. Call with `{}` for the catalog. |
+| `portal_file_read` | `path`, `offset`, `limit`, `include_metadata` | Read files and get the whole-file SHA-256 for edits. |
+| `portal_file_manage` | `action`, `path`, `destination`, `request_id` | Move or rename a file, make a directory, use Desktop trash or check a receipt. |
+| `portal_file_write` | `path`, `content`, `create_only`, `expected_sha256` | Create or update a file with version checks. |
 | `portal_file_list` | `path` | List directory contents. |
 | `portal_web_fetch` | `url` | Fetch content from a URL. |
-| `portal_search` | `query` | Search text across the workspace. |
+| `portal_search` | `pattern`, `path` | Search text under an authorized path. |
 | `portal_screenshot` | `path`, `region`, `display` | Capture a screenshot to a workspace file. |
 | `portal_tools_reload` | none | Reload custom tools without restarting Portal. |
 | `portal_kits_status` | none | Inspect kit configuration requirements and status without returning credential values. |

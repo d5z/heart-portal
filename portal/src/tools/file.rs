@@ -47,13 +47,13 @@ fn check_revision(arguments: &Value, bytes: &[u8]) -> Result<()> {
     if let Some(expected) = arguments.get("expected_sha256") {
         anyhow::ensure!(
             expected.as_str() == Some(checksum(bytes).as_str()),
-            "File changed since it was read. Read it again and reapply only the intended edits."
+            "file_conflict: File changed since it was read. Read it again and reapply only the intended edits."
         );
     }
     Ok(())
 }
 
-async fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+async fn atomic_write(path: &Path, bytes: &[u8], create_only: bool) -> std::io::Result<()> {
     use tokio::io::AsyncWriteExt;
     struct Temporary(PathBuf);
     impl Drop for Temporary {
@@ -74,7 +74,12 @@ async fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     file.write_all(bytes).await?;
     file.flush().await?;
     drop(file);
-    tokio::fs::rename(&temp.0, path).await?;
+    if create_only {
+        // Link an already flushed file without ever replacing an existing entry.
+        tokio::fs::hard_link(&temp.0, path).await?;
+    } else {
+        tokio::fs::rename(&temp.0, path).await?;
+    }
     Ok(())
 }
 
@@ -507,18 +512,42 @@ pub async fn read(config: &PortalConfig, arguments: Value) -> Result<Value> {
     }))
 }
 
+pub(super) fn destination(config: &PortalConfig, source: &Path, args: &Value, copy: bool) -> Result<PathBuf> {
+    let destination = match args.get("destination") {
+        Some(Value::String(path)) if !path.trim().is_empty() => path.clone(),
+        None if copy => format!(
+            "inputs/{}",
+            source.file_name().unwrap_or_default().to_string_lossy()
+        ),
+        _ => anyhow::bail!("Missing destination"),
+    };
+    let mut target_config = config.clone();
+    target_config.security.approved_file = None;
+    // Copy always stages inside the workspace. A move binds both paths to the approval.
+    if copy {
+        target_config.security.permission_mode = crate::config::PermissionMode::Supervised;
+    } else {
+        let resolved = approval_target(config, &destination, true)?;
+        if config.security.approved_file.is_some() {
+            anyhow::ensure!(
+                resolved == Path::new(&destination),
+                "Move destination changed after approval"
+            );
+        }
+        target_config.security.approved_file = Some(resolved);
+    }
+    let target = resolve_write_path(&target_config, &destination)?;
+    authorize_write(&target_config, &target)?;
+    Ok(target)
+}
+
 pub async fn copy(config: &PortalConfig, arguments: Value) -> Result<Value> {
     use tokio::io::AsyncWriteExt;
     let source = arguments.get("path").and_then(Value::as_str).ok_or_else(|| anyhow::anyhow!("Missing source path"))?;
     let source = resolve_existing_path(config, source)?;
-    let destination = arguments.get("destination").and_then(Value::as_str).map(str::to_owned)
-        .unwrap_or_else(|| format!("inputs/{}", source.file_name().unwrap_or_default().to_string_lossy()));
-    // The source capability must never authorize the copy destination.
-    let mut target_config = config.clone();
-    target_config.security.approved_file = None;
-    target_config.security.permission_mode = crate::config::PermissionMode::Supervised;
-    let target = resolve_write_path(&target_config, &destination)?;
-    authorize_write(&target_config, &target)?;
+    let target = destination(config, &source, &arguments, true)?;
+    let lock = mutation_lock(&target);
+    let _guard = lock.lock().await;
     let bytes = bounded_bytes(config, &source, 128 * 1024 * 1024).await?;
     tokio::fs::create_dir_all(target.parent().unwrap()).await?;
     let mut file = tokio::fs::OpenOptions::new().write(true).create_new(true).open(&target).await?;
@@ -603,17 +632,25 @@ pub async fn write(config: &PortalConfig, arguments: Value) -> Result<Value> {
     }
 
     let write_error = |error: std::io::Error| {
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            return anyhow::anyhow!("file_conflict: destination already exists");
+        }
         #[cfg(windows)]
         let hint = if append { "" } else { overwrite_hint(&error) };
         #[cfg(not(windows))]
         let hint = "";
         anyhow::anyhow!("Failed to write {}: {error}{hint}", path.display())
     };
+    let create_only = arguments.get("create_only").and_then(super::value_as_bool) == Some(true);
+    let mut append_hash = (append && create_only).then(||checksum(&bytes));
     if arguments.get("expected_sha256").is_some() {
         let current = bounded_bytes(config, &path, config.security.max_file_size)
             .await
             .map_err(write_error)?;
         check_revision(&arguments, &current)?;
+        if append {
+            append_hash = Some(format!("{:x}", Sha256::new().chain_update(&current).chain_update(&bytes).finalize()));
+        }
     }
     let mode_label = if append { "append" } else { "write" };
     debug!(
@@ -633,10 +670,11 @@ pub async fn write(config: &PortalConfig, arguments: Value) -> Result<Value> {
         use tokio::io::AsyncWriteExt;
         let mut file = tokio::fs::OpenOptions::new()
             .create(true)
+            .create_new(create_only)
             .append(true)
             .open(&path)
             .await
-            .map_err(|e| anyhow::anyhow!("Failed to open {} for append: {}", path.display(), e))?;
+            .map_err(write_error)?;
         authorize_append(config, &file).await?;
         file.write_all(&bytes)
             .await
@@ -647,13 +685,13 @@ pub async fn write(config: &PortalConfig, arguments: Value) -> Result<Value> {
             .await
             .map_err(|e| anyhow::anyhow!("Failed to flush {}: {}", path.display(), e))?;
     } else {
-        atomic_write(&path, &bytes).await.map_err(write_error)?;
+        atomic_write(&path, &bytes, create_only).await.map_err(write_error)?;
     }
 
     let verb = if append { "Appended" } else { "Written" };
     if append {
         return Ok(
-            serde_json::json!({"content":[{"type":"text","text":format!("{} {} bytes to {}",verb,bytes.len(),path.display())}],"path":path,"bytes_written":bytes.len()}),
+            serde_json::json!({"content":[{"type":"text","text":format!("{} {} bytes to {}",verb,bytes.len(),path.display())}],"path":path,"bytes_written":bytes.len(),"sha256":append_hash}),
         );
     }
     Ok(write_result(
@@ -725,13 +763,43 @@ pub async fn edit(config: &PortalConfig, arguments: Value) -> Result<Value> {
     let _guard = lock.lock().await;
     let bytes = bounded_bytes(config, &path, config.security.max_file_size).await?;
     check_revision(&arguments, &bytes)?;
+    let (content, changed_line, replaced, edit_count) = apply_edits(config, &arguments, bytes)?;
+    atomic_write(&path, content.as_bytes(), false).await?;
+    let start = changed_line.saturating_sub(4);
+    let mut context = String::new();
+    for (index, line) in content.lines().enumerate().skip(start).take(8) {
+        let line = format!("{:4}| {}\n", index + 1, line);
+        context.push_str(super::text::byte_prefix(
+            &line,
+            8000usize.saturating_sub(context.len()),
+        ));
+        if context.len() >= 7996 {
+            break;
+        }
+    }
+    Ok(write_result(
+        &path,
+        content.as_bytes(),
+        format!(
+            "Applied {} edit(s), replaced {} occurrence(s) in {} ({} bytes)\n{}",
+            edit_count,
+            replaced,
+            path.display(),
+            content.len(),
+            context
+        ),
+    ))
+}
+
+
+fn apply_edits(config: &PortalConfig, arguments: &Value, bytes: Vec<u8>) -> Result<(String, usize, usize, usize)> {
     let mut content = String::from_utf8(bytes)?;
     let edits = match arguments.get("edits") {
         Some(Value::Array(edits)) if !edits.is_empty() && edits.len() <= 64 => {
             edits.iter().collect::<Vec<_>>()
         }
         Some(_) => anyhow::bail!("edits must contain between 1 and 64 exact-text replacements"),
-        None => vec![&arguments],
+        None => vec![arguments],
     };
     let mut replaced = 0usize;
     let mut changed_line = 1usize;
@@ -803,31 +871,204 @@ pub async fn edit(config: &PortalConfig, arguments: Value) -> Result<Value> {
         content = content.replacen(&old, &new, n);
         replaced += n;
     }
-    atomic_write(&path, content.as_bytes()).await?;
-    let start = changed_line.saturating_sub(4);
-    let mut context = String::new();
-    for (index, line) in content.lines().enumerate().skip(start).take(8) {
-        let line = format!("{:4}| {}\n", index + 1, line);
-        context.push_str(super::text::byte_prefix(
-            &line,
-            8000usize.saturating_sub(context.len()),
-        ));
-        if context.len() >= 7996 {
-            break;
+    Ok((content, changed_line, replaced, edits.len()))
+}
+
+// Keep the reviewed version local to this invocation. The preview never goes to the model.
+pub(super) async fn review(
+    config: &PortalConfig,
+    path: &Path,
+    name: &str,
+    args: &Value,
+) -> Result<(Value, Value)> {
+    let mut guarded = args.clone();
+    let previous = match bounded_bytes(config, path, config.security.max_file_size).await {
+        Ok(bytes) => {
+            if args.get("expected_sha256").is_none() {
+                guarded["expected_sha256"] = checksum(&bytes).into();
+            } else {
+                check_revision(args, &bytes)?;
+            }
+            bytes
         }
+        Err(error) if name == "portal_file_write" && error.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::ensure!(
+                args.get("expected_sha256").is_none(),
+                "file_conflict: file no longer exists"
+            );
+            guarded["create_only"] = true.into();
+            Vec::new()
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let mut preview = guarded.clone();
+    if name == "portal_file_manage" {
+        return Ok((guarded, preview));
     }
-    Ok(write_result(
-        &path,
-        content.as_bytes(),
-        format!(
-            "Applied {} edit(s), replaced {} occurrence(s) in {} ({} bytes)\n{}",
-            edits.len(),
-            replaced,
-            path.display(),
-            content.len(),
-            context
-        ),
-    ))
+    let replacement = if name == "portal_file_edit" {
+        // Invalid matches must never reveal file contents before consent.
+        apply_edits(config, args, previous.clone())
+            .ok()
+            .map(|edit| edit.0)
+    } else if args["encoding"] != BASE64 {
+        args["content"].as_str().map(|text| {
+            if args.get("unescape").and_then(super::value_as_bool) == Some(true) {
+                unescape_backslash_sequences(text)
+            } else {
+                text.to_owned()
+            }
+        })
+    } else {
+        None
+    };
+    if let (Ok(old), Some(new)) = (std::str::from_utf8(&previous), replacement) {
+        let append =
+            name == "portal_file_write" && args.get("append").and_then(super::value_as_bool) == Some(true);
+        let old = if append { "" } else { old };
+        let offset = old
+            .split_inclusive('\n')
+            .zip(new.split_inclusive('\n'))
+            .take_while(|(a, b)| a == b)
+            .count();
+        let excerpt = |text: &str| {
+            let start = text
+                .split_inclusive('\n')
+                .take(offset)
+                .map(str::len)
+                .sum::<usize>();
+            let rest = &text[start..];
+            let head = super::text::byte_prefix(rest, 2000);
+            if head.len() == rest.len() {
+                head.to_owned()
+            } else {
+                format!("{head}… [truncated]")
+            }
+        };
+        preview["diff"] = serde_json::json!({"line":offset+1, "before":excerpt(old),"after":excerpt(&new)});
+    }
+    if serde_json::to_vec(&preview)?.len() > 14000 {
+        // Preserve the digest of the entire immutable call, including edits outside the excerpt.
+        preview = serde_json::json!({"path":path,"diff":preview["diff"],"truncated":true,
+            "append":args["append"],"encoding":args["encoding"],"create_only":guarded["create_only"],
+            "expected_sha256":guarded["expected_sha256"], "arguments_sha256":checksum(&serde_json::to_vec(&guarded)?)});
+    }
+    Ok((guarded, preview))
+}
+
+#[cfg(unix)]
+fn move_exclusive(source: &Path, target: &Path) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let from = std::ffi::CString::new(source.as_os_str().as_bytes())?;
+    let to = std::ffi::CString::new(target.as_os_str().as_bytes())?;
+    #[cfg(target_os = "macos")]
+    let result = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+    #[cfg(target_os = "linux")]
+    let result = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    anyhow::bail!("Exclusive rename is unsupported");
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if result != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+#[cfg(windows)]
+fn move_exclusive(source: &Path, target: &Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide = |path: &Path| path.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+    let (from, to) = (wide(source), wide(target));
+    if unsafe { windows_sys::Win32::Storage::FileSystem::MoveFileW(from.as_ptr(), to.as_ptr()) } == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+pub(super) fn validate_action(args: &Value) -> Result<()> {
+    let action = args["action"].as_str().context("Missing action")?;
+    anyhow::ensure!(
+        args.as_object().unwrap().keys().all(|k| matches!(
+            k.as_str(),
+            "action" | "path" | "request_id" | "destination" | "expected_sha256"
+        )),
+        "Unknown file management argument"
+    );
+    anyhow::ensure!(
+        matches!(action, "move" | "mkdir" | "trash"),
+        "Expected move, mkdir, trash or status with request_id"
+    );
+    anyhow::ensure!(
+        args["path"].as_str().is_some_and(|p| !p.trim().is_empty()),
+        "Missing path"
+    );
+    anyhow::ensure!(
+        (action == "move") == args.get("destination").is_some(),
+        "Only move requires destination"
+    );
+    if action == "move" {
+        anyhow::ensure!(
+            args["destination"].as_str().is_some_and(|p| !p.trim().is_empty()),
+            "Invalid destination"
+        );
+    }
+    if let Some(hash) = args.get("expected_sha256") {
+        anyhow::ensure!(
+            action != "mkdir"
+                && hash
+                    .as_str()
+                    .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())),
+            "Invalid expected_sha256"
+        );
+    }
+    Ok(())
+}
+
+pub(super) async fn manage(config: &PortalConfig, args: Value) -> Result<Value> {
+    let action = args["action"].as_str().context("Missing action")?;
+    let path = args["path"].as_str().context("Missing path")?;
+    let source = if action == "mkdir" {
+        resolve_write_path(config, path)?
+    } else {
+        resolve_existing_path(config, path)?
+    };
+    authorize_write(config, &source)?;
+    let target = if action == "move" {
+        Some(destination(config, &source, &args, false)?)
+    } else {
+        None
+    };
+    let mut paths = vec![&source];
+    if let Some(dest) = &target {
+        anyhow::ensure!(dest != &source, "Source and destination are identical");
+        paths.push(dest);
+        paths.sort();
+    }
+    let mut guards = Vec::new();
+    for path in paths {
+        guards.push(mutation_lock(path).lock_owned().await);
+    }
+    if action == "mkdir" {
+        tokio::fs::create_dir(&source).await?;
+    } else {
+        anyhow::ensure!(source.is_file(), "Only regular files can be moved or trashed");
+        if args.get("expected_sha256").is_some() {
+            check_revision(
+                &args,
+                &bounded_bytes(config, &source, config.security.max_file_size).await?,
+            )?;
+        }
+        move_exclusive(&source, target.as_ref().context("Missing destination")?)?;
+    }
+    let receipt =
+        serde_json::json!({"action":action,"path":source,"destination":target,"status":"completed"});
+    Ok(serde_json::json!({"content":[{"type":"text","text":receipt.to_string()}],"receipt":receipt}))
 }
 
 #[cfg(test)]

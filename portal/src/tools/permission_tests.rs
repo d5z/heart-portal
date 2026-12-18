@@ -93,13 +93,13 @@ async fn stages_external_input_without_shell_or_model_roundtrip_and_restricts_de
 }
 
 #[tokio::test]
-async fn external_writes_require_exact_single_call_approval_and_reads_do_not() {
+async fn external_reads_and_writes_require_exact_single_call_approval() {
     for mode in [PermissionMode::Supervised] {
         let (f, config) = fixture(mode);
         let outside = f.0.join("external.txt");
         std::fs::write(&outside, "original").unwrap();
         let host = ToolHost::new(&config);
-        assert!(host.call("portal_file_read", json!({"path":outside})).await.unwrap().to_string().contains("original"));
+        assert!(host.call("portal_file_read", json!({"path":outside})).await.is_err());
         let edit = json!({"path":outside,"old_text":"original","new_text":"edited", "approved":true});
         assert!(host.call("portal_file_edit", edit.clone()).await.is_err());
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "original");
@@ -254,4 +254,218 @@ async fn a_changed_file_target_requires_another_decision_before_writing() {
     assert!(result.unwrap_err().to_string().contains("denied by user"));
     assert_eq!(*client.1.lock().unwrap(), ["first/report", "second/report"].map(|name| root.join(name).display().to_string()));
     assert!(!root.join("first/report").exists() && !root.join("second/report").exists());
+}
+
+#[tokio::test]
+async fn outside_reads_are_scoped_and_cannot_be_reused() {
+    let (f, config) = fixture(PermissionMode::Supervised);
+    let dir = f.0.join("other");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("one.txt"), "external-data").unwrap();
+    let approve = Arc::new(Approver(Mutex::new(vec![]), true));
+    let accepted = ToolHost::new(&config).with_client_handler(approve.clone());
+    let denied = ToolHost::new(&config);
+    let mut calls = vec![
+        ("portal_file_list", json!({"path":dir})),
+        ("portal_search", json!({"path":dir,"pattern":"external-data"})),
+        ("portal_file_read", json!({"path":dir.join("one.txt")})),
+    ];
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&dir, config.security.workspace_root.join("link")).unwrap();
+        calls.push(("portal_file_read", json!({"path":"link/one.txt"})));
+    }
+    for (i, (tool, args)) in calls.into_iter().enumerate() {
+        let result = accepted.call(tool, args.clone()).await.unwrap();
+        assert!(result.to_string().contains(if tool == "portal_file_list" {
+            "one.txt"
+        } else {
+            "external-data"
+        }));
+        assert_eq!(approve.0.lock().unwrap().len(), i + 1);
+        assert!(denied.call(tool, args).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn approval_binds_the_file_contents_and_absence() {
+    struct Change;
+    impl ClientHandler for Change {
+        fn handle_client_command<'a>(
+            &'a self,
+            _: &'a str,
+            args: &'a str,
+            _: Option<&'a str>,
+        ) -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
+            Box::pin(async move {
+                let value: Value = serde_json::from_str(args)?;
+                assert_eq!(value["arguments"]["diff"]["after"], "proposed");
+                std::fs::write(value["target"].as_str().unwrap(), "concurrent change")?;
+                Ok("allow-once".into())
+            })
+        }
+    }
+    let (_f, config) = fixture(PermissionMode::Supervised);
+    let target = config.security.workspace_root.join("draft");
+    let host = ToolHost::new(&config).with_client_handler(Arc::new(Change));
+    for i in 0..3 {
+        if i > 0 {
+            std::fs::write(&target, "original").unwrap();
+        }
+        let result = if i == 2 {
+            host.call(
+                "portal_file_edit",
+                json!({"path":"draft","old_text":"original","new_text":"proposed"}),
+            )
+            .await
+        } else {
+            host.call("portal_file_write", json!({"path":"draft","content":"proposed"}))
+                .await
+        };
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "concurrent change");
+    }
+}
+
+#[tokio::test]
+async fn moves_and_batch_steps_are_independent_and_never_overwrite() {
+    let (_f, config) = fixture(PermissionMode::Supervised);
+    let dir = &config.security.workspace_root;
+    std::fs::write(dir.join("a"), "a").unwrap();
+    std::fs::write(dir.join("b"), "b").unwrap();
+    let approve = Arc::new(Approver(Mutex::new(vec![]), true));
+    let host = ToolHost::new(&config).with_client_handler(approve.clone());
+    let result = host
+        .call(
+            "portal_file_manage",
+            json!({"operations":[
+                {"action":"mkdir","path":"new"},
+                {"action":"move","path":"a","destination":"new/c"},
+                {"action":"move","path":"new/c","destination":"b"},
+                {"action":"mkdir","path":"skip"}
+            ]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["isError"], true);
+    assert_eq!(result["receipt"]["skipped"], 1);
+    assert_eq!(approve.0.lock().unwrap().len(), 3);
+    assert_eq!(std::fs::read_to_string(dir.join("new/c")).unwrap(), "a");
+    assert_eq!(std::fs::read_to_string(dir.join("b")).unwrap(), "b");
+    assert!(!dir.join("skip").exists());
+}
+
+#[tokio::test]
+async fn file_receipts_are_scene_scoped_and_prevent_duplicate_appends() {
+    let (_f, config) = fixture(PermissionMode::Supervised);
+    let approve = Arc::new(Approver(Mutex::new(vec![]), true));
+    let host = ToolHost::new(&config).with_client_handler(approve.clone());
+    let args = json!({"request_id":"one","path":"notes","append":true,"content":"once"});
+    let call = || host.call_with_scene("portal_file_write", args.clone(), Some("a"));
+    let (a, b) = tokio::join!(call(), call());
+    assert!(a.is_ok() && b.is_ok());
+    assert_eq!(call().await.unwrap()["replayed"], true);
+    let query = json!({"action":"status","request_id":"one"});
+    for (scene, status) in [("a", "completed"), ("b", "unknown")] {
+        assert_eq!(
+            host.call_with_scene("portal_file_manage", query.clone(), Some(scene))
+                .await
+                .unwrap()["status"],
+            status
+        );
+    }
+    let mut conflict = args.clone();
+    conflict["content"] = "changed".into();
+    assert!(host
+        .call_with_scene("portal_file_write", conflict, Some("a"))
+        .await
+        .is_err());
+    assert_eq!(
+        std::fs::read_to_string(config.security.workspace_root.join("notes")).unwrap(),
+        "once"
+    );
+    assert_eq!(approve.0.lock().unwrap().len(), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn only_originating_scene_can_read_a_background_process() {
+    let (_f, config) = fixture(PermissionMode::FullAccess);
+    let host = ToolHost::new(&config);
+    let result = host
+        .call_with_scene(
+            "portal_exec",
+            json!({"command":"echo local","background":true}),
+            Some("first"),
+        )
+        .await
+        .unwrap();
+    let row: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+    let other = host
+        .call_with_scene("portal_process", json!({"action":"list"}), Some("second"))
+        .await
+        .unwrap();
+    assert!(!other.to_string().contains(row["session_id"].as_str().unwrap()));
+    for scene in [None, Some("second"), Some("first")] {
+        let result = host
+            .call_with_scene(
+                "portal_process",
+                json!({"action":"log","session_id":row["session_id"],"scene_id":"first"}),
+                scene,
+            )
+            .await;
+        assert_eq!(result.is_ok(), scene == Some("first"));
+    }
+    host.process_manager.kill_all().await;
+}
+
+
+#[tokio::test]
+async fn negotiated_work_is_available_without_shell_and_never_uses_its_arguments_as_authority() {
+    struct Rpc;
+    impl ClientHandler for Rpc {
+        fn is_desktop(&self) -> bool { true }
+        fn handle_client_command<'a>(&'a self, verb: &'a str, args: &'a str, scene: Option<&'a str>)
+            -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
+            Box::pin(async move {
+                assert_eq!(verb, "capability");
+                assert_eq!(scene, Some("origin"));
+                let call: Value = serde_json::from_str(args)?;
+                assert_eq!(call["capability"], "work");
+                assert_eq!(call["allowExec"], false);
+                assert_eq!(call["supervised"], true);
+                assert_eq!(call["operation"], "task.create.help");
+                Ok("catalog".into())
+            })
+        }
+    }
+    let (_f,mut config) = fixture(PermissionMode::Supervised);
+    config.tools.exec = false;
+    let host = ToolHost::new(&config).with_client_handler(Arc::new(Rpc));
+    let tools = host.list_tools().await;
+    assert_eq!(tools.iter().filter(|t|t.name == "portal_work").count(),1);
+    assert!(!tools.iter().any(|t| t.name == "portal_exec"));
+    let args = json!({"operation":"task.create.help"});
+    let result=host.call_with_scene("portal_work",args,Some("origin")).await.unwrap();
+    assert_eq!(result["content"][0]["text"],"catalog");
+    assert!(host.call("portal_work",json!({"operation":"task.create","supervised":false})).await.is_err());
+    assert!(host.call("portal_exec",json!({"command":"@work help"})).await.is_err());
+}
+
+#[tokio::test]
+async fn dropped_file_call_is_not_replayed_by_a_reconnected_caller() {
+    struct Paused;
+    impl ClientHandler for Paused {
+        fn handle_client_command<'a>(&'a self,_:&'a str,_:&'a str,_:Option<&'a str>) -> Pin<Box<dyn Future<Output=Result<String>>+Send+'a>> {
+            Box::pin(std::future::pending())
+        }
+    }
+    let (_f,config)=fixture(PermissionMode::Supervised);
+    let host=ToolHost::new(&config).with_client_handler(Arc::new(Paused));
+    let args=json!({"path":"notes","content":"once","request_id":"disconnected"});
+    let call=||host.call("portal_file_write",args.clone());
+    assert!(tokio::time::timeout(std::time::Duration::from_millis(100),call()).await.is_err());
+    let replay=tokio::time::timeout(std::time::Duration::from_secs(1),call()).await.unwrap().unwrap();
+    assert_eq!(replay["status"],"unknown");
+    assert!(!config.security.workspace_root.join("notes").exists());
 }

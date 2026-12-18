@@ -5,16 +5,17 @@
 //! D-078 (断连不立即注销工具): client treats heartbeat loss as disconnect and reconnects;
 //! server-side grace lives in `hearth::portal_relay`.
 
+use std::future::Future;
 use std::time::Duration;
-use std::time::Instant;
 
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use tokio::sync::Mutex;
-use tokio_tungstenite::tungstenite::protocol::Message;
+use tokio::time::{Instant, MissedTickBehavior};
+use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame, Message};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use tracing::{info, warn, Instrument};
-use tokio::time::MissedTickBehavior;
 
 use crate::tools::ToolHost;
 
@@ -135,7 +136,9 @@ pub async fn connect_and_serve(
     loom_link: &str,
     tool_host: &ToolHost,
     portal_name: &str,
+    shutdown: impl Future<Output = ()>,
 ) {
+    tokio::pin!(shutdown);
     let (host, being_id, token) = match parse_loom_link(loom_link) {
         Ok(x) => x,
         Err(e) => {
@@ -160,19 +163,17 @@ pub async fn connect_and_serve(
         crate::connection_status::publish("connecting");
         let session_start = Instant::now();
         let mut rejected = false;
-        match run_one_session(&relay_url, &being_id, &token, tool_host, portal_name)
+        match run_one_session(&relay_url, &being_id, &token, tool_host, portal_name, &mut shutdown)
             .instrument(tracing::info_span!("relay_session", attempt, pid = std::process::id())).await {
-            Ok(()) => {
+            Ok(SessionEnd::Shutdown) => return,
+            Ok(SessionEnd::Reconnect) => {
                 backoff = Duration::from_secs(BACKOFF_MIN_SECS);
                 info!("relay session ended cleanly; reconnecting in {:?}", backoff);
             }
             Err(e) => {
                 rejected = e.is::<HandshakeRejected>();
-                // Ratchet fix: `run_one_session` almost always ends in Err
-                // (heartbeat timeout = bail!), so resetting only on Ok left
-                // long-lived Portals stuck at the max backoff forever. A
-                // session that survived past HEALTHY_SESSION_SECS proves the
-                // link itself was fine — treat it as a normal session end.
+                // Healthy sessions can end in errors too (e.g. heartbeat timeout).
+                // Reset their backoff so long-lived clients do not ratchet up to 30s.
                 if session_start.elapsed() > Duration::from_secs(HEALTHY_SESSION_SECS) {
                     backoff = Duration::from_secs(BACKOFF_MIN_SECS);
                     info!(
@@ -194,7 +195,10 @@ pub async fn connect_and_serve(
         crate::connection_status::publish(if rejected { "handshake_rejected" } else { "retrying" });
         let retry_ms = backoff_sleep_ms(backoff, jitter_ratio());
         info!(attempt, pid = std::process::id(), retry_ms, handshake_rejected = rejected, "relay retry scheduled");
-        tokio::time::sleep(Duration::from_millis(retry_ms)).await;
+        tokio::select! {
+            _ = &mut shutdown => return,
+            _ = tokio::time::sleep(Duration::from_millis(retry_ms)) => {}
+        }
         backoff = next_backoff(backoff);
     }
 }
@@ -241,72 +245,183 @@ fn next_backoff(backoff: Duration) -> Duration {
     Duration::from_secs(secs)
 }
 
+type RelaySocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
+#[derive(Debug)]
+enum SessionEnd {
+    Reconnect,
+    Shutdown,
+}
+
+// Only static labels cross the wire. Keep error chains (including typed
+// handshake rejections) local for diagnostics and connection state.
+enum Disconnect {
+    Failure(&'static str, anyhow::Error),
+    PeerClosed(u16),
+}
+
+impl Disconnect {
+    fn peer_close(frame: Option<CloseFrame<'_>>) -> Self {
+        Self::PeerClosed(frame.map(|f| u16::from(f.code)).unwrap_or(1005))
+    }
+}
+
+async fn connect_socket(relay_url: &str) -> Result<RelaySocket> {
+    // D-077 v0.7.1: create TCP stream with keepalive to prevent
+    // silent connection death on Windows / behind NATs.
+    let parsed: url::Url = relay_url.parse().context("parse relay URL")?;
+    let host = parsed.host_str().unwrap_or("localhost");
+    let default_port = if parsed.scheme() == "wss" { 443 } else { 80 };
+    let port = parsed.port_or_known_default().unwrap_or(default_port);
+    let addr = format!("{host}:{port}");
+    let tcp = tokio::time::timeout(Duration::from_secs(15), tokio::net::TcpStream::connect(&addr))
+        .await
+        .with_context(|| format!("TCP connect to relay {addr} timed out (15s)"))?
+        .with_context(|| format!("TCP connect to relay {addr}"))?;
+    info!(stage = "tcp_connected", "relay transport ready");
+    // TCP keepalive: 15s idle + 5s probe interval (survives NAT/firewall idle timeouts)
+    let sock_ref = socket2::SockRef::from(&tcp);
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(15))
+        .with_interval(Duration::from_secs(5));
+    let _ = sock_ref.set_tcp_keepalive(&keepalive);
+    let _ = sock_ref.set_nodelay(true);
+    let (ws, _) = tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio_tungstenite::client_async_tls_with_config(
+            relay_url,
+            tcp,
+            Some(tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+                max_message_size: Some(16 * 1024 * 1024),
+                max_frame_size: Some(16 * 1024 * 1024),
+                ..Default::default()
+            }),
+            None,
+        ),
+    )
+    .await
+    .with_context(|| format!("TLS/WS handshake to relay {relay_url} timed out (15s)"))?
+    .with_context(|| format!("WebSocket connect to relay {relay_url}"))?;
+    info!(stage = "websocket_connected", "relay transport ready");
+    Ok(ws)
+}
+
 async fn run_one_session(
     relay_url: &str,
     being_id: &str,
     token: &str,
     tool_host: &ToolHost,
     portal_name: &str,
-) -> Result<()> {
-    // D-077 v0.7.1: create TCP stream with keepalive to prevent
-    // silent connection death on Windows / behind NATs.
-    let mut ws = {
-        let parsed: url::Url = relay_url.parse().context("parse relay URL")?;
-        let host = parsed.host_str().unwrap_or("localhost");
-        let default_port = if parsed.scheme() == "wss" { 443 } else { 80 };
-        let port = parsed.port_or_known_default().unwrap_or(default_port);
-        let addr = format!("{host}:{port}");
-        let tcp = tokio::time::timeout(
-            Duration::from_secs(15),
-            tokio::net::TcpStream::connect(&addr),
-        )
-            .await
-            .with_context(|| format!("TCP connect to relay {addr} timed out (15s)"))?
-            .with_context(|| format!("TCP connect to relay {addr}"))?;
-        info!(stage = "tcp_connected", "relay transport ready");
-        // TCP keepalive: 15s idle + 5s probe interval (survives NAT/firewall idle timeouts)
-        let sock_ref = socket2::SockRef::from(&tcp);
-        let keepalive = socket2::TcpKeepalive::new()
-            .with_time(Duration::from_secs(15))
-            .with_interval(Duration::from_secs(5));
-        let _ = sock_ref.set_tcp_keepalive(&keepalive);
-        let _ = sock_ref.set_nodelay(true);
-        let (ws, _) = tokio::time::timeout(
-            Duration::from_secs(15),
-            tokio_tungstenite::client_async_tls_with_config(relay_url, tcp, Some(
-                tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
-                    max_message_size: Some(16 * 1024 * 1024),
-                    max_frame_size: Some(16 * 1024 * 1024),
-                    ..Default::default()
-                }), None),
-        )
-            .await
-            .with_context(|| format!("TLS/WS handshake to relay {relay_url} timed out (15s)"))?
-            .with_context(|| format!("WebSocket connect to relay {relay_url}"))?;
-        info!(stage = "websocket_connected", "relay transport ready");
-        ws
+    mut shutdown: impl Future<Output = ()> + Unpin,
+) -> Result<SessionEnd> {
+    let mut ws = tokio::select! {
+        _ = &mut shutdown => return Ok(SessionEnd::Shutdown),
+        result = connect_socket(relay_url) => result?,
     };
 
-    let handshake = relay_handshake_json(being_id, token, portal_name);
-    tokio::time::timeout(Duration::from_secs(10), ws.send(Message::Text(handshake.to_string())))
-        .await.context("relay handshake send timed out")??;
+    // Borrow the socket so cancelling the session drops all bridges and
+    // releases the writer before the owner attempts the final frame.
+    let failure_code = Some(CloseCode::Library(4000));
+    let (reason, code, result) = tokio::select! {
+        _ = shutdown => ("shutdown", Some(CloseCode::Normal), Ok(SessionEnd::Shutdown)),
+        outcome = serve_socket(&mut ws, being_id, token, tool_host, portal_name) => match outcome {
+            Ok(()) => ("send_bridge_closed", failure_code, Ok(SessionEnd::Reconnect)),
+            Err(Disconnect::Failure(reason, error)) => (reason, failure_code, Err(error)),
+            Err(Disconnect::PeerClosed(code)) => (
+                "peer_close", None, Err(anyhow::anyhow!("relay WebSocket closed (code={code})")),
+            ),
+        },
+    };
+    let close_status = finish_socket(&mut ws, code, reason).await;
+    info!(reason = %reason, close_status = %close_status, "relay disconnected");
+    result
+}
 
-    // Read handshake response
+async fn finish_socket<S>(
+    ws: &mut WebSocketStream<S>,
+    code: Option<CloseCode>,
+    reason: &'static str,
+) -> &'static str
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let close = async {
+        match code {
+            Some(code) => {
+                ws.close(Some(CloseFrame {
+                    code,
+                    reason: reason.into(),
+                }))
+                .await
+            }
+            // Tungstenite already queued the reply. Never overwrite a peer close.
+            None => ws.flush().await,
+        }
+    };
+    // A congested writer must never hold up reconnection or shutdown indefinitely.
+    match tokio::time::timeout(Duration::from_secs(1), close).await {
+        Ok(Ok(())) => "flushed",
+        Ok(Err(_)) => "failed",
+        Err(_) => "timeout",
+    }
+}
+
+async fn serve_socket(
+    ws: &mut RelaySocket,
+    being_id: &str,
+    token: &str,
+    tool_host: &ToolHost,
+    portal_name: &str,
+) -> Result<(), Disconnect> {
+    use Disconnect::Failure;
+
+    let handshake = relay_handshake_json(being_id, token, portal_name);
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        ws.send(Message::Text(handshake.to_string())),
+    )
+    .await
+    .map_err(|_| {
+        Failure(
+            "error:handshake_send_timeout",
+            anyhow::anyhow!("relay handshake send timed out"),
+        )
+    })?
+    .map_err(|e| Failure("error:handshake_send", e.into()))?;
+
     let resp = match tokio::time::timeout(Duration::from_secs(10), ws.next()).await {
         Ok(Some(Ok(Message::Text(t)))) => t,
-        Ok(Some(Ok(_))) => anyhow::bail!("unexpected non-text response"),
-        Ok(Some(Err(e))) => anyhow::bail!("ws recv error: {e}"),
-        Ok(None) => anyhow::bail!("ws closed before handshake response"),
-        Err(_) => anyhow::bail!("handshake response timeout"),
+        Ok(Some(Ok(Message::Close(frame)))) => return Err(Disconnect::peer_close(frame)),
+        Ok(Some(Ok(_))) => {
+            return Err(Failure(
+                "error:handshake_format",
+                anyhow::anyhow!("unexpected non-text response"),
+            ))
+        }
+        Ok(Some(Err(e))) => return Err(Failure("error:handshake_receive", e.into())),
+        Ok(None) => {
+            return Err(Failure(
+                "error:handshake_eof",
+                anyhow::anyhow!("ws closed before handshake response"),
+            ))
+        }
+        Err(_) => {
+            return Err(Failure(
+                "error:handshake_response_timeout",
+                anyhow::anyhow!("handshake response timeout"),
+            ))
+        }
     };
 
     let handshake_resp: HandshakeResponse =
-        serde_json::from_str(resp.as_str()).context("relay handshake JSON")?;
+        serde_json::from_str(&resp).map_err(|e| Failure("error:handshake_json", e.into()))?;
     if !handshake_resp.ok {
-        return Err(handshake_resp.rejection(token).into());
+        return Err(Failure(
+            "error:handshake_rejected",
+            handshake_resp.rejection(token).into(),
+        ));
     }
-    let supports_text_keepalive =
-        handshake_resp.relay_keepalive.as_deref() == Some("text-v1");
+    let supports_text_keepalive = handshake_resp.relay_keepalive.as_deref() == Some("text-v1");
 
     info!("Portal relay handshake OK — starting MCP server on WebSocket bridge");
     tool_host.set_connection_state(crate::tools::status::ConnectionState::Connected);
@@ -315,17 +430,15 @@ async fn run_one_session(
     let (portal_stream, bridge_stream) = tokio::io::duplex(65536);
 
     let (ws_write, mut ws_read) = ws.split();
-    let ws_write = std::sync::Arc::new(Mutex::new(ws_write));
-    let last_seen = std::sync::Arc::new(Mutex::new(Instant::now()));
+    let ws_write = Mutex::new(ws_write);
+    let last_seen = Mutex::new(Instant::now());
 
     let (bridge_read, mut bridge_write) = tokio::io::split(bridge_stream);
     let mut bridge_reader = tokio::io::BufReader::new(bridge_read);
 
-    let ws_write_inbound = std::sync::Arc::clone(&ws_write);
-    let last_seen_inbound = std::sync::Arc::clone(&last_seen);
-    let ws_to_bridge = async move {
+    let ws_to_bridge = async {
         while let Some(msg) = ws_read.next().await {
-            *last_seen_inbound.lock().await = Instant::now();
+            *last_seen.lock().await = Instant::now();
             match msg {
                 Ok(Message::Text(t)) => {
                     // The liveness timestamp is updated above; never leak the ACK into MCP.
@@ -334,66 +447,76 @@ async fn run_one_session(
                     }
                     let mut data = t.as_bytes().to_vec();
                     data.push(b'\n');
-                    tokio::io::AsyncWriteExt::write_all(&mut bridge_write, &data).await
-                        .context("relay inbound MCP bridge write")?;
+                    tokio::io::AsyncWriteExt::write_all(&mut bridge_write, &data)
+                        .await
+                        .map_err(|e| Failure("recv_bridge_closed", e.into()))?;
                 }
                 Ok(Message::Ping(payload)) => {
                     // tokio-tungstenite may auto-reply when using unsplit stream; we split,
                     // so reply explicitly (D-077).
-                    let mut w = ws_write_inbound.lock().await;
-                    w.send(Message::Pong(payload)).await.context("relay pong send")?;
+                    let mut w = ws_write.lock().await;
+                    w.send(Message::Pong(payload))
+                        .await
+                        .map_err(|e| Failure("error:pong_send", e.into()))?;
                 }
                 Ok(Message::Pong(_)) => {}
-                Ok(Message::Close(frame)) => {
-                    // Close reasons are arbitrary server text; retain only the protocol code.
-                    anyhow::bail!("relay WebSocket closed (code={})", frame.map(|f| u16::from(f.code)).unwrap_or(1005));
-                }
+                Ok(Message::Close(frame)) => return Err(Disconnect::peer_close(frame)),
                 Ok(_) => {}
-                Err(error) => return Err(anyhow::Error::new(error).context("relay WebSocket receive")),
+                Err(error) => return Err(Failure("error:ws_receive", error.into())),
             }
         }
-        anyhow::bail!("relay WebSocket reached EOF")
+        Err(Failure(
+            "error:ws_eof",
+            anyhow::anyhow!("relay WebSocket reached EOF"),
+        ))
     };
 
-    let ws_write_out = std::sync::Arc::clone(&ws_write);
-    let bridge_to_ws = async move {
+    let bridge_to_ws = async {
         let mut line = Vec::new();
         loop {
             line.clear();
             match crate::mcp::limits::read_line(&mut bridge_reader, &mut line, 16 * 1024 * 1024).await {
-                Ok(0) => anyhow::bail!("relay outbound MCP bridge reached EOF"),
+                Ok(0) => {
+                    return Err(Failure(
+                        "send_bridge_closed",
+                        anyhow::anyhow!("relay outbound MCP bridge reached EOF"),
+                    ))
+                }
                 Ok(_) => {
-                    let text = std::str::from_utf8(&line).context("relay outbound MCP bridge UTF-8")?;
+                    let text =
+                        std::str::from_utf8(&line).map_err(|e| Failure("error:bridge_utf8", e.into()))?;
                     let trimmed = text.trim();
                     if !trimmed.is_empty() {
-                        ws_write_out.lock().await.send(Message::Text(trimmed.to_string())).await
-                            .context("relay WebSocket send")?;
+                        ws_write
+                            .lock()
+                            .await
+                            .send(Message::Text(trimmed.to_string()))
+                            .await
+                            .map_err(|e| Failure("error:ws_send", e.into()))?;
                     }
                 }
-                Err(error) => return Err(error.context("relay outbound MCP bridge read")),
+                Err(error) => return Err(Failure("error:bridge_read", error)),
             }
         }
     };
 
-    let ws_write_hb = std::sync::Arc::clone(&ws_write);
-    let last_seen_hb = std::sync::Arc::clone(&last_seen);
-    let heartbeat = async move {
-        let mut interval =
-            tokio::time::interval(Duration::from_secs(HEARTBEAT_INTERVAL_SECS));
+    let heartbeat = async {
+        let mut interval = tokio::time::interval(Duration::from_secs(HEARTBEAT_INTERVAL_SECS));
         interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
             {
-                let last_seen = *last_seen_hb.lock().await;
+                let last_seen = *last_seen.lock().await;
                 if Instant::now().saturating_duration_since(last_seen)
                     > Duration::from_secs(HEARTBEAT_TIMEOUT_SECS)
                 {
-                    // Closing can itself block behind a congested writer. The
-                    // session owner drops the socket when this future returns.
-                    anyhow::bail!(
-                        "no relay heartbeat response within {}s (D-077)",
-                        HEARTBEAT_TIMEOUT_SECS
-                    );
+                    return Err(Failure(
+                        "heartbeat_timeout",
+                        anyhow::anyhow!(
+                            "no relay heartbeat response within {}s (D-077)",
+                            HEARTBEAT_TIMEOUT_SECS
+                        ),
+                    ));
                 }
             }
             let heartbeat_message = if supports_text_keepalive {
@@ -404,15 +527,23 @@ async fn run_one_session(
             // Include lock acquisition: a stuck response writer must not
             // prevent the liveness task from returning control to reconnect.
             tokio::time::timeout(Duration::from_secs(10), async {
-                ws_write_hb.lock().await.send(heartbeat_message).await
-            }).await.context("relay heartbeat write timed out")??;
+                ws_write.lock().await.send(heartbeat_message).await
+            })
+            .await
+            .map_err(|_| {
+                Failure(
+                    "error:heartbeat_write_timeout",
+                    anyhow::anyhow!("relay heartbeat write timed out"),
+                )
+            })?
+            .map_err(|e| Failure("error:heartbeat_send", e.into()))?;
         }
     };
     // Keep bridge and handler futures owned by this session. Any disconnect
     // cancels all four together, including pending MCP calls; no detached
     // bridge can retain the socket or deliver an old response after reconnect.
     tokio::select! {
-        result = crate::handle_connection(portal_stream, tool_host, portal_name, None) => result,
+        result = crate::handle_connection(portal_stream, tool_host, portal_name, None) => result.map_err(|e| Failure("error:mcp", e)),
         result = heartbeat => result,
         result = ws_to_bridge => result,
         result = bridge_to_ws => result,
@@ -443,49 +574,176 @@ mod tests {
         assert_eq!(long.rejection("secret").0.chars().count(), 512);
     }
 
+    fn relay_host(root: &crate::kits::tests::TestKits) -> ToolHost {
+        let mut config = crate::config::PortalConfig::default();
+        config.security.workspace_root = root.0.clone();
+        config.kits_enabled = false;
+        config.subagent.enabled = false;
+        ToolHost::new(&config)
+    }
+
+    async fn accept_hello(listener: &tokio::net::TcpListener) -> WebSocketStream<tokio::net::TcpStream> {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+        let hello = ws.next().await.unwrap().unwrap().into_text().unwrap();
+        let hello: serde_json::Value = serde_json::from_str(&hello).unwrap();
+        assert_eq!(hello["loom_token"], "fixture-secret");
+        ws
+    }
+
+    async fn expect_close(ws: &mut WebSocketStream<tokio::net::TcpStream>, code: CloseCode, reason: &str) {
+        loop {
+            match ws.next().await.unwrap().unwrap() {
+                Message::Close(Some(frame)) => {
+                    assert_eq!(frame.code, code);
+                    assert_eq!(frame.reason, reason);
+                    return;
+                }
+                Message::Ping(_) | Message::Text(_) => continue,
+                other => panic!("unexpected message: {other:?}"),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn websocket_rejection_is_typed_and_a_later_session_can_recover() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}/_relay", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
-            for ok in [false, true] {
-                let (socket, _) = listener.accept().await.unwrap();
-                let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
-                let hello = ws.next().await.unwrap().unwrap().into_text().unwrap();
-                let hello: serde_json::Value = serde_json::from_str(&hello).unwrap();
-                assert_eq!(hello["loom_token"], "fixture-secret");
-                ws.send(Message::Text(serde_json::json!({
-                    "ok": ok, "error": "invalid credential fixture-secret"
-                }).to_string())).await.unwrap();
-                if ok { tokio::time::sleep(Duration::from_millis(50)).await; }
-                ws.close(Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
-                    code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Policy,
-                    reason: "fixture-secret".into(),
-                })).await.unwrap();
-                // Drain the peer's queued frames before dropping TCP. Windows
-                // otherwise sends a reset that can hide the close frame.
-                let _ = tokio::time::timeout(Duration::from_secs(5), async {
-                    while let Some(Ok(message)) = ws.next().await {
-                        if message.is_close() { break; }
-                    }
-                }).await;
-            }
+            let mut ws = accept_hello(&listener).await;
+            ws.send(Message::Text(
+                serde_json::json!({
+                    "ok": false, "error": "invalid credential fixture-secret"
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+            expect_close(&mut ws, CloseCode::Library(4000), "error:handshake_rejected").await;
+
+            let mut ws = accept_hello(&listener).await;
+            ws.send(Message::Text(r#"{"ok":true}"#.into())).await.unwrap();
+            assert!(ws.next().await.unwrap().unwrap().is_ping());
+            ws.close(Some(CloseFrame {
+                code: CloseCode::Policy,
+                reason: "fixture-secret".into(),
+            }))
+            .await
+            .unwrap();
+            expect_close(&mut ws, CloseCode::Policy, "fixture-secret").await;
         });
         let root = crate::kits::tests::TestKits::new();
-        let mut config = crate::config::PortalConfig::default();
-        config.security.workspace_root = root.0.clone();
-        config.kits_enabled = false;
-        config.subagent.enabled = false;
-        let host = ToolHost::new(&config);
-        let error = run_one_session(&url, "fixture", "fixture-secret", &host, "test").await.unwrap_err();
+        let host = relay_host(&root);
+        let error = run_one_session(
+            &url,
+            "fixture",
+            "fixture-secret",
+            &host,
+            "test",
+            std::future::pending(),
+        )
+        .await
+        .unwrap_err();
         assert!(error.is::<HandshakeRejected>());
         assert!(error.to_string().contains("invalid credential"));
         assert!(!error.to_string().contains("fixture-secret"));
-        let closed = run_one_session(&url, "fixture", "fixture-secret", &host, "test").await.unwrap_err();
+        let closed = run_one_session(
+            &url,
+            "fixture",
+            "fixture-secret",
+            &host,
+            "test",
+            std::future::pending(),
+        )
+        .await
+        .unwrap_err();
         assert!(!closed.is::<HandshakeRejected>());
         assert!(closed.to_string().contains("code=1008"), "{closed:#}");
         assert!(!closed.to_string().contains("fixture-secret"));
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_closes_handshaking_and_connected_sockets_without_retry() {
+        let root = crate::kits::tests::TestKits::new();
+        let host = relay_host(&root);
+        for connected in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let link = format!(
+                "http://{}/fixture/?token=fixture-secret",
+                listener.local_addr().unwrap()
+            );
+            let (stop, stopped) = tokio::sync::oneshot::channel();
+            let server = async {
+                let mut ws = accept_hello(&listener).await;
+                if connected {
+                    ws.send(Message::Text(r#"{"ok":true}"#.into())).await.unwrap();
+                    assert!(ws.next().await.unwrap().unwrap().is_ping());
+                }
+                stop.send(()).unwrap();
+                expect_close(&mut ws, CloseCode::Normal, "shutdown").await;
+            };
+            let client = connect_and_serve(&link, &host, "test", async { stopped.await.unwrap() });
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(client, server) })
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_blocked_writer_cannot_stall_the_close() {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        let (client, _unread) = tokio::io::duplex(1);
+        let mut ws = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let started = Instant::now();
+        assert_eq!(
+            finish_socket(&mut ws, Some(CloseCode::Normal), "shutdown").await,
+            "timeout"
+        );
+        assert_eq!(started.elapsed(), Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn relay_silence_identifies_the_phase_on_the_wire() {
+        let root = crate::kits::tests::TestKits::new();
+        let host = relay_host(&root);
+        for connected in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}/_relay", listener.local_addr().unwrap());
+            let server = async {
+                let mut ws = accept_hello(&listener).await;
+                let reason = if connected {
+                    ws.send(Message::Text(r#"{"ok":true,"relay_keepalive":"text-v1"}"#.into()))
+                        .await
+                        .unwrap();
+                    let beat = ws.next().await.unwrap().unwrap();
+                    assert_eq!(beat.to_text().unwrap(), r#"{"type":"keepalive"}"#);
+                    "heartbeat_timeout"
+                } else {
+                    "error:handshake_response_timeout"
+                };
+                tokio::time::pause();
+                let seconds = if connected {
+                    HEARTBEAT_TIMEOUT_SECS + HEARTBEAT_INTERVAL_SECS
+                } else {
+                    10
+                };
+                tokio::time::advance(Duration::from_secs(seconds)).await;
+                tokio::time::resume();
+                expect_close(&mut ws, CloseCode::Library(4000), reason).await;
+            };
+            let client = run_one_session(
+                &url,
+                "fixture",
+                "fixture-secret",
+                &host,
+                "test",
+                std::future::pending(),
+            );
+            let (result, ()) = tokio::join!(client, server);
+            assert!(result.is_err());
+        }
     }
 
     #[test]

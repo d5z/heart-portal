@@ -9,6 +9,7 @@ mod oauth;
 #[cfg(target_os = "macos")]
 mod permissions;
 mod process;
+mod receipts;
 mod screenshot;
 mod search;
 pub(crate) mod security;
@@ -44,6 +45,7 @@ pub struct ToolInfo {
 pub struct ToolHost {
     config: PortalConfig,
     pub(crate) approval_task: Option<String>,
+    receipts: Arc<receipts::Receipts>,
     client_handler: Arc<dyn client::ClientHandler>,
     custom: CustomToolHost,
     kits: KitManager,
@@ -63,6 +65,18 @@ pub struct ToolHost {
     restart_notify: Arc<tokio::sync::Notify>,
     restart_supported: bool,
     runtime: Arc<status::RuntimeStatus>,
+}
+
+// Host instances own the connection, workspace and process manager. Neither scene nor
+// task authority can be taken from tool arguments.
+#[derive(Clone,Copy)]
+struct CallerContext<'a> {
+    scene: Option<&'a str>,
+    task: Option<&'a str>,
+}
+
+fn file_mutation(name: &str) -> bool {
+    matches!(name,"portal_file_manage" | "portal_file_copy" | "portal_file_edit" | "portal_file_write")
 }
 
 impl ToolHost {
@@ -91,6 +105,7 @@ impl ToolHost {
             runtime: Arc::new(runtime),
             config: config.clone(),
             approval_task: None,
+            receipts: Default::default(),
             client_handler: Arc::new(client::NoClientHandler),
             custom: CustomToolHost::new(),
             kits: KitManager::new(loaded_kits),
@@ -324,30 +339,48 @@ impl ToolHost {
             input_schema: serde_json::json!({"type": "object", "properties": {}, "additionalProperties": false}),
         }];
 
-        if self.config.tools.exec && self.client_handler.is_desktop() {
-            let mut work_schema = serde_json::json!({"type":"object", "properties":{
+        if self.approval_task.is_none() && self.client_handler.is_desktop() {
+            let mut client_schema = serde_json::json!({"type":"object", "properties":{
                 "operation":{"type":"string","description":"Omit for the Work catalog. Use a group (goal, project, task, run, delivery) to list its actions, group.action.help for one action's purpose and arguments, or group.action to execute it."},
                 "id":{"type":"string","description":"Resource ID for an ID-only lookup. For extra fields such as cursor, put the resource ID and all fields in input or input_json instead."},
                 "input_json":{"type":"string","description":"Operation arguments encoded as one JSON object. Use with act or other flat-parameter callers."},
                 "input":{"type":"object","description":"Operation arguments as an object. Use only one of id, input, or input_json."}
             },"additionalProperties":false});
+            // Keep discovery small. Desktop supplies the exact schema for each action via .help.
+            let mut work_schema = client_schema.clone();
+            work_schema["properties"]["input"]["properties"] = serde_json::json!({
+                "scope":{"type":"string","enum":["scene","all"],"description":"Only for task.list and task.attention."},
+                "limit":{"type":"integer","minimum":1,"maximum":20},
+                "cursor":{"type":"string","description":"Copy next_cursor from the same query."},
+                "section":{"type":"string","enum":["requirements","children","subtasks"],"description":"Only for task.get."},
+                "item_id":{"type":"string","pattern":"^work_[A-Za-z0-9_-]+$","description":"Work item ID (work_…)."},
+                "task_id":{"type":"string","pattern":"^(?:sub_|agent_)[A-Za-z0-9_-]{1,160}$","description":"Execution session ID from latest_run.id."},
+                "request_id":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,80}$","description":"Unique per write. Reuse with identical arguments on retry."}
+            });
             tools.push(ToolInfo {
                 name: "portal_work".into(),
-                description: "Manage goals, projects, tasks, runs, and deliveries on the connected Desktop. Call with {} for the catalog, operation=task for task help, or operation=task.get.help for exact fields. Start with task.get for a known task ID or task.attention for the current scene. Use project.list to find a directory, task.create to save a to-do, run.executors to check availability, run.models with input {\"executor\":\"internal\"} to list saved Subagent models, and run.start to dispatch when asked. Read run.list, run.history, delivery.for-task, and delivery.get only as needed. Continue a page with next_cursor as cursor in the same operation. Desktop applies current permissions and scene rules.".into(),
-                input_schema: work_schema.clone(),
+                description: concat!(
+                    "Manage Desktop Work. Use {} for groups, operation=task for its index, task.create.help for inputSchema and toolExample. Pass all arguments together in input. ",
+                    "task.list input {\"scope\":\"scene\"} for conversation progress, task.attention for decisions. ",
+                    "task.get input {item_id} for a summary. task.create input {title,goal,executor,request_id} saves a to-do. ",
+                    "task.update input {item_id,goal} changes requirements. Omit scope and section on writes. ",
+                    "When authorized use run.start {item_id,request_id} or run.send {task_id,message,request_id} to continue. ",
+                    "Check task.create-status, run.status or run.request-status before retrying an uncertain write."
+                ).into(),
+                input_schema: work_schema,
             });
-            work_schema["properties"]["capability"] = serde_json::json!({"type":"string","description":"Registered Desktop capability: work or scene. For Work calls, prefer portal_work."});
-            work_schema["properties"]["operation"]["description"] = serde_json::json!("Pass /help alone for Desktop services and current built-in tools. With a capability, omit operation for its catalog or append .help to an operation for exact fields.");
+            client_schema["properties"]["capability"] = serde_json::json!({"type":"string","description":"Use a name from portal_client {}. Use portal_work for Work."});
+            client_schema["properties"]["operation"]["description"] = serde_json::json!("Pass /help alone for Desktop services and current built-in tools. With a capability, omit operation for its catalog or append .help to an operation for exact fields.");
             tools.push(ToolInfo {
                 name: "portal_client".into(),
-                description: "Discover Desktop services with operation=/help, or list registered capability names with {}. Use capability=scene to manage conversations. The main conversation is permanent. Prefer portal_work for Work operations.".into(),
-                input_schema: work_schema,
+                description: "Discover current Desktop capabilities with {} or operation=/help. Pass capability alone to list actions, then operation=group.action.help for inputSchema and toolExample. Execute with operation=group.action and input. Use portal_work for Work.".into(),
+                input_schema: client_schema,
             });
         }
         if self.config.tools.exec {
             tools.push(ToolInfo {
                 name: "portal_exec".to_string(),
-                description: "Execute a shell command. Client releases bundle Python and Node on PATH; sandbox HOME, temp and caches are prepared automatically. Use python3/python or node directly without an environment setup tool. Desktop commands: @context [scene_id] reads recent messages (default: calling scene), @scenes lists conversations, @plugins lists enabled plugins. Use portal_work for Work operations. With background=true it returns a session_id immediately and, when the task finishes, Portal notifies you automatically — you will be woken with the exit code and output, so you can let go of it instead of polling. Prefer background=true for anything slow (builds, tests, long downloads). On Windows, select shell='powershell' and pass the script directly for PowerShell; do not invoke powershell.exe from the default cmd shell.".to_string(),
+                description: "Execute a shell command. Client releases bundle Python and Node on PATH; sandbox HOME, temp and caches are prepared automatically. Use python3/python or node directly without an environment setup tool. Use portal_client for Desktop capabilities and portal_work for Work. With background=true it returns a session_id immediately and, when the task finishes, Portal notifies you automatically — you will be woken with the exit code and output, so you can let go of it instead of polling. Prefer background=true for anything slow (builds, tests, long downloads). On Windows, select shell='powershell' and pass the script directly for PowerShell; do not invoke powershell.exe from the default cmd shell.".to_string(),
                 input_schema: serde_json::json!({
                     "type": "object",
                     "properties": {
@@ -432,6 +465,23 @@ impl ToolHost {
         }
 
         if self.config.tools.file {
+            let manage_fields = serde_json::json!({
+                "action":{"type":"string","enum":["move","mkdir","trash"]},
+                "path":{"type":"string","minLength":1},
+                "destination":{"type":"string","description":"Required for move. Parent must exist."},
+                "expected_sha256":{"type":"string","description":"Version read before moving or trashing."}
+            });
+            tools.push(ToolInfo {
+                name: "portal_file_manage".into(),
+                description: "Move or rename one regular file without replacing the destination, create one directory, or send a file to Desktop system trash. Use operations for up to 16 independently approved steps, stopping at the first failure. Use action=status and request_id to check a recent file write in this Portal session. Unknown means verify on disk before retrying.".into(),
+                input_schema: {
+                    let mut fields = manage_fields.clone();
+                    fields["action"]["enum"] = serde_json::json!(["move","mkdir","trash","status"]);
+                    fields["operations"] = serde_json::json!({"type":"array","minItems":1,"maxItems":16,
+                        "items":{"type":"object","properties":manage_fields,"required":["action","path"],"additionalProperties":false}});
+                    serde_json::json!({"type":"object","properties":fields,"additionalProperties":false})
+                },
+            });
             tools.push(ToolInfo {
                 name: "portal_file_copy".into(),
                 description: "Stage a local input file into the workspace without shell commands or sending binary contents through the model. Copies one regular file up to 128 MiB, never overwrites an existing destination, and returns its path and sha256. Sensitive reads require approval. Default destination is inputs/<filename>.".into(),
@@ -442,7 +492,7 @@ impl ToolHost {
             });
             tools.push(ToolInfo {
                 name: "portal_file_read".to_string(),
-                description: "Read file contents and return sha256 for conflict-aware edits. Returns text for text files, base64 for images. Text output is bounded even with offset/limit; use max_bytes for a smaller context budget. For large files, use offset (0-based line number) and limit to read specific sections instead of portal_exec head/tail.".to_string(),
+                description: "Use include_metadata=true before changing existing text. Pass the returned sha256 as expected_sha256 when editing or saving. Returns text for text files, base64 for images. Text output is bounded even with offset/limit; use max_bytes for a smaller context budget. For large files, use offset (0-based line number) and limit to read specific sections instead of portal_exec head/tail.".to_string(),
                 input_schema: serde_json::json!({
                     "type": "object",
                     "properties": {
@@ -480,6 +530,7 @@ impl ToolHost {
                             "type": "string",
                             "description": "File content. Use real newlines — they pass through correctly. No need for \\n or base64 workarounds for text files."
                         },
+                        "create_only": {"type":"boolean","description":"Require an absent destination. Use for new files."},
                         "append": {
                             "type": "boolean",
                             "description": "If true, append to file instead of overwriting (default: false)"
@@ -680,6 +731,9 @@ impl ToolHost {
             });
         }
 
+        for tool in tools.iter_mut().filter(|tool| file_mutation(&tool.name)) {
+            tool.input_schema["properties"]["request_id"] = serde_json::json!({"type":"string","pattern":"^[A-Za-z0-9_-]{1,80}$","description":"Unique per write. Reuse only with identical arguments in this session. Query portal_file_manage status after disconnect."});
+        }
         tools
     }
 
@@ -695,7 +749,90 @@ impl ToolHost {
         arguments: Value,
         scene_id: Option<&str>,
     ) -> Result<Value> {
-        self.call_with_submission(tool_name, arguments, scene_id, Default::default()).await
+        let caller = CallerContext {
+            scene: scene_id,
+            task: self.approval_task.as_deref(),
+        };
+        if tool_name == "portal_process" && self.config.tools.exec && arguments["action"] != "list" {
+            let session = arguments["session_id"].as_str().context("Missing session_id")?;
+            anyhow::ensure!(
+                self.process_manager.belongs_to_scene(session, caller.scene).await,
+                "Unknown process in this scene"
+            );
+        }
+        if caller.task.is_some() {
+            anyhow::ensure!(
+                !matches!(tool_name, "portal_client" | "portal_work")
+                    && !(tool_name == "portal_exec"
+                        && arguments["command"]
+                            .as_str()
+                            .and_then(client::parse_command)
+                            .is_some()),
+                "Desktop commands are unavailable to subagents"
+            );
+        }
+        if !file_mutation(tool_name) {
+            return self
+                .call_with_submission(tool_name, arguments, scene_id, Default::default())
+                .await;
+        }
+        anyhow::ensure!(self.config.tools.file, "File tools are disabled");
+        let execute = async {
+            if tool_name == "portal_file_manage" {
+                if let Some(batch) = arguments.get("operations") {
+                    let batch = batch
+                        .as_array()
+                        .filter(|rows| (1..=16).contains(&rows.len()))
+                        .context("Expected 1–16 operations")?;
+                    anyhow::ensure!(
+                        arguments
+                            .as_object()
+                            .unwrap()
+                            .keys()
+                            .all(|key| matches!(key.as_str(), "operations" | "request_id")),
+                        "Pass operations or a single action"
+                    );
+                    for row in batch {
+                        file::validate_action(row)?;
+                        anyhow::ensure!(
+                            row.get("request_id").is_none(),
+                            "Set request_id on the batch only"
+                        );
+                    }
+                    let mut rows = vec![];
+                    for row in batch {
+                        match self
+                            .call_with_submission(tool_name, row.clone(), scene_id, Default::default())
+                            .await
+                        {
+                            Ok(value) => rows.push(value["receipt"].clone()),
+                            Err(error) => {
+                                rows.push(serde_json::json!({"status":"failed","message":error.to_string()}));
+                                break;
+                            }
+                        }
+                    }
+                    let failed = rows.last().is_some_and(|row| row["status"] == "failed");
+                    let receipt = serde_json::json!({"results":rows,"skipped":batch.len()-rows.len()});
+                    return Ok(
+                        serde_json::json!({"receipt":receipt,"isError":failed,"content":[{"type":"text","text":receipt.to_string()}]}),
+                    );
+                }
+                file::validate_action(&arguments)?;
+            }
+            self.call_with_submission(tool_name, arguments.clone(), scene_id, Default::default())
+                .await
+        };
+        if arguments.get("request_id").is_none() {
+            return execute.await;
+        }
+        if tool_name == "portal_file_manage" && arguments["action"] == "status" {
+            anyhow::ensure!(
+                arguments.as_object().unwrap().len() == 2,
+                "File status takes only action and request_id"
+            );
+        }
+        self.receipts.run(caller, tool_name, &arguments, execute).await
     }
 
     pub(crate) async fn call_with_submission(
@@ -705,37 +842,9 @@ impl ToolHost {
         scene_id: Option<&str>,
         submission: crate::subagent::work::WorkSubmission,
     ) -> Result<Value> {
-        let (tool_name, arguments) = if matches!(tool_name, "portal_client" | "portal_work") {
-            anyhow::ensure!(self.config.tools.exec, "Desktop capability tools are disabled");
-            anyhow::ensure!(self.client_handler.is_desktop(), "Desktop client unavailable");
-            if tool_name == "portal_client" && arguments.as_object().is_some_and(|args| args.is_empty()) {
-                let result = serde_json::json!({"capabilities":client::CLIENT_CAPABILITIES});
-                return Ok(serde_json::json!({"content":[{"type":"text","text":result.to_string()}]}));
-            }
-            if tool_name == "portal_client" && arguments == serde_json::json!({"operation":"/help"}) {
-                let tools: Vec<_> = self.list_builtin_tools().into_iter().map(|tool| tool.name).collect();
-                let result = serde_json::json!({
-                    "services": {
-                        "scene": "Conversation management: portal_client with capability=scene. Use operation=scene.create.help for field details.",
-                        "context": "Recent messages: portal_exec with command @context [scene_id]. Defaults to the calling scene.",
-                        "plugins": "Discover enabled plugins available to Being: portal_exec with command @plugins.",
-                        "files": "Use the listed portal_file_* tools for local files within the permitted workspace.",
-                        "web": "If listed, portal_web_fetch reads public URLs without local credentials.",
-                        "subagent": format!("If listed, portal_subagent_spawn accepts self-contained tasks with the originating scene_id. {}", subagent::TASK_SCOPE),
-                        "work": "Goals, tasks, execution and delivery: portal_work with {} for help. Reuse the existing task and session for follow-ups.",
-                        "connector": "Search Being Home with kit_search_tools using the exact export without the app prefix and effect=write for changes. If no tool is callable, check diagnostics.enablement or kit_list_installed. Pass installation_id, component_id, connection_id and export to Home's kit_prepare_tool_enablement. On confirmation_required wait for user confirmation, then rediscover tools. Do not request enablement again for the same installation, account and tool while confirmation is pending. Verify uncertain writes before retrying."
-                    },
-                    "built_in_tools": tools,
-                    "scope": "Listed tools reflect this Portal's configuration. Service access, local permissions and user approval still apply."
-                });
-                return Ok(serde_json::json!({"content":[{"type":"text","text":result.to_string()}]}));
-            }
-            let fixed_capability = (tool_name == "portal_work").then_some("work");
-            ("portal_exec", serde_json::json!({"command":client::capability_command(arguments, fixed_capability)?}))
-        } else { (tool_name, arguments) };
         match tool_name {
             "portal_exec" | "portal_process" => anyhow::ensure!(self.config.tools.exec, "Execution tools are disabled"),
-            "portal_file_read" | "portal_file_write" | "portal_file_edit" | "portal_file_list" | "portal_file_copy" => anyhow::ensure!(self.config.tools.file, "File tools are disabled"),
+            "portal_file_read" | "portal_file_write" | "portal_file_edit" | "portal_file_list" | "portal_file_copy" | "portal_file_manage" => anyhow::ensure!(self.config.tools.file, "File tools are disabled"),
             "portal_search" => anyhow::ensure!(self.config.tools.search, "Search is disabled"),
             "portal_web_fetch" => anyhow::ensure!(self.config.tools.web_fetch, "Web fetch is disabled"),
             _ => {},
@@ -757,7 +866,27 @@ impl ToolHost {
             invocation_config.security.permission_mode = crate::config::PermissionMode::Supervised;
             live_permission_mode = true;
         }
+        if let Some(result) = self.call_client_capability(
+            tool_name, &arguments, scene_id, invocation_config.security.permission_mode,
+        ).await? {
+            return Ok(result);
+        }
         let mut plan = security::plan(&invocation_config, tool_name, &arguments)?;
+        // Desktop owns the system trash operation and the single confirmation immediately before it.
+        if tool_name == "portal_file_manage" && arguments["action"] == "trash" && plan.decision != security::Decision::Deny {
+            anyhow::ensure!(self.client_handler.is_desktop(), "System trash requires Desktop");
+            let path = arguments["path"].as_str().context("Missing path")?;
+            let target = file::approval_target(&invocation_config, path, false)?;
+            invocation_config.security.approved_file = Some(target.clone());
+            file::authorize_write(&invocation_config, &target)?;
+            let body = serde_json::json!({"tool":tool_name,"taskId":self.approval_task,"arguments":arguments,
+                "workspace":invocation_config.security.workspace_root,"target":target,"isolation":"file-scope",
+                "supervised": plan.decision == security::Decision::Ask,"livePermissionMode":live_permission_mode});
+            let text = self.client_handler.handle_client_command("file-trash", &body.to_string(), scene_id).await?;
+            let receipt: Value = serde_json::from_str(&text)?;
+            return Ok(serde_json::json!({"receipt":receipt,"content":[{"type":"text","text":text}]}));
+        }
+        let mut reviewed = None;
         let decision = &plan.decision;
         info!(tool = tool_name, mode = ?invocation_config.security.permission_mode,
             decision = ?decision, "tool authorization");
@@ -765,7 +894,13 @@ impl ToolHost {
             security::Decision::Allow => {},
             security::Decision::Deny => anyhow::bail!("Tool denied by permission mode; change permissions in Desktop settings if intended"),
             security::Decision::Ask => loop {
-                let request = serde_json::json!({"tool": tool_name, "arguments": &arguments, "taskId": self.approval_task,
+                let preview = if matches!(tool_name, "portal_file_write" | "portal_file_edit") ||
+                    (tool_name == "portal_file_manage" && arguments["action"] != "mkdir") {
+                    let (guarded, preview) = file::review(&invocation_config, plan.file.as_deref().context("Missing file target")?, tool_name, &arguments).await?;
+                    reviewed = Some(guarded);
+                    preview
+                } else { arguments.clone() };
+                let request = serde_json::json!({"tool": tool_name, "arguments": preview,"destination":plan.destination, "taskId": self.approval_task,
                     "workspace": self.config.security.workspace_root,
                     "isolation": plan.isolation, "target": plan.file, "reason": plan.reason, "livePermissionMode": live_permission_mode});
                 let request = serde_json::to_string(&request)?;
@@ -798,7 +933,8 @@ impl ToolHost {
             }
         }
         // Capabilities are local to this invocation and never mutate the shared host.
-        let mut arguments = arguments;
+        let mut arguments = reviewed.unwrap_or(arguments);
+        if let Some(destination) = plan.destination { arguments["destination"] = serde_json::to_value(destination)?; }
         if let Some(target) = plan.file {
             arguments["path"] = serde_json::to_value(&target)?;
             invocation_config.security.approved_file = Some(target);
@@ -832,30 +968,14 @@ impl ToolHost {
 
         // Built-in tools
         match tool_name {
+            "portal_file_manage" => file::manage(&invocation_config, arguments).await,
             "portal_file_copy" => file::copy(&invocation_config, arguments).await,
-            "portal_exec" => {
-                if !self.config.tools.exec {
-                    anyhow::bail!("portal_exec is disabled in configuration");
-                }
-                if let Some((verb, args)) = arguments
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .and_then(client::parse_command)
-                {
-                    anyhow::ensure!(verb != "security-approve", "Reserved client command");
-                    let text = self
-                        .client_handler
-                        .handle_client_command(verb, args.trim(), scene_id)
-                        .await?;
-                    return Ok(serde_json::json!({"content": [{"type": "text", "text": text}]}));
-                }
-                exec::execute(&invocation_config, &self.process_manager, arguments).await
-            }
+            "portal_exec" => exec::execute(&invocation_config, &self.process_manager, scene_id, arguments).await,
             "portal_process" => {
                 if !self.config.tools.exec {
                     anyhow::bail!("portal_process is disabled in configuration");
                 }
-                process::handle(&self.process_manager, arguments).await
+                process::handle(&self.process_manager, scene_id, arguments).await
             }
             "portal_file_read" => file::read(&invocation_config, arguments).await,
             "portal_file_write" => file::write(&invocation_config, arguments).await,

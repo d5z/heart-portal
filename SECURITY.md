@@ -4,7 +4,7 @@ Portal runs on **your** computer. You control what any connecting being can do.
 
 ## Principle
 
-**Minimum privilege by default.** Portal ships with all tools enabled but sandboxed. You decide the boundaries.
+Town-Client defaults to supervised access. Standalone Portal defaults to full access. Check the effective mode before connecting a Being.
 
 ## Three Layers of Control
 
@@ -40,7 +40,7 @@ Set any to `false` to completely disable that tool category. A being cannot call
 #### Filesystem Sandbox
 
 ```toml
-# All file operations are confined to this directory
+# Default directory for relative paths
 workspace = "/home/me/workspace"
 
 # Or in the [security] section:
@@ -49,9 +49,9 @@ workspace_root = "/home/me/workspace"
 max_file_size = 10485760  # 10MB (default)
 ```
 
-- **Path traversal blocked**: `../` and absolute paths outside workspace are rejected
-- **Symlinks**: Resolved and checked against workspace root
-- A being cannot read `/etc/passwd` or write to `/usr/bin` — only files inside your workspace
+- **Supervised** allows ordinary workspace reads. Outside reads, directory listings and searches require per-call consent, as do sensitive reads and all file mutations. Missing approval fails closed. Paths are resolved again after consent. Recursive searches skip nested links and protected files.
+- **Read-only** rejects outside access and mutations. **Full access** permits host access subject to OS permissions.
+- For Desktop tools, approval covers only this invocation. A listed tool or a provided scene ID cannot grant more access.
 
 #### Exec Sandbox
 
@@ -74,9 +74,9 @@ max_file_size = 5242880  # 5MB
 
 ## What Portal Cannot Do
 
-- **Cannot access files outside workspace** — enforced at path resolution, not just convention
+- **Cannot reuse a supervised file grant** for another request or another canonical target
 - **Cannot escalate privileges** — runs as your user, never as root
-- **Cannot modify its own config** — portal.toml is read at startup
+- **Configuration changes** can take effect on restart. Protect the configuration and local Desktop credentials.
 - **Cannot bypass tool switches** — disabled tools don't exist in the tool list
 - **Cannot see other computers** — Portal only exposes the machine it runs on
 
@@ -106,10 +106,11 @@ token = "one-time-guest-token"
 
 [tools]
 exec = false          # No shell access
-file = true           # Can read/write in guest workspace only
+file = true           # Ordinary workspace reads only in read-only mode
 web_fetch = false     # No network access from your machine
 
 [security]
+permission_mode = "read-only"
 max_file_size = 1048576  # 1MB
 ```
 
@@ -122,6 +123,7 @@ file = true
 web_fetch = false
 
 [security]
+permission_mode = "read-only"
 workspace_root = "/tmp/portal-sandbox"
 max_file_size = 102400  # 100KB
 ```
@@ -132,7 +134,6 @@ max_file_size = 102400  # 100KB
 - **Audit logging**: Persistent record of every tool call
 - **Exec allowlist patterns**: Glob/regex matching, not just exact command names
 - **Rate limiting**: Cap tool calls per minute
-- **Approval mode**: Human confirms each tool call before execution (for high-trust scenarios)
 
 ## Reporting Issues
 

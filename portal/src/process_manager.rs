@@ -40,6 +40,7 @@ pub struct ProcessManager {
 }
 
 pub struct ManagedProcess {
+    scene_id: Option<String>,
     pub session_id: String,
     pub pid: u32,
     pub command: String,
@@ -310,6 +311,7 @@ impl ProcessManager {
             extra_env,
             ExecShell::Default,
             OutputEncoding::Auto.for_shell(ExecShell::Default),
+            None,
         )
         .await
     }
@@ -322,6 +324,7 @@ impl ProcessManager {
         extra_env: &[(String, String)],
         shell: ExecShell,
         output_encoding: OutputEncoding,
+        scene_id: Option<&str>,
     ) -> Result<SessionInfo> {
         validate_exec_allowlist(command, &config.security.exec_allowlist)?;
 
@@ -379,6 +382,7 @@ impl ProcessManager {
 
         // Register before the exit watcher runs, even for very short commands.
         let proc = ManagedProcess {
+            scene_id: scene_id.map(str::to_owned),
             session_id: session_id.clone(),
             pid,
             command: command.to_string(),
@@ -706,10 +710,14 @@ impl ProcessManager {
         Ok(())
     }
 
-    pub async fn list(&self) -> Vec<SessionInfo> {
+    pub async fn belongs_to_scene(&self, id:&str, scene:Option<&str>) -> bool {
+        self.sessions.lock().await.get(id).is_some_and(|s|s.scene_id.as_deref() == scene)
+    }
+
+    pub async fn list(&self, scene:Option<&str>) -> Vec<SessionInfo> {
         let guard = self.sessions.lock().await;
         let mut out = Vec::new();
-        for s in guard.values() {
+        for s in guard.values().filter(|s|s.scene_id.as_deref() == scene) {
             let st = s.status.lock().await.clone();
             let uptime_s = match &st {
                 ProcessStatus::Running => s.started_at.elapsed().as_secs(),

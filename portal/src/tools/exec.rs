@@ -16,6 +16,7 @@ use tracing::debug;
 pub async fn execute(
     config: &PortalConfig,
     process_manager: &Arc<ProcessManager>,
+    scene: Option<&str>,
     arguments: Value,
 ) -> Result<Value> {
     let command = arguments
@@ -59,7 +60,7 @@ pub async fn execute(
 
     if background {
         let info = process_manager
-            .spawn_with_shell(config, command, &workdir, &[], shell, output_encoding)
+            .spawn_with_shell(config, command, &workdir, &[], shell, output_encoding, scene)
             .await?;
         return Ok(serde_json::json!({
             "content": [{
@@ -286,7 +287,7 @@ mod tests {
             crate::heart_callback::HeartCallback::new(),
         ));
         let task = tokio::spawn(async move {
-            execute(&config, &manager, serde_json::json!({"command":"echo ready > ready.txt; (sleep 2; echo leaked > leaked.txt) & wait"})).await
+            execute(&config, &manager, None, serde_json::json!({"command":"echo ready > ready.txt; (sleep 2; echo leaked > leaked.txt) & wait"})).await
         });
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
             while !workspace.join("ready.txt").exists() {
@@ -309,7 +310,7 @@ mod tests {
         ));
         let mut config = PortalConfig::default();
         config.security.workspace_root = std::env::temp_dir();
-        let result = execute(&config, &manager, serde_json::json!({"command":"printf 'START'; i=0; while [ $i -lt 1000 ]; do printf 'noise'; i=$((i+1)); done; printf 'FINAL ERROR' >&2; exit 7", "max_output_bytes":200})).await.unwrap();
+        let result = execute(&config, &manager, None, serde_json::json!({"command":"printf 'START'; i=0; while [ $i -lt 1000 ]; do printf 'noise'; i=$((i+1)); done; printf 'FINAL ERROR' >&2; exit 7", "max_output_bytes":200})).await.unwrap();
         let output = result["content"][0]["text"].as_str().unwrap();
         assert!(output.starts_with("START"));
         assert!(output.contains("FINAL ERROR"));
@@ -329,7 +330,7 @@ mod tests {
         let manager = Arc::new(ProcessManager::new(
             crate::heart_callback::HeartCallback::new(),
         ));
-        let result = execute(&config, &manager, serde_json::json!({"command":"echo started; echo waiting >&2; (sleep 2; echo leaked > leaked.txt) & wait", "timeout_secs":1})).await;
+        let result = execute(&config, &manager, None, serde_json::json!({"command":"echo started; echo waiting >&2; (sleep 2; echo leaked > leaked.txt) & wait", "timeout_secs":1})).await;
         let result = result.unwrap();
         assert_eq!(result["isError"], true);
         assert_eq!(result["failure_code"], "command_timeout");

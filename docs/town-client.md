@@ -42,8 +42,8 @@ cancels the installer and its child processes.
 
 Being can call `portal_client` with `{"operation":"/help"}` to discover Desktop
 services and the built-in tools advertised by this Portal. This read-only lookup
-runs inside Portal without opening a conversation, executing a command or
-granting access. The empty object still returns registered capability names.
+reads the authenticated Desktop registry on every call. The empty object returns
+capability names, descriptions and usage. No user data is read during discovery.
 Pass `{"capability":"scene"}` for the conversation catalog or add
 `"operation":"scene.create.help"` to look up one operation.
 
@@ -52,9 +52,24 @@ Independent tasks start with a separate conversation. The local task environment
 determines tool access. Being should provide only the necessary authorized
 context and keep credentials out of the task brief.
 
-Being uses `portal_work` for Work requests and result lookups. The desktop
-keeps legacy CLI calls available to the parent and routes both formats through
-the same handlers. The task bridge rejects desktop commands inside
+Desktop advertises `capabilityProtocol: 2` in its protected loopback registration.
+Portal sends public operations through the capability runtime. Discovery reads no
+business records. Under supervision the desktop prompts for data access and
+changes, using the existing business confirmation for operations such as task
+deletion. The shell switch still controls execution. Upgrade Portal and Desktop together. A protocol mismatch fails the call.
+Never replay an uncertain mutation. Check the resource owner’s receipt first.
+
+The catalog exposes Work as `tools.work = "portal_work"`. Use `portal_work`
+for Work discovery, requests and result lookups. Calling `portal_client` with
+`capability: "work"` fails before dispatch. The desktop normalizes the Work CLI
+and structured requests against the same action schema before approval.
+
+For a subagent outside the workspace, Portal sends the resolved path to the
+private `workdir-check` host command. Desktop checks the active Being's managed
+directories and registered projects. This check is unavailable as a model tool.
+Disconnects cancel pending calls, including approval waits. The runtime drops
+late results and does not reverse completed commits.
+Use `context.read` for cached messages and `plugins.available` for enabled plugins. The task bridge rejects desktop commands inside
 `portal_exec` even in full-access mode. Shell, file and task-scoped Home web
 tools retain their existing permissions. This check controls access through
 the bridge and provides no additional OS isolation.
