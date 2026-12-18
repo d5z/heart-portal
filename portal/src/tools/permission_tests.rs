@@ -443,7 +443,13 @@ async fn negotiated_work_is_available_without_shell_and_never_uses_its_arguments
     config.tools.exec = false;
     let host = ToolHost::new(&config).with_client_handler(Arc::new(Rpc));
     let tools = host.list_tools().await;
-    assert_eq!(tools.iter().filter(|t|t.name == "portal_work").count(),1);
+    let mut work_tools = tools.iter().filter(|t| t.name == "portal_work");
+    let work = work_tools.next().unwrap();
+    assert!(work_tools.next().is_none());
+    let input = &work.input_schema["properties"]["input"];
+    assert_eq!(input["properties"]["title"]["type"], "string");
+    assert!(input.get("required").is_none());
+    assert!(work.description.contains("goal.create input {title,request_id}"));
     assert!(!tools.iter().any(|t| t.name == "portal_exec"));
     let args = json!({"operation":"task.create.help"});
     let result=host.call_with_scene("portal_work",args,Some("origin")).await.unwrap();

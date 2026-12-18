@@ -349,6 +349,7 @@ impl ToolHost {
             // Keep discovery small. Desktop supplies the exact schema for each action via .help.
             let mut work_schema = client_schema.clone();
             work_schema["properties"]["input"]["properties"] = serde_json::json!({
+                "title":{"type":"string","pattern":"\\S","maxLength":200,"description":"Required for goal.create and task.create. Use the actual goal or task title."},
                 "scope":{"type":"string","enum":["scene","all"],"description":"Only for task.list and task.attention."},
                 "limit":{"type":"integer","minimum":1,"maximum":20},
                 "cursor":{"type":"string","description":"Copy next_cursor from the same query."},
@@ -361,6 +362,7 @@ impl ToolHost {
                 name: "portal_work".into(),
                 description: concat!(
                     "Manage Desktop Work. Use {} for groups, operation=task for its index, task.create.help for inputSchema and toolExample. Pass all arguments together in input. ",
+                    "goal.create input {title,request_id} creates a goal. Use goal.create.help for optional fields. ",
                     "task.list input {\"scope\":\"scene\"} for conversation progress, task.attention for decisions. ",
                     "task.get input {item_id} for a summary. task.create input {title,goal,executor,request_id} saves a to-do. ",
                     "task.update input {item_id,goal} changes requirements. Omit scope and section on writes. ",
