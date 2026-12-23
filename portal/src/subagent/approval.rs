@@ -329,6 +329,7 @@ impl Delivery {
         }
         config.security.workspace_root = project.clone().unwrap_or_else(|| task.workdir.clone());
         config.security.permission_mode = crate::config::PermissionMode::Supervised;
+        let supervised = self.owner.handler().supervise_subagent().await;
         let reusable = match existing.as_ref().map(|e| e.tool.as_str()) {
             None | Some("portal_file_write" | "portal_file_edit") => file::authorize_write(&config, target).is_ok(),
             _ => !file::sensitive_read(&config, target)?,
@@ -362,6 +363,7 @@ impl Delivery {
             }
             let (mut req, ask) = store.prepare(
                 &self.id,
+                supervised,
                 self.grant_route.as_deref().filter(|_| reusable),
                 self.call_id.clone(),
                 batch,
@@ -646,7 +648,7 @@ impl Delivery {
         );
         config.security.workspace_root = req.sandbox_root().to_owned();
         let mode = store.access_mode();
-        let full = mode.full && req.impact() != crate::permissions::Impact::ProtectedReplace;
+        let full = mode.full && !req.supervised && req.impact() != crate::permissions::Impact::ProtectedReplace;
         config.security.permission_mode = if full { crate::config::PermissionMode::FullAccess }
             else { crate::config::PermissionMode::Supervised };
         config.security.approved_file = Some(req.target.clone());

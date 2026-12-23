@@ -272,6 +272,7 @@ mod tests {
         let (req, ask) = store
             .prepare(
                 "task",
+                false,
                 Some("route"),
                 None,
                 None,

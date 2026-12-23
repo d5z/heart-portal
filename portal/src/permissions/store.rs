@@ -99,6 +99,10 @@ pub(crate) struct Request {
     pub existing: Option<Existing>,
     pub id: String,
     pub task: String,
+    // A task-specific ceiling must survive parking and restart. Keep existing
+    // serialized snapshots byte-compatible when no override was requested.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supervised: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -882,7 +886,7 @@ impl Store {
                 if req.impact() == Impact::ProtectedReplace || req.copy_number.is_some() {
                     req.mode_revision = Some(next.revision);
                 } else if next.full {
-                    // A live ordinary request can resume once under the new mode.
+                    // Keep the outstanding decision pending until its own reply arrives.
                     continue;
                 }
             }
@@ -1200,6 +1204,7 @@ impl Store {
     pub fn prepare(
         &self,
         task: &str,
+        supervised: bool,
         route: Option<&str>,
         call_id: Option<String>,
         batch: Option<&str>,
@@ -1230,6 +1235,7 @@ impl Store {
                 .unwrap_or(target),
         )?;
         let mut req = Request {
+            supervised,
             mode_revision: None,
             sandbox_grant: Default::default(),
             task_access: None,
@@ -1411,7 +1417,7 @@ impl Store {
             "Decision expired"
         );
         // Never extend one exclusive creation to other names in the directory.
-        if !self.access_mode().full && !borrowed && answer != Answer::UpgradeFolder && (answer == Answer::Always || (allow && req.existing.is_some())) {
+        if (req.supervised || !self.access_mode().full) && !borrowed && answer != Answer::UpgradeFolder && (answer == Answer::Always || (allow && req.existing.is_some())) {
             let scope = req.scope();
             ensure!(
                 answer != Answer::Always || scope.is_some(),
@@ -1440,8 +1446,9 @@ impl Store {
     fn check_operation(&self, db: &Connection, req: &Request) -> Result<Decision> {
         let mode = self.access_mode();
         ensure!(req.mode_revision.is_none_or(|v| v == mode.revision), "File confirmation expired");
-        let choice = self.file_policy(db, &req.target, req.impact(), mode.full)?.unwrap_or(Decision::Ask);
-        if mode.full && req.impact() != Impact::ProtectedReplace {
+        let full = mode.full && !req.supervised;
+        let choice = self.file_policy(db, &req.target, req.impact(), full)?.unwrap_or(Decision::Ask);
+        if full && req.impact() != Impact::ProtectedReplace {
             if let Some(destination) = req.destination() { self.check_path(destination)?; }
             return Ok(choice);
         }
@@ -1579,6 +1586,7 @@ mod tests {
             let target = self.workspace.join("result");
             store.prepare(
                 task,
+                false,
                 Some("route"),
                 None,
                 None,
@@ -1763,7 +1771,7 @@ mod tests {
         item.rule = Some(Rule::Read);
         store.save(0, &[folder, item])?;
         let info = Existing::capture("portal_file_write", &path, None, Impact::Modify)?;
-        let (req, ask) = store.prepare("task", Some("route"), None, None, Some(info),
+        let (req, ask) = store.prepare("task", false, Some("route"), None, None, Some(info),
             &fx.workspace, &path, None, json!({"path":path}))?;
         assert!(ask && !req.shareable(&store)?);
         refresh(&store, &req).await?;
@@ -1775,7 +1783,7 @@ mod tests {
         let store = fx.open();
         let prepare = |task, tool, impact| {
             let info = Existing::capture(tool, &path, None, impact)?;
-            store.prepare(task, Some("route"), None, None, Some(info),
+            store.prepare(task, false, Some("route"), None, None, Some(info),
                 &fx.workspace, &path, None, json!({"path":path, "append":impact == Impact::Append}))
         };
         if let Ok((_, ask)) = prepare("task", "portal_file_edit", Impact::Modify) {
@@ -1801,7 +1809,7 @@ mod tests {
         fs::write(&path, "before")?;
         for (tool, batch) in [("portal_file_write", None), ("portal_file_edit", Some("batch"))] {
             let info = Existing::capture(tool, &path, None, Impact::Modify)?;
-            let (req, ask) = store.prepare("task", Some("route"), None, batch, Some(info),
+            let (req, ask) = store.prepare("task", false, Some("route"), None, batch, Some(info),
                 &fx.workspace, &path, None, json!({"path":path}))?;
             assert!(!ask && req.impact() == Impact::Modify);
             let saved = serde_json::to_string(&req)?;
@@ -1826,7 +1834,7 @@ mod tests {
         let store = fx.open();
         let path = fx.workspace.join("document");
         fs::write(&path,"a")?;
-        let (req,ask) = store.prepare("task",Some("route"),None,None,
+        let (req,ask) = store.prepare("task",false,Some("route"),None,None,
             Some(Existing::capture("portal_file_edit",&path,None,Impact::ProtectedReplace)?),&fx.workspace,&path,None,json!({"path":path}))?;
         assert!(ask);
         store.change_access_mode(0,true).await?;
@@ -1852,10 +1860,32 @@ mod tests {
             store.change_access_mode(0,true).await?;
             assert_eq!(store.evaluate(&path,Impact::ProtectedReplace)?,Some(Decision::Deny));
             for batch in [None,Some("batch")] {
-                assert!(store.prepare("task",Some("route"),None,batch,
+                assert!(store.prepare("task",false,Some("route"),None,batch,
                     Some(Existing::capture("portal_file_edit",&path,None,Impact::ProtectedReplace)?),&fx.workspace,&path,None,json!({"path":path})).is_err());
             }
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn executor_supervision_survives_full_access_and_restart() -> Result<()> {
+        let fx = Fixture::new();
+        let store = fx.open();
+        store.change_access_mode(0, true).await?;
+        let target = fx.workspace.join("report");
+        let (req, ask) = store.prepare(
+            "restricted", true, Some("route"), None, None, None,
+            &fx.workspace, &target, None,
+            json!({"path":target,"content":"report","create_only":true}),
+        )?;
+        assert!(ask);
+        assert!(store.claim(&req).is_err());
+        drop(store);
+        let store = fx.open();
+        let (restored, approved) = store.waiting()?.pop().unwrap();
+        assert!(restored.supervised && !approved);
+        assert!(store.needs_review(&restored)?);
+        assert!(!fx.prepare(&store, "inherited")?.1);
         Ok(())
     }
 
@@ -1918,7 +1948,7 @@ mod tests {
             let target = fx.workspace.join(format!("output-{name}"));
             fs::write(&source, name).unwrap();
             let existing = Existing::capture("portal_file_copy", &source, Some(target.clone()), Impact::Read).unwrap();
-            store.prepare(task, Some("route"), Some(name.to_owned()), None, Some(existing), &fx.workspace,
+            store.prepare(task, false, Some("route"), Some(name.to_owned()), None, Some(existing), &fx.workspace,
                 &source, None, json!({"path":source,"destination":target})).unwrap().0
         };
         let a = prepare("first", "task");
@@ -1946,7 +1976,7 @@ mod tests {
         let parent = fx.workspace.join("stage");
         let target = parent.join("result");
         let existing = Existing::capture("portal_file_copy", &source, Some(target.clone()), Impact::Read).unwrap();
-        let (original, ask) = store.prepare("task", Some("route"), None, None, Some(existing),
+        let (original, ask) = store.prepare("task", false, Some("route"), None, None, Some(existing),
             &fx.workspace, &source, None, json!({"path":source,"destination":target})).unwrap();
         assert!(ask);
         fs::create_dir(&parent).unwrap();
@@ -2010,6 +2040,7 @@ mod tests {
             store
                 .prepare(
                     "task",
+                    false,
                     Some("route"),
                     Some(name.to_owned()),
                     Some("batch"),
@@ -2124,6 +2155,7 @@ mod tests {
             let (_, asked) = store
                 .prepare(
                     task,
+                    false,
                     route,
                     None,
                     None,
@@ -2153,7 +2185,7 @@ mod tests {
         let store = fx.open();
         let target = fx.workspace.join("output");
         let body = "x".repeat(crate::tools::APPROVAL_LIMIT + 1);
-        let (req, ask) = store.prepare("write", Some("route"), None, None, None,
+        let (req, ask) = store.prepare("write", false, Some("route"), None, None, None,
             &fx.workspace, &target, None,
             json!({"path":target,"content":body,"create_only":true}))?;
         assert!(ask && req.shareable(&store)?);
@@ -2192,6 +2224,7 @@ mod tests {
             store
                 .prepare(
                     task,
+                    false,
                     Some("route"),
                     None,
                     None,
@@ -2336,6 +2369,7 @@ mod tests {
         assert!(store
             .prepare(
                 "expired",
+                false,
                 Some("route"),
                 None,
                 None,
