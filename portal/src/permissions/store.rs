@@ -259,6 +259,22 @@ impl Request {
             _ => Impact::Read,
         }
     }
+    // Ordinary edits share the chat review scope, independent of the editor.
+    // The ledger index already includes the subject and task.
+    fn edit_review_key(&self, mode_revision: i64) -> Result<Option<String>> {
+        let (Some(existing), Some(Rule::Edit), None) =
+            (&self.existing, self.impact().file_rule(), self.destination())
+        else {
+            return Ok(None);
+        };
+        let entry = Entry {
+            path: self.target.clone(),
+            object: existing.object.clone(),
+            rule: Some(Rule::Edit),
+        };
+        Ok(Some(serde_json::to_string(&entry.review_key(self.revision, mode_revision))?))
+    }
+
     fn scope(&self) -> Option<Scope> {
         let route = self.route.as_ref().filter(|key| !key.is_empty())?;
         let (object, path, operation) = match (self.impact(), &self.existing) {
@@ -859,6 +875,8 @@ impl Store {
     ) -> Result<()> {
         // Retain the original step. A reply to its previous view can no longer win.
         // Never convert a still-open request to a submission on a settings save.
+        // A mode change is published only after this transaction commits.
+        let mode_revision = mode.unwrap_or_else(|| self.access_mode()).revision;
         for (mut req, approved) in self.outstanding(tx)? {
             if let Some(next) = mode {
                 if req.impact() == Impact::ProtectedReplace || req.copy_number.is_some() {
@@ -875,8 +893,10 @@ impl Store {
                 "pending"
             };
             tx.execute(
-                "UPDATE operations SET snapshot=?,state=? WHERE subject=? AND id=?",
-                params![serde_json::to_string(&req)?, state, self.subject, req.id],
+                "UPDATE operations SET snapshot=?,state=?,target=COALESCE(?,target)
+                 WHERE subject=? AND id=?",
+                params![serde_json::to_string(&req)?, state, req.edit_review_key(mode_revision)?,
+                    self.subject, req.id],
             )?;
         }
         Ok(())
@@ -1236,13 +1256,8 @@ impl Store {
         }
         let decision = self.check_operation(&tx, &req)?;
         let ask = decision != Decision::Allow;
-        // Same scope as chat. The task and subject are part of the unique
-        // index. Copies and protected confirmations keep their own targets.
-        let key = if let (Some(existing), Some(Rule::Edit), None) =
-            (&req.existing, req.impact().file_rule(), req.destination())
-        {
-            let entry = Entry { path: req.target.clone(), object: existing.object.clone(), rule: Some(Rule::Edit) };
-            serde_json::to_string(&entry.review_key(req.revision, self.access_mode().revision))?
+        let key = if let Some(key) = req.edit_review_key(self.access_mode().revision)? {
+            key
         } else if req.existing.is_some() {
             serde_json::to_string(&(req.tool(), target, req.destination()))?
         } else {
@@ -1709,8 +1724,35 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn ordinary_file_refusal_follows_access_not_the_editor() -> Result<()> {
+    #[tokio::test]
+    async fn ordinary_file_refusal_follows_access_not_the_editor() -> Result<()> {
+        check_file_refusal(async |_, _| Ok(())).await
+    }
+
+    #[tokio::test]
+    async fn resumed_file_refusal_after_unrelated_rule_change() -> Result<()> {
+        check_file_refusal(async |store, pending| {
+            let other = pending.workspace.join("another-folder");
+            fs::create_dir(&other)?;
+            let mut entry = store.inspect(&other)?;
+            entry.rule = Some(Rule::Read);
+            store.save(pending.revision, &[entry])?;
+            assert!(store.answer(pending, Answer::Deny).is_err());
+            Ok(())
+        }).await
+    }
+
+    #[tokio::test]
+    async fn resumed_file_refusal_after_returning_to_standard_access() -> Result<()> {
+        check_file_refusal(async |store, pending| {
+            store.change_access_mode(store.access_mode().revision, true).await?;
+            store.change_access_mode(store.access_mode().revision, false).await?;
+            assert!(store.answer(pending, Answer::Deny).is_err());
+            Ok(())
+        }).await
+    }
+
+    async fn check_file_refusal(refresh: impl std::ops::AsyncFnOnce(&Store, &Request) -> Result<()>) -> Result<()> {
         let fx = Fixture::new();
         let store = fx.open();
         let path = fx.workspace.join("report");
@@ -1724,7 +1766,11 @@ mod tests {
         let (req, ask) = store.prepare("task", Some("route"), None, None, Some(info),
             &fx.workspace, &path, None, json!({"path":path}))?;
         assert!(ask && !req.shareable(&store)?);
-        store.answer(&req, Answer::Deny)?;
+        refresh(&store, &req).await?;
+        let (resumed, approved) = store.waiting()?.remove(0);
+        assert!(!approved && resumed.id == req.id);
+        assert_eq!(resumed.revision, store.current_revision()?);
+        store.answer(&resumed, Answer::Deny)?;
         drop(store);
         let store = fx.open();
         let prepare = |task, tool, impact| {
@@ -1732,7 +1778,10 @@ mod tests {
             store.prepare(task, Some("route"), None, None, Some(info),
                 &fx.workspace, &path, None, json!({"path":path, "append":impact == Impact::Append}))
         };
-        assert!(prepare("task", "portal_file_edit", Impact::Modify).is_err());
+        if let Ok((_, ask)) = prepare("task", "portal_file_edit", Impact::Modify) {
+            panic!("repeat edit accepted after denial, ask={ask}");
+        }
+        assert!(!store.has_waiting("task")?);
         assert!(prepare("task", "portal_file_write", Impact::Append).is_err());
         assert!(prepare("other", "portal_file_edit", Impact::Modify)?.1);
         assert!(!prepare("task", "portal_file_read", Impact::Read)?.1);
