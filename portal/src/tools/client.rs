@@ -59,6 +59,37 @@ fn command_call(command: &str) -> Result<Option<serde_json::Value>> {
     }))
 }
 
+// Match only static Work documentation. In particular, a resource read
+// through @work or the compatibility CLI still needs a verified submission.
+fn work_documentation(call: &Value) -> bool {
+    if call["capability"] != "work" {
+        return false;
+    }
+    if call["operation"] == "goal.plan" {
+        return true;
+    }
+    let Some(command) = call["command"].as_str() else {
+        return false;
+    };
+    if matches!(command, "plan" | "help" | "--help" | "cli") {
+        return true;
+    }
+    let Some(args) = command.strip_prefix("cli ").or_else(|| command.strip_prefix("tool ")) else {
+        return false;
+    };
+    if !args.is_ascii() {
+        return false;
+    }
+    let mut words = args.split_ascii_whitespace();
+    matches!(
+        (words.next(), words.next(), words.next(), words.next()),
+        (Some(_), None, None, None)
+            | (Some("goal"), Some("plan"), None, None)
+            | (Some(_), Some("--help"), None, None)
+            | (Some(_), Some(_), Some("--help"), None)
+    )
+}
+
 fn parse_capability(
     arguments: serde_json::Value,
     fixed_capability: Option<&str>,
@@ -274,10 +305,11 @@ impl super::ToolHost {
                 .is_none_or(|v| v == "use_default"),
             "Client commands do not support shell escalation"
         );
-        let discovery = tool_name != "portal_exec"
-            && call["operation"]
-                .as_str()
-                .is_none_or(|op| !op.contains('.') || op.ends_with(".help"));
+        let discovery = work_documentation(&call)
+            || (tool_name != "portal_exec"
+                && call["operation"]
+                    .as_str()
+                    .is_none_or(|op| !op.contains('.') || op.ends_with(".help")));
         anyhow::ensure!(
             discovery || mode != PermissionMode::ReadOnly,
             "Tool denied by permission mode"
@@ -654,6 +686,30 @@ mod tests {
     use crate::{config::PortalConfig, tools::ToolHost};
     use serde_json::json;
     use std::sync::Arc;
+
+    #[test]
+    fn work_help_is_static_but_account_reads_require_a_source() -> Result<()> {
+        for operation in ["goal.plan", "goal.list", "task.create"] {
+            let call = parse_capability(json!({"operation":operation}), Some("work"))?;
+            assert_eq!(work_documentation(&call), operation == "goal.plan");
+        }
+        for (command, expected) in [
+            ("heart-portal work", true),
+            ("heart-portal work task --help", true),
+            ("heart-portal work task get --help", true),
+            ("heart-portal work goal plan", true),
+            ("heart-portal work goal list", false),
+            ("heart-portal work task get task_id", false),
+            ("heart-portal work task create --input {} --help", false),
+            ("@work goals", false),
+            ("@work", false),
+            ("@scenes", false),
+        ] {
+            let call = command_call(command)?.unwrap();
+            assert_eq!(work_documentation(&call), expected, "{command}");
+        }
+        Ok(())
+    }
 
     struct Echo;
     impl ClientHandler for Echo {

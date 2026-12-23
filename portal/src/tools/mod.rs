@@ -1590,6 +1590,9 @@ impl ToolHost {
         if let (Some((mut choices, entry, mode, revision)), Some(store), None) =
             (file_choice, store, host_mode)
         {
+            // Explicit approval after elevation still applies only to this file.
+            // Validate the accepted mode without switching to a host-wide grant.
+            let mode = approved_mode.unwrap_or(mode);
             store.watch_access(mode)?;
             if let Some(reviewed) = &reviewed { reviewed.check(&entry.path)?; }
             if remember_file {
