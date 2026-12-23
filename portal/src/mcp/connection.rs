@@ -409,6 +409,7 @@ impl McpConnection {
         method: &str,
         params: Value,
         timeout: Duration,
+        can_submit: impl FnOnce() -> bool + Send,
     ) -> Result<Value> {
         let request = JsonRpcRequest::new(method, params, &self.next_id);
         let request_id = request
@@ -422,7 +423,7 @@ impl McpConnection {
             // request is rejected, or cleanup will see and cancel it.
             if !self.is_alive() {
                 anyhow::bail!(
-                    "MCP server '{}': the kit process exited or closed stdout",
+                    "MCP server '{}' stopped or closed stdout before submission",
                     self.config.name
                 );
             }
@@ -452,6 +453,15 @@ impl McpConnection {
 
         let write = tokio::time::timeout(Duration::from_secs(5), async {
             let mut writer = self.writer.lock().await;
+            if !self.is_alive() {
+                return Err(RequestRejected("Tool disabled or disconnected before submission").into());
+            }
+            // Connection setup and the writer queue can outlive a single
+            // permission. Reject before writing, without cancelling a peer.
+            if !can_submit() {
+                pending_guard.cancellable = false;
+                return Err(RequestRejected("Operation permission changed before submission").into());
+            }
             pending_guard.writing = true;
             let write_result = async {
                 writer
@@ -475,11 +485,17 @@ impl McpConnection {
             Ok(())
         })
         .await;
-        if !matches!(write, Ok(Ok(()))) {
-            self.responses.lock().unwrap().remove(&request_id);
-            // A cancelled partial JSON line cannot safely be resumed/retried.
-            self.abort();
-            anyhow::bail!("MCP request write failed or timed out");
+        match write {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) if error.is::<RequestRejected>() => return Err(error),
+            Err(_) if !pending_guard.writing => {
+                return Err(RequestRejected("MCP writer busy. Request not submitted").into());
+            }
+            _ => {
+                // A partial JSON line cannot safely be resumed or retried.
+                self.abort();
+                anyhow::bail!("MCP write interrupted. Submission and process exit unconfirmed. Check the destination before retrying.");
+            }
         }
 
         pending_guard.writing = false;
@@ -488,7 +504,7 @@ impl McpConnection {
                 let state = if self.is_alive() {
                     "response receiver was dropped"
                 } else {
-                    "the kit process exited or closed stdout"
+                    "tool disconnected after submission. Process exit and effects unconfirmed. Check the destination before retrying."
                 };
                 format!(
                     "Response channel closed for MCP server '{}': {}",
@@ -518,7 +534,7 @@ impl McpConnection {
     }
 
     async fn request(&self, method: &str, params: Value) -> Result<Value> {
-        self.request_with_timeout(method, params, DEFAULT_RPC_TIMEOUT)
+        self.request_with_timeout(method, params, DEFAULT_RPC_TIMEOUT, || true)
             .await
     }
 
@@ -618,7 +634,9 @@ impl McpConnection {
     }
 
     /// Call a tool on this server.
-    pub async fn call_tool(&self, tool_name: &str, arguments: Value) -> Result<Value> {
+    pub async fn call_tool(
+        &self, tool_name: &str, arguments: Value, can_submit: impl FnOnce() -> bool + Send,
+    ) -> Result<Value> {
         debug!(
             "Calling tool '{}' on MCP server '{}'",
             tool_name, self.config.name
@@ -632,6 +650,7 @@ impl McpConnection {
                     "arguments": arguments
                 }),
                 TOOL_CALL_TIMEOUT,
+                can_submit,
             )
             .await?;
 
@@ -659,6 +678,7 @@ impl McpConnection {
     /// Synchronous ownership cleanup remains available when async tasks stall.
     pub(crate) fn abort(&self) {
         self.alive.store(false, Ordering::SeqCst);
+        self.responses.lock().unwrap().clear();
         if let Some(owner) = &self.owner {
             owner.terminate();
         }
@@ -844,7 +864,7 @@ mod tests {
             let calling = connection.clone();
             let task =
                 tokio::spawn(
-                    async move { calling.call_tool("example", serde_json::json!({})).await },
+                    async move { calling.call_tool("example", serde_json::json!({}), || true).await },
                 );
             let mut line = String::new();
             tokio::time::timeout(Duration::from_secs(1), peer.read_line(&mut line))
@@ -861,13 +881,62 @@ mod tests {
             connection.request_with_timeout(
                 "tools/call",
                 serde_json::json!({}),
-                Duration::from_millis(10)
+                Duration::from_millis(10), || true,
             ),
             peer.read_line(&mut line),
         );
         assert!(result.unwrap_err().is::<RequestTimeout>());
         assert!(connection.responses.lock().unwrap().is_empty());
         assert!(connection.is_alive());
+
+        // A single grant may be revoked without shutting down the connection.
+        {
+            use crate::permissions::{operations::Operation, Store};
+            let root = crate::kits::tests::TestKits::new();
+            let store = Store::open(&root.0.join("registration"), "a".repeat(64)).unwrap();
+            let task = crate::tools::exec::TaskAccess::default();
+            let operation = Operation::new(&store, None, &task.operations, "scene", &root.0,
+                ("example", (), &serde_json::json!({})), None).unwrap();
+            operation.review(false, async { Ok("allow-always".into()) }).await.unwrap();
+            let saved = store.saved_grants().unwrap();
+            let lock = connection.writer.lock().await;
+            operation.check().unwrap();
+            let queued = connection.call_tool("example", serde_json::json!({}), || operation.check().is_ok());
+            tokio::pin!(queued);
+            tokio::select! {
+                biased;
+                result = &mut queued => panic!("writer was locked: {result:?}"),
+                _ = tokio::task::yield_now() => {}
+            }
+            store.change_grant(saved["operations"][0]["id"].as_str().unwrap(),
+                store.current_revision().unwrap(), None).unwrap();
+            drop(lock);
+            let mut line = String::new();
+            tokio::select! {
+                result = &mut queued => assert!(result.unwrap_err().is::<RequestRejected>()),
+                _ = peer.read_line(&mut line) => panic!("revoked request reached the writer"),
+            }
+            assert!(connection.responses.lock().unwrap().is_empty());
+            assert!(connection.is_alive());
+        }
+
+        // Revocation while queued behind the writer cannot send even one byte.
+        let lock = connection.writer.lock().await;
+        let queued = connection.call_tool("queued", serde_json::json!({}), || true);
+        tokio::pin!(queued);
+        tokio::select! {
+            biased;
+            result = &mut queued => panic!("writer was locked: {result:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert_eq!(connection.responses.lock().unwrap().len(), 1);
+        connection.abort();
+        drop(lock);
+        assert!(queued.await.unwrap_err().is::<RequestRejected>());
+        assert!(connection.responses.lock().unwrap().is_empty());
+        let mut line = String::new();
+        assert!(tokio::time::timeout(Duration::from_millis(20), peer.read_line(&mut line)).await.is_err());
+        assert!(line.is_empty());
     }
 
     #[tokio::test]
@@ -904,7 +973,7 @@ mod tests {
         // must not make a new request wait for the normal ten-minute timeout.
         let error = tokio::time::timeout(
             Duration::from_secs(1),
-            connection.call_tool("example", serde_json::json!({})),
+            connection.call_tool("example", serde_json::json!({}), || true),
         )
         .await
         .expect("closed reader must fail immediately")
@@ -959,6 +1028,7 @@ mod tests {
                 "tools/call",
                 serde_json::json!({"name": "ping", "arguments": {}}),
                 Duration::from_secs(5),
+                || true,
             )
             .await;
         connection.shutdown().await.unwrap();

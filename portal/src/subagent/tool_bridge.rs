@@ -11,6 +11,8 @@ use subtle::ConstantTimeEq;
 const ALLOWED: &[&str] = &["portal_exec", "portal_process", "portal_file_read", "portal_file_copy", "portal_file_write", "portal_file_edit", "portal_file_list", "portal_search", "portal_web_fetch", "portal_screenshot"];
 
 const MAX_CONCURRENT_TOOL_CALLS: usize = 32;
+const MAX_REQUEST_BYTES: usize = 1_048_576;
+pub(super) const BATCH_FILES: &[&str] = &["portal_file_read","portal_file_write","portal_file_list","portal_search"];
 // A single desktop Portal serves one Being. Home admission is shared by its tasks.
 static HOME_LOOKUP_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
@@ -30,7 +32,7 @@ fn tool_prompt_metadata(name: &str) -> (Option<String>, Vec<String>) {
     let (snippet, guidelines): (&str, &[&str]) = match name {
         "portal_search" => (
             "Search workspace files with Rust regex (skips node_modules/.git/target by default)",
-            &["Prefer portal_search and portal_file_list over shell grep/find/ls for fast workspace exploration."],
+            &[crate::tools::PROJECT_SCOPE_HINT],
         ),
         "portal_file_list" => ("List directory entries with sizes and modification timestamps", &[]),
         "portal_file_read" => (
@@ -46,7 +48,8 @@ fn tool_prompt_metadata(name: &str) -> (Option<String>, Vec<String>) {
         "portal_file_copy" => ("Stage a local binary or large input file into the workspace without reading it into context", &[]),
         "portal_exec" => (
             "Execute shell commands (bundled Python 3 and Node.js are on PATH; supports background=true)",
-            &["Use python3 or node directly in portal_exec when computation or verification is needed; use background=true with portal_process for long-running servers or builds."],
+            &["Use python3 or node directly in portal_exec when computation or verification is needed; use background=true with portal_process for long-running servers or builds.",
+              "For an external project, set workdir to its absolute project directory. A shell cd or command-line directory flag cannot select a sandbox. Build in place instead of staging copies."],
         ),
         "portal_process" => ("List, poll, read logs, write stdin, or kill background shell sessions", &[]),
         "portal_web_fetch" => ("Fetch text or JSON content from a specific URL", &[]),
@@ -76,9 +79,10 @@ pub struct ToolBridge {
     pub web_prompt: Option<String>,
     task: JoinHandle<()>,
     host: ToolHost,
+    device_task: Option<(Arc<dyn ClientHandler>, String)>,
 }
 impl ToolBridge {
-    pub fn start(mut config: PortalConfig, handler: Arc<dyn ClientHandler>, scene: Option<String>, session_id: String, directory: PathBuf, research_id: Option<String>)
+    pub fn start(mut config: PortalConfig, handler: Arc<dyn ClientHandler>, scene: Option<String>, session_id: String, directory: PathBuf, research_id: Option<String>, delivery: Option<super::ledger::Delivery>)
         -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Self>> + Send>> {
       Box::pin(async move {
         config.subagent.enabled = false;
@@ -86,13 +90,18 @@ impl ToolBridge {
         config.kits_enabled = false;
         config.tools.custom_tools_enabled = false;
         let runtime = crate::tools::status::RuntimeStatus::for_bridge(&config);
-        let host = ToolHost::new_with_runtime(&config, runtime).with_client_handler(handler.clone());
+        let mut host = ToolHost::new_with_runtime(&config, runtime).with_client_handler(handler.clone());
+        host.delivery = delivery;
+        let device_task = host.delivery.as_ref()
+            .and_then(|delivery| delivery.device_task(scene.as_deref()))
+            .filter(|_| handler.is_desktop() && handler.permissions().is_some()).cloned();
         let mut definitions: Vec<_> = host.list_tools().await.into_iter()
-            .filter(|tool| ALLOWED.contains(&tool.name.as_str())
+            .filter(|tool| (ALLOWED.contains(&tool.name.as_str())
+                || (device_task.is_some() && crate::tools::is_device_tool(&tool.name)))
                 && security::decide(config.security.permission_mode, &tool.name) != Decision::Deny)
             .map(|mut tool| {
                 if tool.name == "portal_exec" {
-                    tool.description = "Run a shell command in the task workspace. Desktop commands are unavailable. Use shell='powershell' for PowerShell on Windows. Background commands return a session_id for portal_process.".into();
+                    tool.description = format!("Run a shell command in the task workspace. Desktop commands are unavailable. Use shell='powershell' for PowerShell on Windows. Background commands return a session_id for portal_process. {}", crate::tools::PROJECT_SCOPE_HINT);
                     tool.input_schema["properties"]["max_output_bytes"]["description"] =
                         json!("Foreground output budget in UTF-8 bytes (default 16000); request more only if needed.");
                 }
@@ -142,74 +151,143 @@ impl ToolBridge {
             if tool.prompt_guidelines.is_empty() { tool.prompt_guidelines = guidelines; }
             tool
         }));
+        // Only expose the device tools announced for this task. The host
+        // rechecks the live device policy when an operation runs.
+        let devices = Arc::new(definitions.iter()
+            .filter(|tool| crate::tools::is_device_tool(&tool.name))
+            .map(|tool| tool.name.clone()).collect::<std::collections::HashSet<_>>());
         let web = Arc::new(web);
         tokio::fs::create_dir_all(&directory).await?;
         let extension = directory.join(format!("tool-bridge-{}.mjs", uuid::Uuid::new_v4()));
-        let source = include_str!("tool_bridge.mjs").replace("/*PORTAL_TOOL_DEFINITIONS*/[]", &serde_json::to_string(&definitions)?);
+        let batch = (host.delivery.is_some() && handler.permissions().is_some()).then(||json!({
+            "limit":MAX_CONCURRENT_TOOL_CALLS,"bytes":MAX_REQUEST_BYTES,"tools":BATCH_FILES
+        }));
+        let source = include_str!("tool_bridge.mjs")
+            .replace("/*PORTAL_FILE_BATCH*/null",&serde_json::to_string(&batch)?)
+            .replace("/*PORTAL_TOOL_DEFINITIONS*/[]", &serde_json::to_string(&definitions)?);
         tokio::fs::write(&extension, source).await?;
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
         let expected = token.clone();
         let cleanup_host = host.clone();
+        let device_task = if let (Some(task), Some(store)) = (device_task, handler.permissions()) {
+            store.register_device_task(&task);
+            let disabled = crate::tools::disabled_devices_for(&task.brief, store);
+            if !disabled.is_empty() {
+                let notice = json!({"id":task.task_id, "task":true, "disabledDevices":disabled});
+                if handler.handle_client_command("device-action", &notice.to_string(), scene.as_deref()).await.is_err() {
+                    tracing::warn!("Could not display device permission notice");
+                }
+            }
+            Some((handler.clone(), task.task_id.clone()))
+        } else { None };
         let task = tokio::spawn(async move {
             let mut calls = JoinSet::new();
             loop {
                 tokio::select! {
                     connection = listener.accept(), if calls.len() < MAX_CONCURRENT_TOOL_CALLS => {
-                        let Ok((stream, _)) = connection else { break; };
-                        let host = host.clone(); let token = expected.clone(); let scene = scene.clone();
+                        let Ok((stream, _)) = connection else { tracing::warn!("Task tool listener failed"); break; };
+                        let mut host = host.clone(); let token = expected.clone(); let scene = scene.clone();
                         let handler = handler.clone(); let web = web.clone(); let session_id = session_id.clone();
                         let research_id = research_id.clone();
+                        let devices = devices.clone();
                         calls.spawn(async move {
+                            let task_id = host.delivery.as_ref().map(|d| d.task_id()).unwrap_or(&session_id).to_owned();
                             let (read, mut write) = stream.into_split();
                             let mut reader = BufReader::new(read);
                             let mut line = String::new();
                             let parsed = tokio::time::timeout(std::time::Duration::from_secs(5),
-                                (&mut reader).take(1_048_577).read_line(&mut line)).await;
-                            if !matches!(parsed, Ok(Ok(_))) || line.len() > 1_048_576 || !line.ends_with('\n') { return; }
-                            let value: Value = match serde_json::from_str(&line) { Ok(v) => v, Err(_) => return };
+                                (&mut reader).take(MAX_REQUEST_BYTES as u64 + 1).read_line(&mut line)).await;
+                            if !matches!(parsed, Ok(Ok(_))) || line.len() > MAX_REQUEST_BYTES || !line.ends_with('\n') {
+                                tracing::warn!(%task_id, "Task tool request incomplete or oversized"); return;
+                            }
+                            let value: Value = match serde_json::from_str(&line) { Ok(v) => v, Err(_) => { tracing::warn!(%task_id, "Invalid task tool JSON"); return; } };
                             let provided = value["token"].as_str().unwrap_or("");
-                            if !bool::from(provided.as_bytes().ct_eq(token.as_bytes())) { return; }
+                            if !bool::from(provided.as_bytes().ct_eq(token.as_bytes())) { tracing::warn!(%task_id, "Task tool authentication failed"); return; }
                             let name = value["tool"].as_str().unwrap_or("");
                             let home_tool = web.tools.iter().any(|tool| tool.name == name);
-                            if (!home_tool && !ALLOWED.contains(&name)) || (home_only && name == "portal_web_fetch")
-                                || !value["arguments"].is_object() { return; }
+                            let batch = value["fileCalls"].as_array();
+                            if batch.is_none() && ((!home_tool && !ALLOWED.contains(&name) && !devices.contains(name))
+                                || (home_only && name == "portal_web_fetch") || !value["arguments"].is_object()) { tracing::warn!(%task_id, "Invalid task tool request"); return; }
+                            let tool = if batch.is_some() { "file-batch" } else if home_tool { "home-web" } else { name };
                             let mut closed = [0];
                             let result = tokio::select! {
                                 result = async {
-                                    if home_tool {
+                                    if let (Some(delivery), Some(store)) = (&host.delivery, handler.permissions()) {
+                                        delivery.check_workspace(store).await?;
+                                    }
+                                    if let Some(batch) = batch {
+                                        anyhow::ensure!((2..=MAX_CONCURRENT_TOOL_CALLS).contains(&batch.len()), "Invalid file batch");
+                                        let delivery = host.delivery.as_ref().ok_or_else(||anyhow::anyhow!("No active task"))?;
+                                        let store = handler.permissions().ok_or_else(||anyhow::anyhow!("No managed permissions"))?;
+                                        delivery.request_files(store,batch).await
+                                    } else if home_tool {
                                         let mut request = json!({"type":"call", "sessionId":session_id, "scope":web.scope, "name":name, "arguments":value["arguments"]});
-                                        if let Some(id) = &research_id { request["researchId"] = json!(id); }
+                                        let site_review = if name == "web_read" {
+                                            host.review_public_read(&value["arguments"], scene.as_deref()).await?
+                                        } else { None };
                                         let _slot = if matches!(name, "web_search" | "web_read") {
                                             Some(HOME_LOOKUP_SLOT.acquire().await?)
                                         } else { None };
+                                        let owner = research_id.as_deref().unwrap_or(&session_id);
+                                        if let Some(store) = handler.permissions() {
+                                            let policy = store.check_web(&value["arguments"], site_review)?;
+                                            request["researchId"] = json!(policy.web_cache_owner(owner));
+                                        } else if let Some(id) = &research_id {
+                                            request["researchId"] = json!(id);
+                                        }
                                         let response = handler.handle_client_command(HOME_WEB_COMMAND, &request.to_string(), scene.as_deref()).await?;
-                                        Ok(serde_json::from_str(&response)?)
+                                        let response: Value = serde_json::from_str(&response)?;
+                                        if let Some(store) = handler.permissions() {
+                                            let policy = store.check_web(&value["arguments"], site_review)?;
+                                            anyhow::ensure!(request["researchId"] == policy.web_cache_owner(owner), "Website permissions changed");
+                                            policy.check_web_result(&response, name == "web_search")?;
+                                        }
+                                        Ok(response)
                                     } else {
                                         if name == "portal_exec" {
                                             let command = value["arguments"]["command"].as_str().unwrap_or_default();
                                             anyhow::ensure!(parse_command(command).is_none(), "Desktop commands are unavailable to subagents");
                                         }
+                                        if let Some(delivery)=host.delivery.as_mut() {
+                                            delivery.call_id=value["callId"].as_str().filter(|id|!id.is_empty() && id.len()<=256).map(str::to_owned);
+                                        }
                                         host.call_with_scene(name, value["arguments"].clone(), scene.as_deref()).await
                                     }
                                 } => result,
-                                _ = reader.read(&mut closed) => return,
+                                _ = reader.read(&mut closed) => {
+                                    tracing::warn!(%task_id, tool, "Task tool connection closed before result");
+                                    return;
+                                },
                             };
                             let value = result.unwrap_or_else(|e| json!({"isError":true,"content":[{"type":"text","text":e.to_string()}]}));
-                            if let Ok(mut bytes) = serde_json::to_vec(&value) { bytes.push(b'\n'); let _ = write.write_all(&bytes).await; }
+                            if value["isError"] == true {
+                                tracing::warn!(%task_id, tool,
+                                    exit_code=?value["exit_code"].as_i64(),
+                                    reason=crate::tools::failure_kind(value["content"][0]["text"].as_str().unwrap_or_default()),
+                                    "Task tool failed");
+                            }
+                            let mut bytes = value.to_string().into_bytes();
+                            bytes.push(b'\n');
+                            if let Err(error) = write.write_all(&bytes).await {
+                                tracing::warn!(%task_id, tool, kind=?error.kind(), "Task tool reply failed");
+                            }
                         });
                     }
                     _ = calls.join_next(), if !calls.is_empty() => {}
                 }
             }
         });
-        Ok(Self { port, token, extension, web_prompt, task, host: cleanup_host })
+        Ok(Self { port, token, extension, web_prompt, task, host: cleanup_host, device_task })
       })
     }
 }
 impl Drop for ToolBridge {
     fn drop(&mut self) {
+        if let Some((handler, id)) = &self.device_task {
+            if let Some(store) = handler.permissions() { store.end_device_task(id); }
+        }
         self.task.abort();
         let _ = std::fs::remove_file(&self.extension);
         let host = self.host.clone();
@@ -235,6 +313,7 @@ mod tests {
         fn handle_client_command<'a>(&'a self, verb: &'a str, args: &'a str, scene: Option<&'a str>)
             -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
             Box::pin(async move {
+                if verb == "security-approve" { return Ok("allow-once".into()); }
                 assert_eq!(verb, HOME_WEB_COMMAND);
                 assert_eq!(scene, Some("child-task"));
                 let request: Value = serde_json::from_str(args)?;
@@ -270,8 +349,15 @@ mod tests {
         config.security.workspace_root = root.join("workspace");
         config.prepare_workspace().unwrap();
         config.security.permission_mode = PermissionMode::Supervised;
-        let bridge = ToolBridge::start(config.clone(), Arc::new(NoClientHandler), Some("child-task".into()), "test-task".into(), root.join("bridge"), None).await.unwrap();
+        let kits = crate::kits::tests::TestKits::new();
+        kits.install("notes", "PORTAL_TEST_KIT_TOKEN=test");
+        config.kits_enabled = true;
+        config.kits_dir = Some(kits.0.to_string_lossy().into_owned());
+        let bridge = ToolBridge::start(config.clone(), Arc::new(NoClientHandler), Some("child-task".into()), "test-task".into(), root.join("bridge"), None, None).await.unwrap();
         let extension_source = std::fs::read_to_string(&bridge.extension).unwrap();
+        assert!(!extension_source.contains("notes_ping"));
+        assert!(request(&bridge, &bridge.token, "notes_ping", json!({})).await.is_none());
+        assert!(extension_source.contains(crate::tools::PROJECT_SCOPE_HINT));
         assert!(extension_source.contains("portal_screenshot"), "restricted child should receive the built-in screenshot tool");
         let args = json!({"path":"notes.txt", "content":"child"});
         assert!(request(&bridge,"forged","portal_file_write", args.clone()).await.is_none());
@@ -286,7 +372,7 @@ mod tests {
         let extension = bridge.extension.clone(); drop(bridge);
         assert!(!extension.exists());
         config.security.permission_mode = PermissionMode::ReadOnly;
-        let bridge = ToolBridge::start(config.clone(), Arc::new(NoClientHandler), None, "test-task".into(), root.join("bridge"), None).await.unwrap();
+        let bridge = ToolBridge::start(config.clone(), Arc::new(NoClientHandler), None, "test-task".into(), root.join("bridge"), None, None).await.unwrap();
         let extension_source = std::fs::read_to_string(&bridge.extension).unwrap();
         assert!(extension_source.contains(r#""name":"portal_file_read""#));
         assert!(!extension_source.contains(r#""name":"portal_exec""#));
@@ -306,7 +392,7 @@ mod tests {
         config.prepare_workspace().unwrap();
         config.security.permission_mode = PermissionMode::FullAccess;
         let handler = Arc::new(HomeClient { tools: vec![], requests: Mutex::new(vec![]) });
-        let bridge = ToolBridge::start(config, handler.clone(), Some("child-task".into()), "test-task".into(), root.join("bridge"), None).await.unwrap();
+        let bridge = ToolBridge::start(config, handler.clone(), Some("child-task".into()), "test-task".into(), root.join("bridge"), None, None).await.unwrap();
         let source = std::fs::read_to_string(&bridge.extension).unwrap();
         for command in ["@context", "@scenes", "@work", "@plugins", "heart-portal work", "heart-portal scene"] {
             assert!(!source.contains(command));
@@ -332,7 +418,7 @@ mod tests {
         config.prepare_workspace().unwrap();
         let search = json!({"name":"web_search","description":"Search","inputSchema":{"type":"object"}});
         let handler = Arc::new(HomeClient { tools: vec![search], requests: Mutex::new(vec![]) });
-        let bridge = ToolBridge::start(config, handler.clone(), Some("child-task".into()), "slow-task".into(), root.join("bridge"), None).await.unwrap();
+        let bridge = ToolBridge::start(config, handler.clone(), Some("child-task".into()), "slow-task".into(), root.join("bridge"), None, None).await.unwrap();
         let (search, read) = tokio::join!(
             request(&bridge, &bridge.token, "web_search", json!({"query":"Rust docs"})),
             request(&bridge, &bridge.token, "web_read", json!({"urls":["https://example.com/"]})),
@@ -362,7 +448,7 @@ mod tests {
         let read = json!({"name":"web_read","description":"Read", "inputSchema":{"type":"object","properties":{"urls":{"type":"array","items":{"type":"string"}}},"required":["urls"]}});
         let unrelated = json!({"name":"publish","description":"Publish", "inputSchema":{"type":"object"}});
         let handler = Arc::new(HomeClient { tools: vec![search, read, unrelated], requests: Mutex::new(vec![]) });
-        let bridge = ToolBridge::start(config.clone(), handler.clone(), Some("child-task".into()), "first-task".into(), root.join("bridge"), None).await.unwrap();
+        let bridge = ToolBridge::start(config.clone(), handler.clone(), Some("child-task".into()), "first-task".into(), root.join("bridge"), None, None).await.unwrap();
         let extension_source = tokio::fs::read_to_string(&bridge.extension).await.unwrap();
         assert!(extension_source.contains(r#""required":["query"]"#));
         assert!(extension_source.contains(r#""required":["urls"]"#));
@@ -393,7 +479,7 @@ mod tests {
 
         for mode in [PermissionMode::ReadOnly, PermissionMode::FullAccess] {
             config.security.permission_mode = mode;
-            let bridge = ToolBridge::start(config.clone(), handler.clone(), Some("child-task".into()), "second-task".into(), root.join("bridge"), None).await.unwrap();
+            let bridge = ToolBridge::start(config.clone(), handler.clone(), Some("child-task".into()), "second-task".into(), root.join("bridge"), None, None).await.unwrap();
             assert!(bridge.web_prompt.is_some());
             let result = request(&bridge, &bridge.token, "web_search", args.clone()).await.unwrap();
             assert_eq!(result["content"][0]["text"], "Rust Book — https://doc.rust-lang.org/book/");

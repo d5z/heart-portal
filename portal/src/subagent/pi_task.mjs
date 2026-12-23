@@ -25,7 +25,7 @@ const loadImages = paths => Promise.all((paths ?? []).map(async path => ({
 try {
   const [line] = await once(input, 'line');
   const {
-    cwd: targetCwd, toolPort, toolToken, taskKey, portalApiKey, profile, retry,
+    cwd: targetCwd, toolPort, toolToken, taskKey, portalApiKey, profile, retry, recovery,
     prompt, systemPrompt, provider: configuredProvider, modelId, thinkingLevel, extension, sessionFile, imagePaths,
   } = JSON.parse(line);
   modelKey = taskKey || portalApiKey;
@@ -249,6 +249,26 @@ try {
       return reply;
     };
   }
+  if (recovery) {
+    // The session already contains the user prompt and the assistant tool
+    // request. Append only missing verified results, never another user turn.
+    const messages = sessionManager.getBranch().filter(entry => entry.type === 'message').map(entry => entry.message);
+    const owner = messages.findLast(message => message.role === 'user');
+    const text = typeof owner?.content === 'string' ? owner.content : owner?.content[0]?.text;
+    const last = messages.findLastIndex(message => message.role === 'assistant');
+    const calls = messages[last]?.content.filter(part => part.type === 'toolCall') ?? [];
+    const done = messages.slice(last + 1).filter(m => m.role === 'toolResult');
+    const missing = calls.filter(call => !done.some(r => r.toolCallId === call.id));
+    const receipts = new Map(recovery.results.map(result => [result.toolCallId, result]));
+    if (!text?.startsWith('# Task ' + recovery.task + ' (session ') ||
+        !missing.length || missing.length !== recovery.results.length ||
+        new Set(missing.map(call => call.id)).size !== missing.length ||
+        !missing.every(call => receipts.get(call.id)?.toolName === call.name))
+      throw new Error('Saved Pi turn changed. Review the existing receipts before continuing.');
+    // Read results stay in memory, so checkpoint order may differ from the model's call order.
+    for (const call of missing)
+      sessionManager.appendMessage({ ...receipts.get(call.id), role: 'toolResult', timestamp: Date.now() });
+  }
   const { session } = await createAgentSession({
     cwd, agentDir, authStorage, modelRegistry, settingsManager, resourceLoader, sessionManager,
     model: provider === 'portal-custom' && model && thinkingLevel && thinkingLevel !== 'off' ? { ...model, reasoning: true } : model,
@@ -424,7 +444,11 @@ try {
     await session.prompt(message, { images });
     await turn.promise;
   }
-  await promptAndSettle(instruction, images);
+  if (recovery) {
+    turn = Promise.withResolvers();
+    await session.agent.continue();
+    await turn.promise;
+  } else await promptAndSettle(instruction, images);
   // The same task can first encounter a runaway web batch and later a
   // provider repetition stop. Recover once per cause, within its original deadline.
   const recoveredCauses = new Set();

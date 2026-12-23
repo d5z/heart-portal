@@ -26,9 +26,10 @@ Portal connects **outbound** to Hearth's relay endpoint — no port forwarding n
 |------|------------|-------------|
 | `portal_status` | none | Read running version/build ID, capabilities, effective config and warnings, connection and kit process/call status; no credential values. |
 | `portal_exec` | `command`, `workdir`, `timeout_secs`, `background` | Execute shell commands with allowlist-based security. |
-| `portal_process` | `action`, `session_id`, `data` | Manage background command sessions. |
+| `portal_process` | `action`, `session_id`, `data` | Manage background command sessions. With commands disabled, Desktop retains list, poll, log and kill. Standard input writes are disabled. |
 | `portal_file_read` | `path`, `offset`, `limit` | Read files from the workspace. |
-| `portal_file_write` | `path`, `content` | Write files inside the workspace. |
+| `portal_file_write` | `path`, `content`, `create_only`, `expected_sha256` | New targets use exclusive creation. Set `create_only` to reject existing targets including appends, or specify the expected revision for an existing file. |
+| `portal_file_copy` | `path`, `destination` | Copy an input into a new workspace file. Approval binds the source and destination. Replacing either the source or its destination directory during review stops the copy. |
 | `portal_file_list` | `path` | List directory contents. |
 | `portal_web_fetch` | `url` | Fetch content from a URL. |
 | `portal_search` | `query` | Search text across the workspace. |
@@ -38,6 +39,8 @@ Portal connects **outbound** to Hearth's relay endpoint — no port forwarding n
 | `portal_kits_setup` | `kit` | Inspect runtime, installation steps and alternative authentication methods. |
 | `portal_kits_reload` | optional `kit` | Immediately reload kit code, manifests and credentials. |
 | `portal_restart` | none | Restart a supervised Portal. Kit updates use `portal_kits_reload`. |
+
+Desktop-managed Portal keeps local tool choices in the profile permission store. The legacy switches seed existing Kit installations and configured MCP servers once per account, Being and catalog. A disabled legacy catalog starts with those entries off. Reviewing or enabling an entry starts no process. Kits start on approved use. Custom servers register on approved `portal_tools_reload` and only enabled entries participate. Turning an entry off removes its routes and stops its process where possible. Changing an installation or its contract invalidates the previous choice and pending approval. Standalone Portal retains the configuration switches.
 
 Kits are discovered from the configured `kits_dir` (default `~/.heart-portal/kits`).
 Portal checks for installations, removals, manifest changes and `.env` changes
@@ -55,8 +58,7 @@ service authorization.
 The `main` branch builds the same Portal for standalone releases and Town-Client.
 Standalone runs default to **full access** (`security.permission_mode = "full-access"`):
 files can be accessed outside the workspace and commands run on the host without
-desktop approval. Town-Client explicitly selects the user's saved permission mode
-at launch. See [Town-Client integration](docs/town-client.md) for the launch contract.
+desktop approval. Town-Client launches the engine in supervised mode. Per-resource grants are scoped to the connected identity. See [Town-Client integration](docs/town-client.md) for the launch contract.
 
 New Windows installations and direct macOS/Linux launches default to
 `~/.heart-portal/portal.toml` (Windows:
@@ -316,6 +318,55 @@ the Portal logs or an MCP tool call; `/api/health` is no longer available.
 
 ## Security
 
+Desktop-managed engines with a permission subject share one private SQLite
+store per profile. A process lock covers all account partitions. The authenticated
+Work service exposes permission management only to the desktop host. The
+renderer and tool arguments cannot supply a grant. Directory rules follow
+filesystem identities, and a change requires the current rule revision.
+
+For managed Pi tasks, Desktop offers **Always allow** only for eligible file
+operations. Review the scope and confirm to save it. The engine checks the
+account and Being, workspace identity, model route and credential, path, resource identity
+and operation. Read, list, search and append are separate grants. Exclusive
+creation covers new files directly in the confirmed folder. It does not
+include existing files or nested folders. Copies and replacements still
+require individual review. Open **Settings → Local permissions → Saved
+operation permissions** to inspect or revoke a grant. A saved block applies
+to that same scope and survives directory permission updates. Removing a
+block restores the underlying file or folder policy. Usage records update
+after successful execution and include the task ID and time. Direct chat
+calls and external executors cannot reuse a Pi grant.
+
+Concurrent managed Pi reads, directory listings, searches, exclusive creates
+and appends can share a review. The bridge groups calls from the same task
+and execution signal within one event loop turn. Oversized groups use
+individual calls. Only missing permissions are shown. Choose a common
+answer or decide each item separately. Saving a grant requires confirmation.
+The engine checks the ordered request IDs and commits the decisions together.
+Each file operation then runs independently. Denying one does not prevent
+unrelated approved operations. Restart recovery matches receipts by call ID
+and tool name and restores the original call order.
+
+Desktop registers a chat submission before sending. An authenticated Relay
+returns the value of `X-Portal-Submission` in `params._meta.portal_submission`,
+plus `portal_step` and the original scene. The engine checks the active
+submission again before dispatch. If both fields are absent and exactly one
+submission is active in that scene, the directory card shows the original
+request and the actual scope together. One decision covers both checks.
+A saved directory grant still needs confirmation of an unlinked new task.
+Missing, incomplete or ambiguous sources stop dispatch.
+
+For managed Pi file operations, a disconnected approval leaves the original
+task in `waiting_approval` and releases its slot. Review by original ID and
+revision covers read, list, search, exclusive create, copy, append and edit.
+Replacements require a fresh confirmation with available capacity. Before
+submission the engine verifies the task, resource identities, deadline and
+policy. A missing mutation receipt requires verification. The built-in runner
+checks the saved session and pending tool call IDs, appends the original
+results and continues under the same task ID. It never resends the user
+prompt. Commands and third-party tools do not participate in automatic
+recovery. These checks do not provide process isolation.
+
 - **File tool boundary**: File tools only access files within the configured workspace root. This does not sandbox `portal_exec` or community kit processes; both run as the host OS user.
 - **Exec allowlist**: Only explicitly allowed commands can be executed
 - **WSS encrypted**: All relay traffic is TLS-encrypted
@@ -400,6 +451,6 @@ For enterprise deployments and custom builds, see the
 
 ### Local artifact and tool efficiency updates
 
-File writes/edits return the canonical local path, SHA-256 and a preview link for the current desktop conversation. Use `portal_file_edit` with up to 64 ordered `edits` to modify an existing artifact in one call; all replacements must validate before a single atomic save. An optional `expected_sha256` rejects stale mutations. Legacy `old_text`/`new_text` calls remain supported.
+File writes/edits return the canonical local path, SHA-256 and a preview link for the current desktop conversation. Use `portal_file_edit` with up to 64 ordered `edits` to modify an existing artifact in one call. All replacements must validate before a single atomic save. Writes and edits accept uppercase, lowercase or mixed-case hexadecimal digits in `expected_sha256` and reject the change if the file's current SHA-256 differs. Legacy `old_text`/`new_text` calls remain supported.
 
 Text reads accept `max_bytes` (up to 100000) for both full and partial reads. Searches skip common dependency/build directories by default (`include_ignored=true` opts in) and report scan/truncation metadata. Foreground exec accepts `max_output_bytes`, retains bounded head/tail output, and returns exit code, duration and total output bytes separately. Normal child process trees are cleaned up on timeout/cancellation. These mechanisms were compared with OpenAI Codex commit `e18a20d6`; this is an independent adaptation, not Codex tool-protocol compatibility.

@@ -411,8 +411,10 @@ async fn run_one_session(
     // Keep bridge and handler futures owned by this session. Any disconnect
     // cancels all four together, including pending MCP calls; no detached
     // bridge can retain the socket or deliver an old response after reconnect.
+    let mut relay_host=tool_host.clone();
+    relay_host.authenticated_relay=true;
     tokio::select! {
-        result = crate::handle_connection(portal_stream, tool_host, portal_name, None) => result,
+        result = crate::handle_connection(portal_stream, &relay_host, portal_name, None) => result,
         result = heartbeat => result,
         result = ws_to_bridge => result,
         result = bridge_to_ws => result,

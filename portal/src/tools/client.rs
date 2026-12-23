@@ -1,6 +1,6 @@
 //! Client commands are data requests, never shell commands.
 use anyhow::{Context, Result};
-use base64::Engine as _;
+#[cfg(test)]
 use crate::config::PermissionMode;
 use std::{borrow::Cow, future::Future, path::PathBuf, pin::Pin};
 
@@ -75,11 +75,9 @@ pub(super) fn capability_command(arguments: serde_json::Value, fixed_capability:
 }
 
 pub trait ClientHandler: Send + Sync {
+    fn permissions(&self) -> Option<&crate::permissions::Store> { None }
     fn is_desktop(&self) -> bool { false }
 
-    fn live_permission_mode(&self) -> Pin<Box<dyn Future<Output = Option<PermissionMode>> + Send + '_>> {
-        Box::pin(async { None })
-    }
     fn handle_client_command<'a>(
         &'a self,
         verb: &'a str,
@@ -103,42 +101,15 @@ impl ClientHandler for NoClientHandler {
 /// Desktop publishes a rotating local capability. Re-read it on every call so
 /// a supervised Portal can survive Desktop restarts without retaining a token.
 pub struct DesktopClientHandler {
+    pub(crate) permissions: Option<crate::permissions::Store>,
     pub file: PathBuf,
     pub endpoint: String,
-    pub policy_key: Option<ring::hmac::Key>,
 }
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SavedPolicy {
-    version: u8,
-    settings: PolicySettings,
-    full_access_proof: Option<String>,
-}
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PolicySettings { endpoint: String, permission_mode: String }
 
 impl ClientHandler for DesktopClientHandler {
+    fn permissions(&self) -> Option<&crate::permissions::Store> { self.permissions.as_ref() }
     fn is_desktop(&self) -> bool { true }
 
-    fn live_permission_mode(&self) -> Pin<Box<dyn Future<Output = Option<PermissionMode>> + Send + '_>> {
-        Box::pin(async move {
-            let key = self.policy_key.as_ref()?;
-            // Desktop atomically replaces this protected file on commit. Reading
-            // it also works for a background engine after Desktop has quit.
-            let file = self.file.with_file_name("connection.json");
-            let saved = tokio::task::spawn_blocking(move || {
-                let reader = std::io::BufReader::new(std::fs::File::open(file).ok()?);
-                serde_json::from_reader::<_, SavedPolicy>(reader).ok()
-            }).await.ok().flatten();
-            let full_access = saved.filter(|p| p.version == 1 && p.settings.endpoint == self.endpoint
-                && p.settings.permission_mode == "full-access").and_then(|p| p.full_access_proof)
-                .and_then(|signature| base64::engine::general_purpose::STANDARD.decode(signature).ok())
-                .is_some_and(|proof| ring::hmac::verify(key,
-                    format!("portal-desktop/full-access/{}", self.endpoint).as_bytes(), &proof).is_ok());
-            Some(if full_access { PermissionMode::FullAccess } else { PermissionMode::Supervised })
-        })
-    }
     fn handle_client_command<'a>(
         &'a self,
         verb: &'a str,
@@ -150,7 +121,7 @@ impl ClientHandler for DesktopClientHandler {
             // below the cloud's 120s deadline, including parallel tool wait time.
             static APPROVAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(70);
-            let _approval = if verb == "security-approve" {
+            let _approval = if matches!(verb, "security-approve" | "work-review" | "sandbox-review") {
                 Some(tokio::time::timeout_at(deadline, APPROVAL.lock()).await
                     .context("Approval queue exceeded 70s; operation was not executed. Retry when ready to approve.")?)
             } else { None };
@@ -169,8 +140,8 @@ impl ClientHandler for DesktopClientHandler {
             let response = reqwest::Client::builder()
                 .no_proxy().redirect(reqwest::redirect::Policy::none())
                 .timeout(match verb {
-                    // Desktop applies each Work command's own deadline, including file pickers and confirmations.
-                    "security-approve" | "work" => deadline.saturating_duration_since(tokio::time::Instant::now()),
+                    // Desktop applies each Work and scene command's own deadline, including file pickers and confirmations.
+                    "security-approve" | "device-action" | "work" | "work-review" | "sandbox-review" | "scene" => deadline.saturating_duration_since(tokio::time::Instant::now()),
                     HOME_WEB_COMMAND => std::time::Duration::from_secs(40),
                     _ => std::time::Duration::from_secs(10),
                 }).build()?
@@ -212,7 +183,10 @@ mod tests {
             args: &'a str,
             scene: Option<&'a str>,
         ) -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
-            Box::pin(async move { Ok(format!("{verb}|{args}|{}", scene.unwrap_or("none"))) })
+            Box::pin(async move {
+                if verb == "security-approve" { return Ok("allow-once".into()); }
+                Ok(format!("{verb}|{args}|{}", scene.unwrap_or("none")))
+            })
         }
     }
 
@@ -223,7 +197,14 @@ mod tests {
         }
         let mut config = PortalConfig::default();
         config.security.workspace_root = std::env::temp_dir();
-        for host in [ToolHost::new(&config), ToolHost::new(&config).with_client_handler(Arc::new(Echo))] {
+        // The sandbox subprocess needs the packaged executable, not the Rust test harness.
+        // Verify Desktop routing here and run the sandbox in permissions-packaged.
+        let mut desktop = config.clone();
+        desktop.security.permission_mode = PermissionMode::Supervised;
+        let plan = super::super::security::plan(&desktop, "portal_exec", &json!({"command":"@echo marker"}), true).unwrap();
+        assert_ne!(plan.isolation, "host-tool");
+        {
+            let host = ToolHost::new(&config);
             let command = if cfg!(windows) { "@echo shell-marker" } else { "@not-a-command 2>/dev/null || printf shell-marker" };
             let result = host.call("portal_exec", json!({"command":command})).await.unwrap();
             assert_eq!(result["isError"], false);
@@ -253,7 +234,11 @@ mod tests {
         assert!(host.call("portal_work", help.clone()).await.is_err());
         config.tools.exec = false;
         let disabled = ToolHost::new(&config).with_client_handler(Arc::new(Echo));
-        assert!(disabled.call("portal_client", help).await.is_err());
+        let reply = disabled.call("portal_client", help).await.unwrap();
+        let catalog: serde_json::Value = serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
+        let tools = catalog["built_in_tools"].as_array().unwrap();
+        assert!(tools.contains(&json!("portal_work")));
+        assert!(!tools.contains(&json!("portal_exec")));
     }
 
     #[tokio::test]
@@ -332,6 +317,34 @@ mod tests {
             .contains("disabled"));
     }
     #[tokio::test]
+    async fn disabling_commands_preserves_desktop_capabilities_and_session_controls() {
+        let mut config = PortalConfig::default();
+        config.tools.exec = false;
+        config.security.permission_mode = PermissionMode::FullAccess;
+        let host = ToolHost::new(&config).with_client_handler(Arc::new(Echo));
+        let tools = host.list_builtin_tools();
+        assert!(!tools.iter().any(|tool| tool.name == "portal_exec"));
+        assert!(tools.iter().any(|tool| tool.name == "portal_work"));
+        let process = tools.iter().find(|tool| tool.name == "portal_process").unwrap();
+        let actions = process.input_schema["properties"]["action"]["enum"].as_array().unwrap();
+        assert!(actions.contains(&json!("kill")) && !actions.contains(&json!("write")));
+        host.call("portal_process", json!({"action":"list"})).await.unwrap();
+        for action in ["write", "unknown"] {
+            let err = host.call("portal_process", json!({"action":action})).await.unwrap_err();
+            assert!(err.to_string().contains("disabled"));
+        }
+        for (tool, args) in [
+            ("portal_work", json!({"operation":"task.list"})),
+            ("portal_client", json!({"capability":"work","operation":"task.list"})),
+        ] {
+            let result = host.call_with_scene(tool, args, Some("owner")).await.unwrap();
+            assert_eq!(result["content"][0]["text"], "work|tool task list|owner");
+        }
+        let err = host.call("portal_exec", json!({"command":"echo disabled"})).await.unwrap_err();
+        assert!(err.to_string().contains("disabled"));
+    }
+
+    #[tokio::test]
     async fn approval_queue_waits_before_starting_transport_and_does_not_block_reads() {
         use axum::{routing::post, Json, Router};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -352,7 +365,7 @@ mod tests {
         });
         let file = std::env::temp_dir().join(format!("portal-approval-{}.json", uuid::Uuid::new_v4()));
         tokio::fs::write(&file, json!({"port":port,"token":"fixture"}).to_string()).await.unwrap();
-        let handler = Arc::new(DesktopClientHandler { file: file.clone(), endpoint: "https://fixture.test/a".into(), policy_key: None });
+        let handler = Arc::new(DesktopClientHandler { permissions: None, file: file.clone(), endpoint: "https://fixture.test/a".into() });
         let first_handler = handler.clone();
         let first = tokio::spawn(async move { first_handler.handle_client_command("security-approve", "{}", None).await });
         assert_eq!(requests.recv().await.unwrap(), "security-approve");
@@ -391,7 +404,7 @@ mod tests {
         .await
         .unwrap();
         let handler = DesktopClientHandler {
-            policy_key: None,
+            permissions: None,
             file: file.clone(),
             endpoint: "https://fixture.test/a".into(),
         };

@@ -5,9 +5,13 @@ use anyhow::Result;
 use serde_json::Value;
 use std::sync::Arc;
 
+/// Operations on existing sessions that cannot submit new instructions.
+pub(super) const SESSION_ACTIONS: &[&str] = &["list", "poll", "log", "kill"];
+
 fn status_json(st: &ProcessStatus) -> Value {
     match st {
         ProcessStatus::Running => serde_json::json!({ "kind": "running" }),
+        ProcessStatus::Unconfirmed => serde_json::json!({ "kind": "unconfirmed" }),
         ProcessStatus::Exited(code) => serde_json::json!({ "kind": "exited", "code": code }),
     }
 }
@@ -25,7 +29,7 @@ fn session_row(s: SessionInfo) -> Value {
     })
 }
 
-pub async fn handle(process_manager: &Arc<ProcessManager>, arguments: Value) -> Result<Value> {
+pub async fn handle(process_manager: &Arc<ProcessManager>, arguments: Value, submission: Option<&str>) -> Result<Value> {
     let action = arguments
         .get("action")
         .and_then(|v| v.as_str())
@@ -33,7 +37,7 @@ pub async fn handle(process_manager: &Arc<ProcessManager>, arguments: Value) -> 
 
     match action {
         "list" => {
-            let sessions = process_manager.list().await;
+            let sessions = process_manager.list(submission).await;
             let rows: Vec<Value> = sessions.into_iter().map(session_row).collect();
             Ok(serde_json::json!({
                 "content": [{
@@ -121,8 +125,16 @@ pub async fn handle(process_manager: &Arc<ProcessManager>, arguments: Value) -> 
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow::anyhow!("Missing 'session_id' for kill"))?;
             process_manager.kill(session_id).await?;
+            let exited = process_manager.list(submission).await.iter().any(|session| {
+                session.session_id == session_id && matches!(session.status, ProcessStatus::Exited(_))
+            });
             Ok(serde_json::json!({
-                "content": [{ "type": "text", "text": "ok" }],
+                "content": [{ "type": "text", "text": if exited {
+                    "Local process exited. Prior effects may remain."
+                } else {
+                    "Stop requested. Exit unconfirmed. Poll this session before retrying."
+                }}],
+                "status": if exited { "stopped" } else { "unconfirmed" },
                 "isError": false
             }))
         }
