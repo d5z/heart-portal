@@ -1005,7 +1005,10 @@ impl ToolHost {
                 "File status takes only action and request_id"
             );
         }
-        self.receipts.run(caller, tool_name, &arguments, execute).await
+        // A replay returns file metadata without running the write or its approval.
+        // Verify the current source separately and never repeat the mutation.
+        self.receipts.run(caller, tool_name, &arguments, execute,
+            self.confirm_request("portal_file_read", &arguments, scene_id)).await
     }
 
     pub(crate) async fn call_with_submission(
@@ -1482,7 +1485,8 @@ impl ToolHost {
                         "kind": if op.kit { "kit" } else { "custom" },
                         "app": op.app, "operation": op.tool.name, "description": op.tool.description
                     })),
-                    "confirmReplacement": replacement, "managedFile":scoped_revision.is_some(),
+                    "confirmReplacement": replacement && matches!(tool_name, "portal_file_write" | "portal_file_edit"),
+                    "managedFile":scoped_revision.is_some(),
                     "managedTask": if managed { self.delivery.as_ref().map(|d|d.task_id()) } else {None},
                     "chatSource": self.chat.as_ref().map(|source|serde_json::json!({
                         "summary":source.summary,"manual":source.manual,

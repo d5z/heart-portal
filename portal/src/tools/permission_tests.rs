@@ -1300,6 +1300,39 @@ async fn approval_binds_the_file_contents_and_absence() {
 }
 
 #[tokio::test]
+async fn desktop_file_management_requires_its_own_confirmation() {
+    struct Desktop(Mutex<Vec<Value>>);
+    impl ClientHandler for Desktop {
+        fn is_desktop(&self) -> bool { true }
+        fn handle_client_command<'a>(&'a self, verb: &'a str, args: &'a str, _scene: Option<&'a str>)
+            -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
+            Box::pin(async move {
+                assert_eq!(verb, "security-approve");
+                let request: Value = serde_json::from_str(args)?;
+                assert_eq!(request["tool"], "portal_file_manage");
+                assert_eq!(request["confirmReplacement"], false);
+                self.0.lock().unwrap().push(request);
+                Ok("allow-once".into())
+            })
+        }
+    }
+    for mode in [PermissionMode::Supervised, PermissionMode::FullAccess] {
+        let (_f, config) = fixture(mode);
+        let dir = &config.security.workspace_root;
+        std::fs::write(dir.join("seed"), "original").unwrap();
+        let desktop = Arc::new(Desktop(Mutex::new(Vec::new())));
+        let host = ToolHost::new(&config).with_client_handler(desktop.clone());
+        let result = host.call("portal_file_manage", json!({"operations":[
+            {"action":"mkdir","path":"new"},
+            {"action":"move","path":"seed","destination":"new/result"}
+        ]})).await.unwrap();
+        assert_ne!(result["isError"], true, "{result}");
+        assert_eq!(desktop.0.lock().unwrap().len(), 2);
+        assert_eq!(std::fs::read_to_string(dir.join("new/result")).unwrap(), "original");
+    }
+}
+
+#[tokio::test]
 async fn moves_and_batch_steps_are_independent_and_never_overwrite() {
     let (_f, config) = fixture(PermissionMode::Supervised);
     let dir = &config.security.workspace_root;
