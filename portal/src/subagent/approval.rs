@@ -665,6 +665,10 @@ impl Delivery {
         }
         if let Some(destination) = req.destination() {
             anyhow::ensure!(req.tool() == "portal_file_copy", "Invalid file operation");
+            // Replay the verified destination just like ToolHost. The original
+            // request may use a relative path or omit the default destination.
+            let mut args = args;
+            args["destination"] = serde_json::to_value(destination)?;
             let dest = file::ReviewedTarget::capture(destination, true)?;
             return file::copy(&config, args, Some(destination), Some(&dest), &commit).await;
         }
