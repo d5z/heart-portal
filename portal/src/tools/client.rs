@@ -6,6 +6,7 @@ use serde_json::Value;
 use std::{borrow::Cow, future::Future, path::PathBuf, pin::Pin};
 
 pub const HOME_WEB_COMMAND: &str = "home-web";
+const MAX_COMPUTER_SCREENSHOT_BASE64: usize = 1_200_000;
 
 // Reserve only the desktop protocol verbs. Other @ prefixes are shell syntax
 // (cmd's @echo, PowerShell arrays/hashtables), including in client-managed runs.
@@ -72,38 +73,75 @@ fn parse_capability(
         input_json: Option<String>,
     }
     let work = fixed_capability == Some("work");
+    // Some act sessions expose only portal_client. Infer only the reserved
+    // computer group, never override an explicit capability or a dedicated tool.
+    let inferred = fixed_capability.is_none()
+        && arguments.get("capability").is_none()
+        && arguments["operation"]
+            .as_str()
+            .is_some_and(|op| op == "computer" || op.starts_with("computer."));
+    let computer = fixed_capability == Some("computer")
+        || (fixed_capability.is_none() && arguments["capability"] == "computer")
+        || inferred;
     anyhow::ensure!(
-        work || arguments["capability"] != "work",
+        work || computer || arguments["capability"] != "work",
         "Use portal_work for Work. Omit capability and keep operation and arguments."
     );
     let invalid = |field: &str, message: &str, operation: Option<&str>| {
-        if !work {
+        if !work && !computer {
             return anyhow::anyhow!("{}", message);
         }
-        let help = operation
-            .filter(|op| op.contains('.') && !op.ends_with(".help"))
-            .map(|op| serde_json::json!({"operation":format!("{op}.help")}))
-            .unwrap_or_else(|| serde_json::json!({}));
+        let help = if computer {
+            serde_json::json!({"operation":"computer"})
+        } else {
+            operation
+                .filter(|op| op.contains('.') && !op.ends_with(".help"))
+                .map(|op| serde_json::json!({"operation":format!("{op}.help")}))
+                .unwrap_or_else(|| serde_json::json!({}))
+        };
+        let allowed: &[&str] = if computer {
+            &["operation", "input", "input_json"]
+        } else {
+            &["operation", "id", "input", "input_json"]
+        };
         anyhow::anyhow!(
             "{}",
             serde_json::json!({
                 "error":"invalid_parameter", "field":field, "message":message,
-                "allowed":["operation","id","input","input_json"], "suggested_call":help
+                "allowed":allowed, "suggested_call":help
             })
         )
     };
-    let call: Call = serde_json::from_value(arguments)
-        .map_err(|err| invalid("arguments", &err.to_string(), None))?;
+    let call: Call = serde_json::from_value(arguments).map_err(|err| {
+        if computer {
+            // The shared Call type also lists capability and id, which this tool rejects.
+            invalid(
+                "arguments",
+                "Use operation=computer for the catalog or operation=computer.observe.help for fields. Pass arguments in input or input_json.",
+                None,
+            )
+        } else {
+            invalid("arguments", &err.to_string(), None)
+        }
+    })?;
+    if computer && call.id.is_some() {
+        return Err(invalid(
+            "id",
+            "Use input for computer operations",
+            call.operation.as_deref(),
+        ));
+    }
     if fixed_capability.is_some() && call.capability.is_some() {
         return Err(invalid(
             "capability",
-            "portal_work does not take capability",
+            "Dedicated tools do not take capability",
             None,
         ));
     }
     let capability = fixed_capability
         .or(call.capability.as_deref())
-        .context("Missing Desktop capability")?;
+        .or(inferred.then_some("computer"))
+        .context("Missing Desktop capability. List capabilities with portal_client {}.")?;
     anyhow::ensure!(
         capability.len() <= 64
             && capability
@@ -142,8 +180,8 @@ fn parse_capability(
     };
     let input = match (call.input, call.input_json) {
         (Some(serde_json::Value::Object(input)), None) => Some(input),
-        // Being act batches stringify Work input. Decode once as an object.
-        (Some(serde_json::Value::String(json)), None) if work => {
+        // Being act batches stringify dedicated tool input. Decode once as an object.
+        (Some(serde_json::Value::String(json)), None) if work || computer => {
             Some(decode("input", &json)?)
         }
         (Some(_), None) => return Err(invalid("input", "input must be a JSON object", operation)),
@@ -157,10 +195,14 @@ fn parse_capability(
             ))
         }
     };
-    // Empty Work inputs are harmless on help requests. Never discard actual arguments.
+    // Dedicated tools accept empty inputs on help requests. Never discard actual arguments.
     let catalog = call.operation.as_deref().is_none_or(|op| !op.contains('.'));
     if help_operation.is_some() || catalog {
-        if call.id.is_some() || input.as_ref().is_some_and(|args| !work || !args.is_empty()) {
+        if call.id.is_some()
+            || input
+                .as_ref()
+                .is_some_and(|args| !(work || computer) || !args.is_empty())
+        {
             return Err(invalid(
                 if call.id.is_some() { "id" } else { "input" },
                 "Pass only operation for help. To supply arguments, use group.action without .help",
@@ -204,9 +246,13 @@ impl super::ToolHost {
             {
                 Some(serde_json::json!({}))
             }
-            "portal_client" | "portal_work" => Some(parse_capability(
+            "portal_client" | "portal_work" | "portal_computer" => Some(parse_capability(
                 arguments.clone(),
-                (tool_name == "portal_work").then_some("work"),
+                match tool_name {
+                    "portal_work" => Some("work"),
+                    "portal_computer" => Some("computer"),
+                    _ => None,
+                },
             )?),
             "portal_exec" => command_call(arguments["command"].as_str().unwrap_or_default())?,
             _ => None,
@@ -219,7 +265,7 @@ impl super::ToolHost {
             "Desktop client unavailable: no client handler registered"
         );
         anyhow::ensure!(
-            self.approval_task.is_none(),
+            self.approval_task.is_none() || tool_name == "portal_computer",
             "Desktop commands are unavailable to subagents"
         );
         anyhow::ensure!(
@@ -236,12 +282,43 @@ impl super::ToolHost {
             discovery || mode != PermissionMode::ReadOnly,
             "Tool denied by permission mode"
         );
+        // Both spellings must keep the same scene, registration and permission
+        // checks, error examples and MCP image handling. Task access above is
+        // still limited to the dedicated tool.
+        let computer = call["capability"] == "computer";
+        if computer {
+            anyhow::ensure!(
+                self.client_handler.supports_computer(),
+                "Desktop computer capability unavailable"
+            );
+            if !discovery || self.approval_task.is_some() {
+                anyhow::ensure!(
+                    scene_id.is_some_and(|id| !id.trim().is_empty()),
+                    "Computer operations require a source scene"
+                );
+            }
+        }
         call["allowExec"] = self.config.tools.exec.into();
         call["supervised"] = (mode == PermissionMode::Supervised).into();
-        let mut text = self
-            .client_handler
-            .handle_client_command("capability", &call.to_string(), scene_id)
-            .await?;
+        let args = call.to_string();
+        let response = if let Some(task_id) = self.approval_task.as_deref() {
+            self.client_handler
+                .handle_task_computer(&args, scene_id, task_id)
+                .await
+        } else {
+            self.client_handler
+                .handle_client_command("capability", &args, scene_id)
+                .await
+        };
+        let mut text = response.map_err(|error| {
+            if computer {
+                if let Ok(mut value) = serde_json::from_str::<Value>(&error.to_string()) {
+                    remove_example_capability(&mut value);
+                    return anyhow::anyhow!("{}", value);
+                }
+            }
+            error
+        })?;
         if help {
             let mut catalog: Value = serde_json::from_str(&text)?;
             let services = serde_json::json!({
@@ -260,14 +337,79 @@ impl super::ToolHost {
                 "Service access, local permissions and user approval still apply.".into();
             text = catalog.to_string();
         }
+        if computer {
+            return Ok(Some(computer_response(&text)?));
+        }
         Ok(Some(
             serde_json::json!({"content":[{"type":"text","text":text}]}),
         ))
     }
 }
 
+fn remove_example_capability(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for (key, value) in map.iter_mut() {
+                if matches!(key.as_str(), "toolExample" | "suggested_call") {
+                    if let Some(example) = value.as_object_mut() {
+                        if example.remove("capability").is_some() && example.is_empty() {
+                            example.insert("operation".into(), "computer".into());
+                        }
+                    }
+                }
+                remove_example_capability(value);
+            }
+        }
+        Value::Array(values) => values.iter_mut().for_each(remove_example_capability),
+        _ => {}
+    }
+}
+
+// Computer screenshots are the only Desktop results promoted to MCP image blocks.
+fn computer_response(text: &str) -> Result<Value> {
+    let mut value: Value = serde_json::from_str(text).context("Invalid computer response")?;
+    remove_example_capability(&mut value);
+    let screenshot = value
+        .as_object_mut()
+        .and_then(|object| object.remove("screenshot"));
+    let mut content = vec![serde_json::json!({"type":"text","text":value.to_string()})];
+    if let Some(screenshot) = screenshot {
+        let mime = screenshot["mimeType"]
+            .as_str()
+            .context("Invalid screenshot MIME type")?;
+        let (start, end): (&[u8], &[u8]) = match mime {
+            "image/jpeg" => (b"\xff\xd8\xff", b"\xff\xd9"),
+            "image/png" => (
+                b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR",
+                b"\0\0\0\0IEND\xae\x42\x60\x82",
+            ),
+            _ => anyhow::bail!("Invalid screenshot MIME type"),
+        };
+        let data = screenshot["data"]
+            .as_str()
+            .context("Invalid screenshot data")?;
+        anyhow::ensure!(
+            data.len() <= MAX_COMPUTER_SCREENSHOT_BASE64,
+            "Screenshot too large"
+        );
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .context("Invalid screenshot data")?;
+        anyhow::ensure!(
+            decoded.starts_with(start) && decoded.ends_with(end),
+            "Invalid {mime} screenshot"
+        );
+        content.push(serde_json::json!({"type":"image","mimeType":mime,"data":data}));
+    }
+    Ok(serde_json::json!({"content":content}))
+}
+
 pub trait ClientHandler: Send + Sync {
     fn is_desktop(&self) -> bool {
+        false
+    }
+
+    fn supports_computer(&self) -> bool {
         false
     }
 
@@ -279,6 +421,14 @@ pub trait ClientHandler: Send + Sync {
         &self,
     ) -> Pin<Box<dyn Future<Output = Option<PermissionMode>> + Send + '_>> {
         Box::pin(async { None })
+    }
+    fn handle_task_computer<'a>(
+        &'a self,
+        _args: &'a str,
+        _scene_id: Option<&'a str>,
+        _task_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
+        Box::pin(async { anyhow::bail!("Desktop task computer unavailable") })
     }
     fn handle_client_command<'a>(
         &'a self,
@@ -346,6 +496,17 @@ fn subagent_allows_full_access(file: &std::path::Path) -> bool {
 }
 
 impl ClientHandler for DesktopClientHandler {
+    fn supports_computer(&self) -> bool {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        std::fs::File::open(&self.file)
+            .and_then(|file| file.take(4096).read_to_end(&mut bytes))
+            .ok()
+            .and_then(|_| serde_json::from_slice::<Value>(&bytes).ok())
+            .is_some_and(|registration| {
+                registration["capabilityProtocol"] == 2 && registration["computerProtocol"] == 1
+            })
+    }
     fn is_desktop(&self) -> bool {
         true
     }
@@ -406,6 +567,26 @@ impl ClientHandler for DesktopClientHandler {
         args: &'a str,
         scene_id: Option<&'a str>,
     ) -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
+        self.send_client_command(verb, args, scene_id, None)
+    }
+    fn handle_task_computer<'a>(
+        &'a self,
+        args: &'a str,
+        scene_id: Option<&'a str>,
+        task_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
+        self.send_client_command("capability", args, scene_id, Some(task_id))
+    }
+}
+
+impl DesktopClientHandler {
+    fn send_client_command<'a>(
+        &'a self,
+        verb: &'a str,
+        args: &'a str,
+        scene_id: Option<&'a str>,
+        task_id: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
         Box::pin(async move {
             let bytes = tokio::fs::read(&self.file)
                 .await
@@ -432,6 +613,30 @@ impl ClientHandler for DesktopClientHandler {
             };
             let mut body =
                 serde_json::json!({"verb":verb,"sceneId":scene_id,"endpoint":self.endpoint});
+            if let Some(task_id) = task_id {
+                anyhow::ensure!(
+                    registration["computerProtocol"] == 1,
+                    "Desktop computer capability unavailable"
+                );
+                anyhow::ensure!(
+                    task_id.strip_prefix("sub_").is_some_and(|id| !id.is_empty()
+                        && id.len() <= 160
+                        && id
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))),
+                    "Invalid task identity"
+                );
+                anyhow::ensure!(
+                    scene_id.is_some_and(|id| !id.trim().is_empty()),
+                    "Computer operations require a source scene"
+                );
+                let call: Value = serde_json::from_str(args)?;
+                anyhow::ensure!(
+                    verb == "capability" && call["capability"] == "computer",
+                    "Invalid task capability"
+                );
+                body["taskId"] = task_id.into();
+            }
             if verb == "capability" {
                 anyhow::ensure!(
                     registration["capabilityProtocol"] == 2,
@@ -498,6 +703,276 @@ mod tests {
                 Ok(call.to_string())
             })
         }
+    }
+
+    struct ComputerEcho;
+    impl ClientHandler for ComputerEcho {
+        fn is_desktop(&self) -> bool {
+            true
+        }
+        fn supports_computer(&self) -> bool {
+            true
+        }
+        fn handle_client_command<'a>(
+            &'a self,
+            _: &'a str,
+            args: &'a str,
+            scene: Option<&'a str>,
+        ) -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
+            Box::pin(async move {
+                let call: Value = serde_json::from_str(args)?;
+                assert_eq!(call["capability"], "computer");
+                Ok(json!({"scene":scene,"call":call,"toolExample":{"capability":"computer","operation":"computer.observe"},"screenshot":{"mimeType":"image/jpeg","data":"/9j/2Q=="}}).to_string())
+            })
+        }
+    }
+
+    #[test]
+    fn computer_discovery_suggests_a_valid_catalog_without_reinterpreting_arguments() {
+        let parse = |args| parse_capability(args, Some("computer"));
+        for args in [
+            json!({"unexpected":"?"}),
+            json!({"operation":"?"}),
+            json!({"capability":"work"}),
+            json!({"operation":"computer.launch","id":"app"}),
+            json!({"operation":"computer.observe.help","input":{"app":"Safari"}}),
+            json!({"operation":"computer.launch","input_json":"[]"}),
+            json!({"operation":"computer.launch","input":{},"input_json":"{}"}),
+        ] {
+            let error: Value = serde_json::from_str(&parse(args).unwrap_err().to_string()).unwrap();
+            assert_eq!(error["error"], "invalid_parameter");
+            assert_eq!(
+                error["allowed"],
+                json!(["operation", "input", "input_json"])
+            );
+            assert_eq!(error["suggested_call"], json!({"operation":"computer"}));
+            assert_eq!(
+                parse(error["suggested_call"].clone()).unwrap(),
+                json!({"capability":"computer","operation":"computer"})
+            );
+        }
+        let action = parse(json!({
+            "operation":"computer.launch","input_json":r#"{"app":"Safari"}"#
+        }))
+        .unwrap();
+        assert_eq!(action["input"], json!({"app":"Safari"}));
+        for tool in [None, Some("work")] {
+            let error = parse_capability(json!({"unexpected":"?"}), tool).unwrap_err();
+            assert!(error.to_string().contains("unknown field `unexpected`"));
+        }
+    }
+
+    #[tokio::test]
+    async fn computer_requires_advertisement_scene_and_returns_image_content() {
+        let mut config = PortalConfig::default();
+        let old = ToolHost::new(&config).with_client_handler(Arc::new(Echo));
+        assert!(!old
+            .list_builtin_tools()
+            .iter()
+            .any(|tool| tool.name == "portal_computer"));
+        assert!(old.call("portal_computer", json!({})).await.is_err());
+        let host = ToolHost::new(&config).with_client_handler(Arc::new(ComputerEcho));
+        assert!(host
+            .list_builtin_tools()
+            .iter()
+            .any(|tool| tool.name == "portal_computer"));
+        assert_eq!(
+            host.call("portal_client", json!({"capability":"computer"}))
+                .await
+                .unwrap(),
+            host.call("portal_computer", json!({})).await.unwrap()
+        );
+        assert!(host
+            .call("portal_computer", json!({"operation":"computer.observe"}))
+            .await
+            .is_err());
+        assert!(host
+            .call("portal_computer", json!({"capability":"computer"}))
+            .await
+            .is_err());
+        let result = host
+            .call_with_scene(
+                "portal_computer",
+                json!({"operation":"computer.observe","input_json":"{}"}),
+                Some("scene-a"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            result["content"][1],
+            json!({"type":"image","mimeType":"image/jpeg","data":"/9j/2Q=="})
+        );
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(!text.contains("/9j/2Q=="));
+        let body: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(body["scene"], "scene-a");
+        assert!(body["toolExample"].get("capability").is_none());
+        config.security.permission_mode = PermissionMode::ReadOnly;
+        let restricted = ToolHost::new(&config).with_client_handler(Arc::new(ComputerEcho));
+        for arguments in [
+            json!({"capability":"computer","operation":"computer.observe","input":{}}),
+            json!({"operation":"computer.observe","input_json":"{}"}),
+            json!({"operation":"computer.observe","input":"{}"}),
+        ] {
+            assert_eq!(
+                host.call_with_scene("portal_client", arguments.clone(), Some("scene-a"))
+                    .await
+                    .unwrap(),
+                result
+            );
+            for (caller, scene, reason) in [
+                (&old, Some("scene-a"), "capability unavailable"),
+                (&host, None, "source scene"),
+                (&restricted, Some("scene-a"), "permission mode"),
+            ] {
+                let error = caller
+                    .call_with_scene("portal_client", arguments.clone(), scene)
+                    .await
+                    .unwrap_err();
+                assert!(error.to_string().contains(reason), "{error}");
+            }
+        }
+        for args in [
+            json!({"operation":"computer"}),
+            json!({"operation":"computer.observe.help"}),
+            json!({"capability":"computer","operation":"computer.observe.help"}),
+        ] {
+            assert!(restricted.call("portal_client", args).await.is_ok());
+        }
+        for args in [
+            json!({"operation":"computerized.observe"}),
+            json!({"operation":"scene.list"}),
+            json!({"operation":"computer.observe","id":"not-an-input"}),
+            json!({"operation":"computer.observe","taskId":"sub_forged"}),
+            json!({"capability":"computer","operation":"computer.observe","input":{},"input_json":"{}"}),
+        ] {
+            assert!(parse_capability(args, None).is_err());
+        }
+        let explicit = parse_capability(
+            json!({"operation":"computer.observe","capability":"plugins"}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(explicit["capability"], "plugins");
+        assert!(restricted
+            .call("portal_computer", json!({"operation":"computer"}))
+            .await
+            .is_ok());
+        assert!(restricted
+            .call(
+                "portal_computer",
+                json!({"operation":"computer.observe.help"})
+            )
+            .await
+            .is_ok());
+        assert!(restricted
+            .call_with_scene(
+                "portal_computer",
+                json!({"operation":"computer.observe"}),
+                Some("scene-a")
+            )
+            .await
+            .is_err());
+    }
+
+    #[test]
+    fn computer_response_returns_png_as_an_image_block() {
+        let data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+        let reply = computer_response(
+            &json!({
+                "snapshot": {"id": "fixture"},
+                "screenshot": {"mimeType":"image/png","data":data}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            reply["content"][0]["text"],
+            r#"{"snapshot":{"id":"fixture"}}"#
+        );
+        assert_eq!(
+            reply["content"][1],
+            json!({"type":"image","mimeType":"image/png","data":data})
+        );
+
+        let mut png = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .unwrap();
+        png.pop();
+        let truncated = base64::engine::general_purpose::STANDARD.encode(png);
+        let error = computer_response(
+            &json!({"screenshot":{"mimeType":"image/png","data":truncated}}).to_string(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("Invalid image/png screenshot"));
+    }
+
+    #[test]
+    fn computer_decodes_batch_arguments_once() {
+        let call = parse_capability(
+            json!({"operation":"computer.observe","input":r#"{"app":"Editor"}"#}),
+            Some("computer"),
+        )
+        .unwrap();
+        assert_eq!(call["input"]["app"], "Editor");
+        assert!(parse_capability(
+            json!({"operation":"computer.observe","input":"[]"}),
+            Some("computer")
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn computer_screenshot_rejects_invalid_or_oversized_data() {
+        let mut jpeg = vec![0xff, 0xd8, 0xff];
+        jpeg.resize(899_998, 0);
+        jpeg.extend_from_slice(&[0xff, 0xd9]);
+        let data = base64::engine::general_purpose::STANDARD.encode(&jpeg);
+        assert_eq!(data.len(), 1_200_000);
+        let reply = computer_response(
+            &json!({"screenshot":{"mimeType":"image/jpeg","data":data}}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(reply["content"][0]["text"], "{}");
+        assert_eq!(reply["content"][1]["data"], data);
+
+        jpeg.insert(3, 0);
+        let over_limit = base64::engine::general_purpose::STANDARD.encode(&jpeg);
+        assert_eq!(over_limit.len(), 1_200_004);
+        for screenshot in [
+            json!({"mimeType":"image/png","data":"/9j/2Q=="}),
+            json!({"mimeType":"image/jpeg","data":"not-base64"}),
+            json!({"mimeType":"image/jpeg","data":"YQ=="}),
+            json!({"mimeType":"image/jpeg","data":over_limit}),
+            json!({"mimeType":"image/webp","data":"/9j/2Q=="}),
+        ] {
+            assert!(computer_response(&json!({"screenshot":screenshot}).to_string()).is_err());
+        }
+        let error = computer_response(
+            &json!({"screenshot":{"mimeType":"image/png","data":over_limit}}).to_string(),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "Screenshot too large");
+    }
+
+    #[test]
+    fn computer_discovery_checks_registration_version() {
+        let file =
+            std::env::temp_dir().join(format!("portal-computer-{}.json", uuid::Uuid::new_v4()));
+        let handler = DesktopClientHandler {
+            file: file.clone(),
+            endpoint: "test".into(),
+            policy_key: None,
+        };
+        for (registration, expected) in [
+            (json!({"capabilityProtocol":2}), false),
+            (json!({"capabilityProtocol":1,"computerProtocol":1}), false),
+            (json!({"capabilityProtocol":2,"computerProtocol":1}), true),
+        ] {
+            std::fs::write(&file, registration.to_string()).unwrap();
+            assert_eq!(handler.supports_computer(), expected);
+        }
+        std::fs::remove_file(file).unwrap();
     }
 
     #[tokio::test]
@@ -852,6 +1327,69 @@ mod tests {
         release.add_permits(2);
         assert_eq!(first.await.unwrap().unwrap(), "allow-once");
         assert_eq!(second.await.unwrap().unwrap(), "allow-once");
+        tokio::fs::remove_file(file).await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn desktop_task_computer_sends_trusted_identity_outside_model_call() {
+        use axum::{routing::post, Json, Router};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new().route(
+                    "/command",
+                    post(move |Json(body): Json<Value>| {
+                        let send = send.clone();
+                        async move {
+                            send.send(body).unwrap();
+                            Json(json!({"text":"{}"}))
+                        }
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        });
+        let file =
+            std::env::temp_dir().join(format!("portal-task-client-{}.json", uuid::Uuid::new_v4()));
+        tokio::fs::write(
+            &file,
+            json!({"port":port,"token":"fixture","capabilityProtocol":2,"computerProtocol":1})
+                .to_string(),
+        )
+        .await
+        .unwrap();
+        let handler = DesktopClientHandler {
+            file: file.clone(),
+            endpoint: "https://fixture.test/a".into(),
+            policy_key: None,
+        };
+        let args = r#"{"capability":"computer","operation":"computer.observe","input":{"app":"TextEdit"}}"#;
+        handler
+            .handle_task_computer(args, Some("scene-a"), "sub_abc")
+            .await
+            .unwrap();
+        let body = receive.recv().await.unwrap();
+        assert_eq!(body["taskId"], "sub_abc");
+        assert_eq!(body["sceneId"], "scene-a");
+        assert!(body["call"].get("taskId").is_none());
+        assert_eq!(body["call"]["input"]["app"], "TextEdit");
+        assert!(handler
+            .handle_task_computer(args, Some("scene-a"), "bad")
+            .await
+            .is_err());
+        assert!(handler
+            .handle_task_computer(args, None, "sub_abc")
+            .await
+            .is_err());
+        assert!(handler
+            .handle_task_computer(r#"{"capability":"work"}"#, Some("scene-a"), "sub_abc")
+            .await
+            .is_err());
         tokio::fs::remove_file(file).await.unwrap();
         server.abort();
     }

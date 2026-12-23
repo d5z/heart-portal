@@ -64,6 +64,81 @@ for Work discovery, requests and result lookups. Calling `portal_client` with
 `capability: "work"` fails before dispatch. The desktop normalizes the Work CLI
 and structured requests against the same action schema before approval.
 
+Computer use is exposed as `portal_computer` only when the connected Desktop
+advertises `computerProtocol: 1` alongside capability protocol 2. Call `{}` for
+the catalog and `{"operation":"computer.observe.help"}` for the operation
+schema and example. Supply arguments through `input` or `input_json`.
+Prefer the dedicated tool. If the main chat exposes only `portal_client`, use
+`{"capability":"computer","operation":"computer.observe.help"}`. When the capability
+is absent, only the exact `computer` group and `computer.*` operations select
+this route. Both spellings use the same registration checks, scene binding,
+permissions and MCP image handling. Discovery
+works in read-only mode. Operations require the originating scene and remain
+subject to Portal and Desktop permission policies. Pi subagents with a source
+scene use the same dedicated tool. The task-scoped broker supplies its task ID
+and scene as private transport metadata. Desktop requests confirmation for data access and actions when Portal, the
+executor or the client requires supervision. Full access skips these prompts
+when all three allow it. Existing requests still require a decision. Cancelling the tool call closes its connection and
+cancels the pending Desktop request. Other Desktop commands remain unavailable
+to subagents. Submit authorized operations through the tool. The Desktop prompt
+collects any approval required by the current policy.
+
+Use `computer.batch` for related operations. On macOS, consecutive different
+queries for the same window can filter one native scan. Each step keeps its
+own cursor and the last page determines the available controls. Reused reads
+report `steps[i].reusedSnapshot`. The desktop never carries this optimization
+across actions, callers or requests. A guarded draft write with `if_empty:true`
+reports `action.draftStatus` and the corresponding step status. A verified
+full match or a preserved draft needs no extra observation. An unconfirmed
+write requires read-only inspection before any further decision.
+
+On macOS, Cargo links the Swift driver into the Portal executable. The
+`--desktop-protocols` handshake advertises `nativeComputerProtocol: 1`.
+Being requests Accessibility and Screen Recording when needed and starts
+the bundled Portal directly in `--desktop-computer` mode. A dedicated pipe on
+file descriptor 3 carries preview controls and local frames separately
+from tool traffic. Portal checks the parent before accessing windows. The background service never owns this
+input session. Building this target requires Xcode Command Line Tools.
+
+On macOS, omit `activate` and `foreground` for ordinary operations. Portal
+works in the background. If a menu, dialog or native event requires focus
+before delivery, Portal automatically brings the target window forward under
+the same permissions. Never force a switch or ask the user to switch for you.
+The user can select View app in the live preview at any time.
+
+A launch receipt confirms a process. On macOS, `hasOnScreenWindow` reports
+whether a standard window was onscreen at the time. On `window_not_found`,
+inspect `computer.windows` for that PID before choosing a window ID. An
+offscreen window alone cannot establish which Space it is in.
+`unreadableOffscreenCount` counts surfaces without an accessible window.
+Only if a running macOS app has no readable window and no specific window
+or snapshot was requested, use `computer.observe` or `computer.screenshot`
+with `{app, foreground:true}` to request one reopen under Portal execution
+permissions. Preserve any required window ID, index or snapshot.
+Verify the same PID after reopening. Background observation and wait never reopen.
+
+On macOS, observations and actions normally include a window screenshot. Set
+`screenshot:false` when the controls suffice. Use `computer.observe` with
+`{app,window_id,screenshot:true}` for an explicit capture or `computer.screenshot`
+with `{app,window_id}` to request a window image with its snapshot. On Windows and Linux, request
+screenshots explicitly if the current catalog offers them. Screenshot capture
+uses the same Portal permissions as other operations and appears in the approval
+card when supervision requires one. Use `query` to find deep controls and
+`offset` to continue a truncated observation. On all three platforms, use
+`computer.observe` with `{snapshot_id,element}` to read an observed control's
+subtree, or use `computer.focus` to focus an observed control. Windows requires
+`foreground:true` for focus. Only request it with permission. References are
+scoped to the caller and window. Opening a different app does not consume them.
+After `stale_snapshot` or `focus_changed`, observe again and verify the target and
+current state before proceeding. Never repeat an input whose outcome is uncertain.
+Desktop screenshots in JPEG or PNG become separate MCP image blocks for
+image-capable models. The default limit is 135,000 bytes before Base64.
+Explicit `screenshot_max_edge` or `screenshot_scale` raises the limit to 900,000
+bytes (1,200,000 Base64 characters). The latest detailed capture takes priority
+over older images in Pi's model request. Live preview uses a separate pipe.
+Text-only models receive the observation text and a notice that they cannot see
+the image. A disconnected or older Desktop does not advertise this tool.
+
 For a subagent outside the workspace, Portal sends the resolved path to the
 private `workdir-check` host command. Desktop checks the active Being's managed
 directories and registered projects. This check is unavailable as a model tool.

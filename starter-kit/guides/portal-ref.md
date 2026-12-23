@@ -5,6 +5,7 @@
 | `portal_status` | (none) | Running version/build ID, effective configuration, live connection state and loaded kit summary; no credential values | `{}` |
 | `portal_exec` | `command`, optional `shell`, `workdir`, `timeout_secs`, `background`, `output_encoding` | Shell output or background session info | `{"command": "uname -a"}` |
 | `portal_work` | Desktop only, optional `operation`, `input` | Catalog, operation help or result | `{"operation":"task.create.help"}` |
+| `portal_computer` | Compatible Desktop with a source scene. Optional `operation` and either `input` or `input_json` | Computer catalog, help or result, including screenshots | `{"operation":"computer.observe.help"}` |
 | `portal_file_manage` | `action`, `path`, optional `destination`, `request_id` | Move, mkdir, Desktop trash or status | `{"action":"move","path":"out.txt","destination":"report.txt"}` |
 | `portal_file_copy` | `path`, optional `destination` | Stage a local input into the workspace, with path and SHA-256 | `{"path":"/source/report.pdf","destination":"inputs/report.pdf"}` |
 | `portal_process` | `action` (`list` \| `poll` \| `log` \| `write` \| `kill`), optional `session_id`, `timeout_ms`, `offset`, `limit`, `data` | Session/output bytes | `{"action": "list"}` |
@@ -56,6 +57,49 @@ Desktop offers Full access and Ask every time (the default). Ask every time
 requires consent before each command, file modification/copy or external tool call. Consent applies only to that invocation;
 repeated operations ask again. There is no automatic reviewer or remembered
 per-operation grant. Approved default commands still use the offline sandbox.
+
+For an authorized GUI task, call `portal_computer` directly. Desktop prompts
+when Portal permissions require approval. In Being's `act`, request the catalog
+with `portal_computer operation=computer` or the observation schema with
+`portal_computer operation=computer.observe.help`. A bare `?` is invalid.
+If only `portal_client` is available to the main chat, use
+`portal_client capability=computer operation=computer` and pass the same
+operations and inputs there. Pi tasks always use the dedicated tool.
+On macOS omit `activate` and `foreground` for ordinary background operations.
+Portal automatically raises the target under the current permissions only
+if a menu, dialog or native event requires focus before delivery. Never force
+a switch, ask for separate approval or ask the user to switch windows.
+The user can choose View app in the preview.
+Do not retry an uncertain action through another tool.
+Call known operations directly. Group up to eight independent observations or
+known steps in one window with `computer.batch`. Use the returned snapshot to
+decide what to do next. Skip focus if the intended editor already has it.
+For macOS drafts, first check the recipient and existing content. Preserve
+existing drafts. With `type` and `if_empty:true`, `action.draftStatus` reports
+`verified` for a full match or `preserved` for a skipped write. Both conclude
+the draft request without a separate read. If `unconfirmed`, inspect only.
+Never press Return or send a draft.
+For example, to inspect Safari use
+`portal_computer operation=computer.observe input_json={"app":"Safari"}`.
+With structured callers, the equivalent arguments are
+`{"operation":"computer.observe","input":{"app":"Safari"}}`.
+Observe the selected app and window
+before acting. On macOS, observations and actions normally include a screenshot.
+Set `screenshot:false` when controls suffice. On Windows and Linux, request
+screenshots explicitly if the catalog supports them. To request an image, use
+`computer.observe` with
+`{app,window_id,screenshot:true}` or, when the catalog offers it, use
+`computer.screenshot` with `{app,window_id}`. Use `query` to find deep controls
+and `offset` to continue a truncated observation. All three drivers support subtree reads.
+`computer.observe` with `{snapshot_id,element}` reads that control's subtree.
+Use `computer.wait` for changing controls. Request `screenshot_max_edge` for a
+more detailed image. On `window_not_found`,
+list windows and select a matching ID. Only when a running macOS app has
+no readable window and no window or snapshot was requested, use
+`computer.observe` or `computer.screenshot` with `{app,foreground:true}`
+to request one reopen. Preserve any required window selector. After
+`stale_snapshot` or `focus_changed`, observe again and verify the target and
+state. Never repeat an input whose outcome is uncertain.
 
 ## Prepare a sandbox task
 

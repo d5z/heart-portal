@@ -66,6 +66,9 @@ struct Cli {
     /// Print the license and attribution notices, then exit
     #[arg(long, exclusive = true)]
     license: bool,
+    /// Print the supported desktop bridge protocols without starting Portal
+    #[arg(long, hide = true, exclusive = true)]
+    desktop_protocols: bool,
     /// Prepare the stable user installation for OS installers without starting it
     #[arg(long, hide = true)]
     install_user_runtime: bool,
@@ -190,8 +193,28 @@ enum KitCommands {
     Status,
 }
 
+fn main() -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::OsStr;
+
+        let mut args = std::env::args_os().skip(1);
+        if args.next().as_deref() == Some(OsStr::new("--desktop-computer")) {
+            anyhow::ensure!(args.next().is_none(), "Invalid desktop computer arguments");
+            extern "C" {
+                fn portal_desktop_computer();
+            }
+            // SAFETY: The statically linked Swift entry takes no arguments and owns
+            // the AppKit main loop. It validates the parent before any UI action.
+            unsafe { portal_desktop_computer() };
+            return Ok(());
+        }
+    }
+    run()
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn run() -> Result<()> {
     #[cfg(windows)]
     windows_console::attach_parent();
     #[cfg(any(windows, target_os = "macos"))]
@@ -207,6 +230,14 @@ async fn main() -> Result<()> {
     }
     let runtime_started = std::time::Instant::now();
     let cli = Cli::parse();
+    if cli.desktop_protocols {
+        let mut protocols = serde_json::json!({"capabilityProtocol": 2, "computerProtocol": 1});
+        if cfg!(target_os = "macos") {
+            protocols["nativeComputerProtocol"] = 1.into();
+        }
+        println!("{protocols}");
+        return Ok(());
+    }
     if cli.license {
         print!(
             "{}\n{}",
@@ -1370,7 +1401,7 @@ async fn handle_request(
 
 // Keep the original MCP text for older callers. Machine consumers do not need to parse it.
 fn tool_error_detail(tool: &str, message: &str) -> serde_json::Value {
-    if matches!(tool, "portal_work" | "portal_client") {
+    if matches!(tool, "portal_work" | "portal_client" | "portal_computer") {
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(message) {
             if value["error"].is_string() {
                 return value;

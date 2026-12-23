@@ -8,7 +8,7 @@ use tokio::{io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader}, net::
 use crate::{config::PortalConfig, tools::{ToolHost, client::{ClientHandler, HOME_WEB_COMMAND}, security::{self, Decision}}};
 use subtle::ConstantTimeEq;
 
-const ALLOWED: &[&str] = &["portal_exec", "portal_process", "portal_file_read", "portal_file_copy", "portal_file_manage", "portal_file_write", "portal_file_edit", "portal_file_list", "portal_search", "portal_web_fetch", "portal_screenshot"];
+const ALLOWED: &[&str] = &["portal_computer", "portal_exec", "portal_process", "portal_file_read", "portal_file_copy", "portal_file_manage", "portal_file_write", "portal_file_edit", "portal_file_list", "portal_search", "portal_web_fetch", "portal_screenshot"];
 
 const MAX_CONCURRENT_TOOL_CALLS: usize = 32;
 // A single desktop Portal serves one Being. Home admission is shared by its tasks.
@@ -51,6 +51,15 @@ fn tool_prompt_metadata(name: &str) -> (Option<String>, Vec<String>) {
         ),
         "portal_process" => ("List, poll, read logs, write stdin, or kill background shell sessions", &[]),
         "portal_web_fetch" => ("Fetch text or JSON content from a specific URL", &[]),
+        // Pi already receives the full operation and recovery instructions from ToolHost.
+        "portal_computer" => (
+            "Inspect and control local applications and browser windows under Portal permissions",
+            &[
+                "For authorized GUI tasks call portal_computer directly. Use only snapshots from this task. Wait for Portal approval when prompted and report blockers without switching to scripts.",
+                "Group known steps with computer.batch. Set snapshot_id and screenshot only at batch level. For actions bind one window, omit selectors on later observations and query the next target last. Act only on the final snapshot.elements. Use matches as evidence and subtreeRoots only for reads.",
+                "Check the recipient and existing draft first. Never send or overwrite a draft. Check draftStatus before continuing and never repeat uncertain input.",
+            ],
+        ),
         "portal_screenshot" => ("Capture the screen or a rectangular region into the workspace", &[]),
         "web_search" => ("Search public web pages by topic or keywords", &[]),
         "web_read" => ("Read and extract clean text from public URLs", &[]),
@@ -91,10 +100,11 @@ impl ToolBridge {
         host.approval_task = Some(session_id.clone());
         let mut definitions: Vec<_> = host.list_tools().await.into_iter()
             .filter(|tool| ALLOWED.contains(&tool.name.as_str())
-                && security::decide(config.security.permission_mode, &tool.name) != Decision::Deny)
+                && (tool.name != "portal_computer" || scene.as_ref().is_some_and(|id| !id.trim().is_empty()))
+                && (tool.name == "portal_computer" || security::decide(config.security.permission_mode, &tool.name) != Decision::Deny))
             .map(|mut tool| {
                 if tool.name == "portal_exec" {
-                    tool.description = "Run a shell command in the task workspace. Desktop commands are unavailable. Use shell='powershell' for PowerShell on Windows. Background commands return a session_id for portal_process.".into();
+                    tool.description = "Run a shell command in the task workspace. Desktop commands are unavailable through the shell. Use shell='powershell' for PowerShell on Windows. Background commands return a session_id for portal_process.".into();
                     tool.input_schema["properties"]["max_output_bytes"]["description"] =
                         json!("Foreground output budget in UTF-8 bytes (default 16000); request more only if needed.");
                 }
@@ -251,6 +261,78 @@ mod tests {
                 }.to_string())
             })
         }
+    }
+
+    struct ComputerClient {
+        calls: Mutex<Vec<Value>>,
+        started: tokio::sync::Notify,
+        cancelled: std::sync::atomic::AtomicBool,
+    }
+    impl ClientHandler for ComputerClient {
+        fn is_desktop(&self) -> bool { true }
+        fn supports_computer(&self) -> bool { true }
+        fn handle_client_command<'a>(&'a self, _: &'a str, _: &'a str, _: Option<&'a str>) -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
+            Box::pin(async { Ok(json!({"scope":"fixture", "tools":[]}).to_string()) })
+        }
+        fn handle_task_computer<'a>(&'a self, args: &'a str, scene: Option<&'a str>, task: &'a str) -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
+            Box::pin(async move {
+                let call: Value = serde_json::from_str(args)?;
+                self.calls.lock().unwrap().push(json!({"call":call,"scene":scene,"task":task}));
+                if call["operation"] == "computer.click" {
+                    struct Guard<'a>(&'a std::sync::atomic::AtomicBool);
+                    impl Drop for Guard<'_> { fn drop(&mut self) { self.0.store(true, std::sync::atomic::Ordering::SeqCst); } }
+                    let _guard = Guard(&self.cancelled);
+                    self.started.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                Ok(json!({"screenshot":{"mimeType":"image/jpeg","data":"/9j/2Q=="}}).to_string())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn computer_bridge_scopes_identity_images_permissions_and_cancellation() {
+        let root = std::env::temp_dir().join(format!("portal-computer-bridge-{}", uuid::Uuid::new_v4()));
+        let mut config = PortalConfig::default();
+        config.security.workspace_root = root.join("workspace");
+        config.prepare_workspace().unwrap();
+        config.security.permission_mode = PermissionMode::Supervised;
+        let handler = Arc::new(ComputerClient { calls: Mutex::new(Vec::new()), started: tokio::sync::Notify::new(), cancelled: std::sync::atomic::AtomicBool::new(false) });
+        let bridge = ToolBridge::start(config.clone(), handler.clone(), Some("scene-a".into()), "sub_test".into(), root.join("bridge"), None).await.unwrap();
+        let source = std::fs::read_to_string(&bridge.extension).unwrap();
+        assert!(source.contains(r#""name":"portal_computer""#));
+        assert!(!source.contains(r#""name":"portal_client""#));
+        assert!(!source.contains(r#""name":"portal_work""#));
+        assert!(request(&bridge, "forged", "portal_computer", json!({})).await.is_none());
+        assert!(request(&bridge, &bridge.token, "portal_client", json!({})).await.is_none());
+        assert!(request(&bridge, &bridge.token, "portal_work", json!({})).await.is_none());
+        let result = request(&bridge, &bridge.token, "portal_computer", json!({"operation":"computer.observe","input":{"app":"TextEdit"}})).await.unwrap();
+        assert_eq!(result["content"][1]["type"], "image");
+        assert_eq!(result["content"][1]["data"], "/9j/2Q==");
+        let calls = handler.calls.lock().unwrap().clone();
+        assert_eq!(calls[0]["scene"], "scene-a");
+        assert_eq!(calls[0]["task"], "sub_test");
+        assert_eq!(calls[0]["call"]["capability"], "computer");
+        assert!(request(&bridge, &bridge.token, "portal_computer", json!({"operation":"computer.observe","taskId":"sub_fake"})).await.unwrap()["isError"] == true);
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", bridge.port)).await.unwrap();
+        stream.write_all(format!("{}\n", json!({"token":bridge.token,"tool":"portal_computer","arguments":{"operation":"computer.click","input":{}}})).as_bytes()).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), handler.started.notified()).await.unwrap();
+        drop(stream);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !handler.cancelled.load(std::sync::atomic::Ordering::SeqCst) { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        drop(bridge);
+        config.security.permission_mode = PermissionMode::ReadOnly;
+        let bridge = ToolBridge::start(config.clone(), handler.clone(), Some("scene-a".into()), "sub_test".into(), root.join("readonly"), None).await.unwrap();
+        assert!(std::fs::read_to_string(&bridge.extension).unwrap().contains(r#""name":"portal_computer""#));
+        assert_ne!(request(&bridge, &bridge.token, "portal_computer", json!({"operation":"computer.observe.help"})).await.unwrap()["isError"], true);
+        assert_eq!(request(&bridge, &bridge.token, "portal_computer", json!({"operation":"computer.observe"})).await.unwrap()["isError"], true);
+        drop(bridge);
+        let bridge = ToolBridge::start(config, handler.clone(), None, "sub_test".into(), root.join("no-scene"), None).await.unwrap();
+        assert!(!std::fs::read_to_string(&bridge.extension).unwrap().contains(r#""name":"portal_computer""#));
+        assert_eq!(request(&bridge, &bridge.token, "portal_computer", json!({})).await.unwrap()["isError"], true);
+        drop(bridge);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     async fn request(bridge: &ToolBridge, token: &str, tool: &str, args: Value) -> Option<Value> {

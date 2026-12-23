@@ -227,7 +227,7 @@ try {
       const body = await fitModelRequest(original, async (image, options) => {
         codec ??= await import(new URL('./utils/image-resize.js', cli));
         return codec.resizeImage(image, options);
-      });
+      }, session.messages);
       const bytes = Buffer.byteLength(body);
       if (body !== original || bytes > MODEL_BODY_LIMIT) {
         write({ type: 'model_request_budget', bytes_before: Buffer.byteLength(original), bytes_after: bytes, blocked: bytes > MODEL_BODY_LIMIT });

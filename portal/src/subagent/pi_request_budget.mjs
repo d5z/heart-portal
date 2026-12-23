@@ -67,15 +67,24 @@ function compactRequestHistory(payload) {
   if (jsonBytes(compacted) < jsonBytes(messages)) payload.messages = compacted;
 }
 
-async function fitModelRequest(body, resizeImage) {
+async function fitModelRequest(body, resizeImage, history) {
   if (Buffer.byteLength(body) <= MODEL_TOOL_TEXT_LIMIT) return body;
   const payload = JSON.parse(body);
-  const pagedReads = new Set(payload.messages.flatMap(message => (message.tool_calls || [])
-    .filter(call => ['web_read', 'web_read_page'].includes(call.function.name)).map(call => call.id)));
+  const calls = payload.messages.flatMap(message => message.tool_calls || []);
+  const pagedReads = new Set(calls
+    .filter(call => ['web_read', 'web_read_page', 'portal_computer'].includes(call.function.name)).map(call => call.id));
+  // Pi groups images from parallel tools after all their text receipts. Match
+  // the original screenshots so a neighboring file read keeps its own budget.
+  const screenshots = new Set();
+  for (const message of history) {
+    if (message.role !== 'toolResult' || message.toolName !== 'portal_computer') continue;
+    for (const part of message.content) if (part.type === 'image') screenshots.add(part.data);
+  }
   let imageBytes = MODEL_IMAGE_TOTAL, changed = false;
-  for (const message of [...payload.messages].reverse()) {
-    // Preserve structured web pages and their continuation cursor under the
-    // normal 20,000-character page contract, including multi-byte content.
+  for (let i = payload.messages.length - 1; i >= 0; i--) {
+    const message = payload.messages[i];
+    // Keep JSON pages intact. Web reads carry a cursor, and Desktop bounds
+    // computer snapshots below this budget, including escaping and multibyte text.
     const textLimit = pagedReads.has(message.tool_call_id) ? 128 * 1024 : MODEL_TOOL_TEXT_LIMIT;
     if (message.role === 'tool' && typeof message.content === 'string' && jsonBytes(message.content) > textLimit) {
       message.content = excerpt(message.content, textLimit,
@@ -88,8 +97,12 @@ async function fitModelRequest(body, resizeImage) {
       if (part.type !== 'image_url') continue;
       const url = part.image_url.url;
       const size = Buffer.byteLength(url);
-      const maxBytes = Math.min(imageBytes, MODEL_IMAGE_LIMIT);
-      if (size <= maxBytes) { imageBytes -= size; continue; }
+      const detailed = message.role === 'user' && message.content[0]?.text === TOOL_IMAGE_LABEL
+        && screenshots.has(url.slice(url.indexOf(',') + 1));
+      const maxBytes = detailed
+        ? (imageBytes === MODEL_IMAGE_TOTAL ? 1_200_064 : imageBytes)
+        : Math.min(imageBytes, MODEL_IMAGE_LIMIT);
+      if (size <= maxBytes) { imageBytes = Math.max(0, imageBytes - size); continue; }
       const match = /^data:(image\/[^;,]+);base64,/.exec(url);
       const image = match && maxBytes >= 32 * 1024 && await resizeImage({ mimeType: match[1], data: url.slice(match[0].length) }, { maxBytes: maxBytes - 64 });
       if (image) {
