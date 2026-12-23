@@ -129,6 +129,19 @@ impl ProcessOwner {
         anyhow::bail!("MCP process ownership is unsupported on this platform")
     }
 
+    // Waiting on the immediate child proves nothing about its descendants.
+    pub async fn confirmed_stopped(&self) -> bool {
+        for _ in 0..20 {
+            #[cfg(windows)]
+            if self.job.as_ref().is_some_and(|job| job.empty()) { return true; }
+            #[cfg(unix)]
+            if unsafe { libc::kill(-self.group, 0) } == -1 &&
+                std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) { return true; }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        false
+    }
+
     pub fn terminate(&self) {
         if self.stopped.swap(true, Ordering::AcqRel) {
             return;
@@ -183,6 +196,13 @@ impl Drop for ProcessOwner {
         }
         self.terminate();
     }
+}
+
+#[cfg(all(test, windows))]
+#[tokio::test]
+async fn missing_job_cannot_confirm_descendant_exit() {
+    let owner = ProcessOwner { stopped: AtomicBool::new(true), job: None, sandbox_pid: None };
+    assert!(!owner.confirmed_stopped().await);
 }
 
 #[cfg(all(test, unix))]

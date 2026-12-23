@@ -4,7 +4,7 @@
 //! up" path: caps, retry policy, URL redaction and the HTTP client. Both
 //! [`ProcessManager`](crate::process_manager::ProcessManager) (background
 //! `portal_exec`) and [`SubagentManager`](crate::subagent::SubagentManager)
-//! deliver through it so Heart sees one envelope shape and one retry story.
+//! share the envelope. Managed Work records each attempt before transmission.
 
 use crate::tools::text::OutputEncoding;
 use serde_json::Value;
@@ -42,6 +42,7 @@ pub struct CallbackConfig {
     pub token: String,
     pub portal_name: String,
     pub client: reqwest::Client,
+    desktop: Option<Arc<dyn crate::tools::client::ClientHandler>>,
 }
 
 /// Shared, cloneable handle to the callback configuration.
@@ -65,7 +66,23 @@ impl HeartCallback {
     /// Called from `--connect` mode before the relay handshake. Without it,
     /// tasks finish silently.
     pub fn set(&self, url: String, token: String, portal_name: String) {
-        let client = match reqwest::Client::builder()
+        self.configure(url, token, portal_name, None);
+    }
+
+    pub(crate) fn configure(
+        &self,
+        url: String,
+        token: String,
+        portal_name: String,
+        desktop: Option<Arc<dyn crate::tools::client::ClientHandler>>,
+    ) {
+        let builder = reqwest::Client::builder();
+        let builder = if desktop.is_some() {
+            builder.redirect(reqwest::redirect::Policy::none()).retry(reqwest::retry::never())
+        } else {
+            builder
+        };
+        let client = match builder
             .timeout(CALLBACK_HTTP_TIMEOUT)
             .connect_timeout(CALLBACK_CONNECT_TIMEOUT)
             .build()
@@ -83,6 +100,7 @@ impl HeartCallback {
                     url,
                     token,
                     portal_name,
+                    desktop,
                     client,
                 });
             }
@@ -111,7 +129,9 @@ impl HeartCallback {
             return;
         };
         tokio::spawn(async move {
-            deliver_callback(cfg, task_id, payload).await;
+            if cfg.submit(task_id.clone(), payload, false).await != Receipt::Accepted {
+                warn!(%task_id, "Background result notification was not confirmed");
+            }
         });
     }
 }
@@ -180,6 +200,42 @@ pub fn redact_url(url: &str) -> String {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Receipt {
+    Accepted,
+    Rejected,
+    Unknown,
+}
+
+impl CallbackConfig {
+    pub(crate) async fn submit(self, id: String, payload: Value, check_only: bool) -> Receipt {
+        if let Some(handler) = &self.desktop {
+            let Some(store) = handler.permissions() else {
+                return Receipt::Unknown;
+            };
+            return store.callback(&self, &id, &payload, check_only).await.unwrap_or_else(|error| {
+                warn!(%error, "Could not record the managed callback");
+                Receipt::Unknown
+            });
+        }
+        if deliver_callback(self, id, payload).await {
+            Receipt::Accepted
+        } else {
+            Receipt::Rejected
+        }
+    }
+
+    pub(crate) async fn post(&self, body: Vec<u8>) -> reqwest::Result<reqwest::Response> {
+        // The existing Heart protocol authenticates this route via its query.
+        self.client
+            .post(format!("{}?token={}", self.url, self.token))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .send()
+            .await
+    }
+}
+
 /// POST the payload, retrying per PRD §3.
 /// Never returns an error: a lost callback is a WARN, not a Portal failure
 /// (the being can still poll).
@@ -197,16 +253,7 @@ pub async fn deliver_callback(cfg: CallbackConfig, task_id: String, payload: Val
         if attempt > 0 {
             time::sleep(CALLBACK_BACKOFF[attempt - 1]).await;
         }
-        // Heart checks `?token=` query param, not Authorization header.
-        let url_with_token = format!("{}?token={}", cfg.url, cfg.token);
-        match cfg
-            .client
-            .post(&url_with_token)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(body.clone())
-            .send()
-            .await
-        {
+        match cfg.post(body.clone()).await {
             Ok(resp) => {
                 let status = resp.status();
                 if status.is_success() {
@@ -381,7 +428,7 @@ mod tests {
     async fn oversized_metadata_is_rejected_before_http_delivery() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let cfg = CallbackConfig { url: format!("http://{}/api/callback", listener.local_addr().unwrap()),
-            token: "test".into(), portal_name: "p".into(), client: reqwest::Client::new() };
+            token: "test".into(), portal_name: "p".into(), desktop: None, client: reqwest::Client::new() };
         let payload = fit_payload(|_| serde_json::json!({"metadata": "x".repeat(CALLBACK_PAYLOAD_MAX_BYTES)}));
         assert!(!deliver_callback(cfg, "test".into(), payload).await);
         assert!(time::timeout(Duration::from_millis(50), listener.accept()).await.is_err());

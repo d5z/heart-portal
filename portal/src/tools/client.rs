@@ -298,13 +298,27 @@ impl super::ToolHost {
                 );
             }
         }
-        call["allowExec"] = self.config.tools.exec.into();
+        if !discovery {
+            self.confirm_request(tool_name, arguments, scene_id).await?;
+        }
+        call["allowExec"] = (*self.commands.borrow()).into();
         call["supervised"] = (mode == PermissionMode::Supervised).into();
         let args = call.to_string();
         let response = if let Some(task_id) = self.approval_task.as_deref() {
             self.client_handler
                 .handle_task_computer(&args, scene_id, task_id)
                 .await
+        } else if let (Some(chat), Some(store), true) = (&self.chat, self.client_handler.permissions(), !discovery && call["capability"] == "work") {
+            // Both Work spellings share the same refusal for this submission.
+            let reviewed = store.chats.review(chat, (&call["operation"], &call["command"], &call["input"]), async {
+                match self.client_handler.handle_client_command("capability", &args, scene_id).await {
+                    Err(error) if serde_json::from_str::<Value>(&error.to_string())
+                        .is_ok_and(|reason| reason["error"] == "approval_denied") => Ok("deny".into()),
+                    result => result,
+                }
+            }).await?;
+            anyhow::ensure!(reviewed != "deny", "Work operation denied by user. Do not repeat this request.");
+            Ok(reviewed)
         } else {
             self.client_handler
                 .handle_client_command("capability", &args, scene_id)
@@ -405,6 +419,7 @@ fn computer_response(text: &str) -> Result<Value> {
 }
 
 pub trait ClientHandler: Send + Sync {
+    fn permissions(&self) -> Option<&crate::permissions::Store> { None }
     fn is_desktop(&self) -> bool {
         false
     }
@@ -455,23 +470,9 @@ impl ClientHandler for NoClientHandler {
 pub struct DesktopClientHandler {
     pub file: PathBuf,
     pub endpoint: String,
-    pub policy_key: Option<ring::hmac::Key>,
+    pub(crate) permissions: Option<crate::permissions::Store>,
 }
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SavedPolicy {
-    version: u8,
-    settings: PolicySettings,
-    full_access_proof: Option<String>,
-}
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PolicySettings {
-    endpoint: String,
-    permission_mode: String,
-}
-
-// A local executor override can only restrict the signed desktop grant.
+// A local executor override can only restrict the desktop grant.
 fn subagent_allows_full_access(file: &std::path::Path) -> bool {
     let bytes = match std::fs::read(file) {
         Ok(bytes) => bytes,
@@ -519,47 +520,8 @@ impl ClientHandler for DesktopClientHandler {
         })
     }
 
-    fn live_permission_mode(
-        &self,
-    ) -> Pin<Box<dyn Future<Output = Option<PermissionMode>> + Send + '_>> {
-        Box::pin(async move {
-            let key = self.policy_key.as_ref()?;
-            // Desktop atomically replaces this protected file on commit. Reading
-            // it also works for a background engine after Desktop has quit.
-            let file = self.file.with_file_name("connection.json");
-            let saved = tokio::task::spawn_blocking(move || {
-                let reader = std::io::BufReader::new(std::fs::File::open(file).ok()?);
-                serde_json::from_reader::<_, SavedPolicy>(reader).ok()
-            })
-            .await
-            .ok()
-            .flatten();
-            let full_access = saved
-                .filter(|p| {
-                    p.version == 1
-                        && p.settings.endpoint == self.endpoint
-                        && p.settings.permission_mode == "full-access"
-                })
-                .and_then(|p| p.full_access_proof)
-                .and_then(|signature| {
-                    base64::engine::general_purpose::STANDARD
-                        .decode(signature)
-                        .ok()
-                })
-                .is_some_and(|proof| {
-                    ring::hmac::verify(
-                        key,
-                        format!("portal-desktop/full-access/{}", self.endpoint).as_bytes(),
-                        &proof,
-                    )
-                    .is_ok()
-                });
-            Some(if full_access {
-                PermissionMode::FullAccess
-            } else {
-                PermissionMode::Supervised
-            })
-        })
+    fn permissions(&self) -> Option<&crate::permissions::Store> {
+        self.permissions.as_ref()
     }
     fn handle_client_command<'a>(
         &'a self,
@@ -607,7 +569,7 @@ impl DesktopClientHandler {
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(std::time::Duration::from_secs(5));
             let client = match verb {
-                "security-approve" | "capability" | "file-trash" => client,
+                "security-approve" | "capability" | "file-trash" | "device-action" | "sandbox-review" => client,
                 HOME_WEB_COMMAND => client.timeout(std::time::Duration::from_secs(40)),
                 _ => client.timeout(std::time::Duration::from_secs(10)),
             };
@@ -962,7 +924,7 @@ mod tests {
         let handler = DesktopClientHandler {
             file: file.clone(),
             endpoint: "test".into(),
-            policy_key: None,
+            permissions: None,
         };
         for (registration, expected) in [
             (json!({"capabilityProtocol":2}), false),
@@ -1299,7 +1261,7 @@ mod tests {
         let handler = Arc::new(DesktopClientHandler {
             file: file.clone(),
             endpoint: "https://fixture.test/a".into(),
-            policy_key: None,
+            permissions: None,
         });
         let first_handler = handler.clone();
         let first = tokio::spawn(async move {
@@ -1366,7 +1328,7 @@ mod tests {
         let handler = DesktopClientHandler {
             file: file.clone(),
             endpoint: "https://fixture.test/a".into(),
-            policy_key: None,
+            permissions: None,
         };
         let args = r#"{"capability":"computer","operation":"computer.observe","input":{"app":"TextEdit"}}"#;
         handler
@@ -1415,7 +1377,7 @@ mod tests {
         .await
         .unwrap();
         let handler = DesktopClientHandler {
-            policy_key: None,
+            permissions: None,
             file: file.clone(),
             endpoint: "https://fixture.test/a".into(),
         };

@@ -44,6 +44,12 @@ pub fn is_subagent_tool(name: &str) -> bool {
     TOOL_NAMES.contains(&name)
 }
 
+// These operations enforce the authenticated scene in handle_submission,
+// spawn and the task manager. They do not grant access to a task's tools.
+pub(super) fn is_task_flow(name: &str) -> bool {
+    matches!(name, "portal_subagent_spawn" | "portal_subagent_status" | "portal_subagent_wait")
+}
+
 /// Only `portal_subagent_setup`: advertised on its own when the sub-agent is
 /// enabled but pi is not installed yet, because calling it is how pi gets
 /// installed (see [`SubagentManager::ensure_pi_installed`]).

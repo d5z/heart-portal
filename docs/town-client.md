@@ -12,14 +12,37 @@ also explicitly selects `full-access`. File access can leave the workspace and
 commands run on the host without a desktop approval service. Tool enable flags,
 an explicitly configured exec allowlist, and OS permissions still apply.
 
-Town-Client passes `--permission-mode` on every launch, overriding the config's
-mode with the user's saved `supervised` (Ask every time, the client default) or
-`full-access` (Full access) policy. The client migrates old `auto-review` and
-read-only settings to `supervised`; the engine accepts `auto-review` only as a
-compatibility alias for `supervised`. Commands and file modifications each need
-consent in this mode, with no automatic reviewer or remembered per-operation grants. Client registration via `HEART_PORTAL_CLIENT_FILE` provides
-scene commands and tool approvals. Absence of a client handler does not bypass
-an explicitly selected restricted mode.
+Town-Client passes `--permission-mode supervised` at launch. Desktop no longer reads global access proofs or accepts a mode change as an approval. Each queued request needs a decision scoped to that operation. Commands have no host escalation fallback. Legacy desktop capture is unavailable without user selection of a target.
+
+For managed installations, one local approval covers starting a permitted Kit if needed and calling the displayed operation. The prompt uses the installed manifest and normalized arguments. A registered custom tool uses the owning MCP server and its live tool definition. The engine rechecks the installation and the enabled choice before dispatch. A decision neither changes the application switch nor persists a grant. Registration of unknown custom tools still requires explicit reload. The approval metadata stays on the desktop command channel.
+
+The desktop registration at `HEART_PORTAL_CLIENT_FILE` carries scene commands and approval requests. The permissions store partitions rules by `HEART_PORTAL_PERMISSION_SUBJECT`. The managed workspace is supplied by `HEART_PORTAL_WORKSPACE` so changing the desktop preference leaves imported TOML intact. Existing directories get no implicit grants. The desktop creates an empty dedicated folder in its own user profile. The engine verifies the one-time enrollment, records its filesystem identity and initial edit rule together, and checks that identity on reuse. Revocation and read-only settings survive restarts. A missing or replaced folder cannot inherit access.
+
+On managed desktops, chat and the built-in Subagent share the device catalog. Each published tool has one permission. The platform and current settings determine the available tools, descriptions and parameters. The engine rechecks the request and active policy before consent. Explicit tool and desktop action identifiers in the source can only narrow the request. A blocked, declined, failed or unverified operation stops subsequent device attempts in that submission or task run. Old mixed tool names are reserved for internal communication.
+
+At chat registration and built-in task startup, the engine checks explicit device tool and native action identifiers against the same local switches used for execution. A disabled capability can be reported to the desktop even when the model sees no callable tool. Device identifiers in both paths accept Markdown-escaped underscores from the chat editor. The desktop associates missing permissions with the originating message or task and offers a settings link below that request. This local notice requires no device access and never grants permission or retries an action.
+
+A managed desktop publishes `portal_microphone` and `portal_camera` separately. A call has one source and requires an active chat submission or built-in task. The desktop asks the user to start and stop the recording. The tool returns draft or skip status only. The user sends any attachment separately. For screenshots, `portal_pick_screenshot_file` accepts the enabled `screenCapture` source and opens a local picker for one existing JPEG or PNG. The legacy capture tool remains disabled on managed desktops.
+
+The desktop exposes separate `portal_screen_capture` and `portal_input_control` tools on Windows and per-app `portal_device_<app>` tools on macOS. Windows supports one selected window or the whole desktop, plus separately approved scroll and page steps. A single focused native multiline editor also supports one caret click at a reviewed relative position or one reviewed line of literal text at the caret. Uncertain edits must never be replayed. macOS supports one day of calendar events, incomplete reminders due on a selected day in one list, and a single email address chosen through the system picker. On macOS, `selectedMail` and `selectedNote` require one item selected in the open system app and a separate review before reading plain text. They cannot read attachments, save or send messages, or change notes. `pickPhoto` requests one still image through the system picker on supported versions. Read actions take only an action name. The user's choice of target stays on the client. Callers cannot pass window handles, input sequences, filenames or calendar IDs. The desktop rechecks the current submission and policy before use and draft insertion. The existing Relay carries a status, with no new server fields or data upload.
+
+System app decisions live in the existing subject-scoped device policy. A task can remember an exact read or a hand-picked copy after explicit confirmation. Every pick still needs user input. An explicit permission-only request can use `permissionOnly: true` with the corresponding `portal_pick_<app>_file` tool for system apps or with `contactEmail` and `pickPhoto`. Saving this choice does not invoke a picker or access app data. Only an active submission can introduce a scope. Settings can change an existing rule or remove it by selecting Ask. Disabling the app suspends its rules. Recheck the active submission and revision before use and after a save.
+
+The first permission release changes only the desktop and its local Portal. Existing Relay metadata may link a request. Without both association fields, only one active request in the same scene may be presented for explicit local confirmation. A partial binding cannot be downgraded to a suggestion.
+
+Only an authenticated active chat submission can reuse a read decision. For a bounded public fetch or a typed Work task or goal lookup the engine marks the local approval request with `taskRead`. Only `allow-task` covers another matching read. The older `allow-once` still covers one invocation. The in-memory decision matches the subject, permission revisions, workspace, tool and exact record or URL. Each web read uses the approved byte limit or less. A declined increase leaves the smaller allowance intact. Each invocation performs a fresh read with current policy checks. No grant or response body is persisted by this mechanism.
+
+Managed Work records each callback attempt in the local subject's SQLite store before sending it. Repeated events check the original destination and payload digest. A successful HTTP response means acceptance. Ambiguous responses and interrupted sends remain unconfirmed without replay. No new Heart endpoint or deduplication guarantee is required.
+
+The authenticated local permission channel accepts an explicit file selection for a single copy into the registered dedicated folder. It verifies the subject, revision, file identity, size, modification time and effective permissions. It rejects links, protected paths and existing destinations. The engine stages a separate copy privately and rechecks the pinned destination before exclusive publication. No permission for the original is saved. This action is unavailable to model tools and requires no upstream service change.
+
+A desktop workspace change for an active managed Pi run first stops that run and revokes pending operations and task grants. The local Work API records an interrupted turn without cancelling its parent item. The desktop folder picker supplies the folder identity and permission revision. Only an explicitly submitted description of the remaining work enters a new Pi session, linked by the original task ID. No files, historical messages or approvals are copied. Subsequent turns recheck the selected directory and keep the original output paths in earlier turns. No project registration or default workspace change is implied.
+
+Managed Pi file steps keep task-level outcomes across turns. Resuming a suspended turn consumes only its own tool receipts. Read contents awaiting delivery to Pi stay in memory. After a restart, a matched receipt reports unavailable contents so independent steps can continue without repeating the read. The desktop projects only file names and outcomes for the active permission subject. When settings cover a pending ordinary request, the original task still needs explicit continuation. Listing requests does not authorize or run them.
+
+A managed create-only Pi write that encounters an occupied name pauses in the original task. Once the required access is approved, the client can cancel this delivery or accept the proposed sibling name. The engine computes the name and checks the original subject, request, revision, proposal number, directory identity and policy before exclusive creation. Another collision needs a fresh choice. Waiting survives restart, and completed writes in the same batch retain their receipts. This extends only the authenticated local permission channel.
+
+A pending workspace selection keeps file operations suspended on the candidate root. The local permission API commits the directory rule and a subject-scoped transaction receipt together. The desktop uses the receipt to finish or discard the staged connection after an interrupted save. Managed startup requires an existing directory. Saving an eligible operation requires a separate confirmation. Replacement still requires fresh consent.
 
 The bundled runtime advertises `executorPermissions` through the local Work
 capability file. For desktop Pi tool calls, `permissions.internal` in
@@ -36,7 +59,7 @@ Task budgets and deadlines set by external callers still apply.
 
 The local `subagent-setup` CLI is an explicit administrator operation and can
 save the model configuration without a running desktop approval service. It
-preserves the saved permission mode; remote `portal_subagent_setup` tool calls
+preserves the managed execution policy; remote `portal_subagent_setup` tool calls
 still require approval in restricted modes. Cancelling setup or stopping Portal
 cancels the installer and its child processes.
 

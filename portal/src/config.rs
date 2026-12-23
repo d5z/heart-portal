@@ -171,6 +171,9 @@ pub struct PortalConfig {
 pub struct SubagentConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Last explicit desktop disable. Re-enabling never revives older approvals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_disabled_at: Option<u64>,
 
     /// argv to launch pi. Resolution order when unset:
     /// `~/.heart-portal/pi/bin/pi`, then `pi`, then `prime-agent` on PATH.
@@ -429,6 +432,7 @@ impl Default for SubagentConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            desktop_disabled_at: None,
             command: None,
             auto_install: true,
             inherit_model: false,
@@ -683,6 +687,11 @@ impl PortalConfig {
             "Cannot initialize configured workspace '{}'; check portal.toml and directory permissions",
             root.display()
         ))?;
+        self.resolve_workspace()
+    }
+
+    pub fn resolve_workspace(&mut self) -> Result<()> {
+        let root = &self.security.workspace_root;
         let canonical = root
             .canonicalize()
             .with_context(|| format!("Cannot resolve configured workspace '{}'", root.display()))?;
@@ -711,7 +720,7 @@ fn default_workspace_root() -> PathBuf {
     }
 }
 
-fn workspace_path_from_canonical(path: PathBuf) -> PathBuf {
+pub(crate) fn workspace_path_from_canonical(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::{OsStrExt, OsStringExt};

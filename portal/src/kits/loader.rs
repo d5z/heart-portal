@@ -13,6 +13,7 @@ use super::manifest::KitManifest;
 
 #[derive(Debug, Clone)]
 pub struct LoadedKit {
+    pub(crate) permit: Option<String>,
     pub manifest: KitManifest,
     pub kit_dir: PathBuf,
     pub command: Vec<String>,
@@ -251,6 +252,7 @@ fn load_manifest(
 
     let auth = AuthState::load(kit_dir, &manifest, &environment);
     Ok(Some(LoadedKit {
+        permit: None,
         environment,
         auth,
         manifest,

@@ -33,6 +33,7 @@ pub enum LedgerTaskStatus {
     /// Kept so ledgers written by older Portals still load and reconcile.
     Queued,
     Running,
+    WaitingApproval,
     Done,
     Failed,
     Cancelled,
@@ -45,7 +46,7 @@ impl LedgerTaskStatus {
     /// Running (and legacy queued) tasks are the ones restart reconciliation
     /// must resolve.
     pub fn is_open(self) -> bool {
-        matches!(self, LedgerTaskStatus::Queued | LedgerTaskStatus::Running)
+        matches!(self, LedgerTaskStatus::Queued | LedgerTaskStatus::Running | LedgerTaskStatus::WaitingApproval)
     }
 }
 
@@ -97,7 +98,31 @@ pub struct TaskRecord {
     pub error: Option<String>,
     pub result_head: Option<String>,
     pub launch: Option<RecordedLaunch>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub creations: BTreeMap<PathBuf, Creation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_mutations: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permission_subject: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused_for_move: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moved_directory: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) checkpoint: Option<super::approval::Checkpoint>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Creation {
+    pub sha256: String,
+    // No result after a durable attempt means the effect is unknown.
+    pub created: Option<bool>,
+}
+
+pub(super) const VERIFY_CREATION: &str =
+    "File operation could not be verified. Check the destination before continuing. Do not retry automatically.";
+
+pub(crate) use super::approval::Delivery;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecordedLaunch {
@@ -107,6 +132,25 @@ pub struct RecordedLaunch {
 }
 
 impl TaskRecord {
+    // Only an unmanaged runner may use the unscoped legacy partition.
+    pub fn belongs_to(&self, subject: Option<&str>) -> bool {
+        self.permission_subject.as_deref() == subject
+    }
+
+    pub(super) fn creation_error(&self) -> Option<(super::TaskStatus, &'static str)> {
+        if self.unverified_creation() {
+            Some((super::TaskStatus::Interrupted, VERIFY_CREATION))
+        } else if self.creations.values().any(|entry| entry.created == Some(false)) {
+            Some((super::TaskStatus::Failed, "A new file could not be created. Check the destination and choose an unused name."))
+        } else {
+            None
+        }
+    }
+
+    pub fn unverified_creation(&self) -> bool {
+        !self.pending_mutations.is_empty() || self.creations.values().any(|attempt| attempt.created.is_none())
+    }
+
     pub fn status(&self) -> LedgerTaskStatus {
         self.status.unwrap_or(LedgerTaskStatus::Interrupted)
     }
@@ -130,6 +174,57 @@ fn default_version() -> u32 {
 }
 
 impl Ledger {
+    // Until a receipt is durable, even a manual retry must check the original output.
+    pub(super) fn set_mutation(&mut self, id: &str, operation: &str, pending: bool) -> Result<()> {
+        let row = self.tasks.iter_mut().find(|row| row.task_id == id).context("Unknown task")?;
+        let previous = row.pending_mutations.clone();
+        if pending {
+            anyhow::ensure!(!previous.iter().any(|item| item == operation), "Already submitted");
+            row.pending_mutations.push(operation.into());
+        } else {
+            row.pending_mutations.retain(|item| item != operation);
+        }
+        if let Err(error) = self.save() {
+            self.tasks.iter_mut().find(|row| row.task_id == id).unwrap().pending_mutations = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub(super) fn begin_creation(&mut self, id: &str, path: &Path, sha256: String) -> Result<()> {
+        let row = self.tasks.iter_mut().find(|row| row.task_id == id && row.status().is_open())
+            .context("No active task for this file")?;
+        if let Some(entry) = row.creations.get(path) {
+            match entry.created {
+                None => anyhow::bail!("{}", VERIFY_CREATION),
+                Some(true) => anyhow::bail!("File already delivered by this task. Use the original receipt."),
+                Some(false) => {}
+            }
+        }
+        let previous = row.creations.insert(path.into(), Creation { sha256, created: None });
+        if let Err(error) = self.save() {
+            let row = self.tasks.iter_mut().find(|row| row.task_id == id).unwrap();
+            row.creations.remove(path);
+            if let Some(entry) = previous { row.creations.insert(path.into(), entry); }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish_creation(&mut self, id: &str, path: &Path, created: bool) -> Result<()> {
+        let row = self.tasks.iter_mut().find(|row| row.task_id == id && row.status().is_open())
+            .context("File task no longer active")?;
+        let attempt = row.creations.get_mut(path).context("File creation was not registered")?;
+        anyhow::ensure!(attempt.created.is_none(), "File creation already resolved");
+        attempt.created = Some(created);
+        if let Err(error) = self.save() {
+            self.tasks.iter_mut().find(|row| row.task_id == id).unwrap()
+                .creations.get_mut(path).unwrap().created = None;
+            return Err(error.context(VERIFY_CREATION));
+        }
+        Ok(())
+    }
+
     /// Empty ledger bound to `path` (nothing written until `save`).
     pub fn empty(path: PathBuf) -> Self {
         Self {
@@ -332,27 +427,33 @@ impl Ledger {
 
     /// Mark every open task interrupted — the honest outcome when the daemon
     /// is gone and the work cannot be recovered.
-    pub fn interrupt_open_tasks(&mut self, error: &str) -> Vec<&mut TaskRecord> {
+    pub fn interrupt_open_tasks(&mut self, error: &str, subject: Option<&str>) -> Vec<&mut TaskRecord> {
         let mut changed = Vec::new();
-        for t in self.tasks.iter_mut().filter(|t| t.status().is_open()) {
+        for t in self.tasks.iter_mut().filter(|t| {
+            t.belongs_to(subject) && matches!(t.status(), LedgerTaskStatus::Running | LedgerTaskStatus::Queued)
+        }) {
             t.status = Some(LedgerTaskStatus::Interrupted);
             t.ended_ms = Some(now_ms());
-            t.error = Some(error.to_string());
+            t.error = Some(if t.unverified_creation() { VERIFY_CREATION } else { error }.to_string());
             changed.push(t);
         }
         changed
     }
 
-    /// Keep the newest [`MAX_FINISHED_TASKS`] finished rows; open tasks always stay.
-    pub fn prune(&mut self) {
-        let finished = self.tasks.iter().filter(|t| !t.status().is_open()).count();
+    /// Keep the newest finished rows plus active tasks and unresolved managed callbacks.
+    pub fn prune(&mut self, subject: Option<&str>) {
+        let prunable = |t: &TaskRecord| {
+            t.belongs_to(subject) && !t.status().is_open()
+                && !(t.permission_subject.is_some() && t.callback == Some(LedgerCallbackState::Pending))
+        };
+        let finished = self.tasks.iter().filter(|t| prunable(t)).count();
         if finished <= MAX_FINISHED_TASKS {
             return;
         }
         let mut to_drop = finished - MAX_FINISHED_TASKS;
         // `tasks` is append-ordered, so dropping from the front drops the oldest.
         self.tasks.retain(|t| {
-            if to_drop > 0 && !t.status().is_open() {
+            if to_drop > 0 && prunable(t) {
                 to_drop -= 1;
                 false
             } else {
@@ -406,6 +507,56 @@ mod tests {
         if let Some(dir) = path.parent() {
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn mutation_receipt_is_required_after_restart() {
+        let path = temp_ledger_path("mutation");
+        let mut ledger = Ledger::empty(path.clone());
+        ledger.start_task("a", "one", "edit", "/ws", None);
+        ledger.set_mutation("a", "change", true).unwrap();
+        let mut reopened = Ledger::load(path.clone());
+        assert!(reopened.task("a").unwrap().unverified_creation());
+        assert!(reopened.set_mutation("a", "change", true).is_err());
+        reopened.set_mutation("a", "change", false).unwrap();
+        assert!(!Ledger::load(path.clone()).task("a").unwrap().unverified_creation());
+        cleanup(&path);
+    }
+
+    #[test]
+    fn a_crash_between_create_and_receipt_never_authorizes_a_replay() {
+        let path = temp_ledger_path("create");
+        let mut ledger = Ledger::empty(path.clone());
+        ledger.start_task("a", "one", "save", "/ws", None);
+        ledger.start_task("b", "two", "save", "/ws", None);
+        let target = path.with_file_name("result.txt");
+        ledger.begin_creation("a", &target, "first".into()).unwrap();
+        std::fs::write(&target, "existing").unwrap();
+        let mut reopened = Ledger::load(path.clone());
+        assert!(reopened.begin_creation("a", &target, "changed".into()).is_err());
+        reopened.interrupt_open_tasks("interrupted", None);
+        assert_eq!(reopened.task("a").unwrap().error.as_deref(), Some(VERIFY_CREATION));
+        assert_eq!(reopened.task("b").unwrap().error.as_deref(), Some("interrupted"));
+        assert!(reopened.finish_creation("a", &target, true).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "existing");
+        cleanup(&path);
+    }
+
+    #[test]
+    fn a_recorded_receipt_survives_restart_and_cannot_be_answered_twice() {
+        let path = temp_ledger_path("receipt");
+        let target = path.with_file_name("result.txt");
+        let mut ledger = Ledger::empty(path.clone());
+        ledger.start_task("a", "one", "save", "/ws", None);
+        ledger.begin_creation("a", &target, "digest".into()).unwrap();
+        ledger.finish_creation("a", &target, true).unwrap();
+        let mut loaded = Ledger::load(path.clone());
+        assert!(!loaded.task("a").unwrap().unverified_creation());
+        assert!(loaded.finish_creation("a", &target, false).is_err());
+        assert!(loaded.begin_creation("a", &target, "replacement".into()).is_err());
+        assert_eq!(loaded.task("a").unwrap().creations[&target].sha256, "digest");
+        assert_eq!(loaded.task("a").unwrap().creations[&target].created, Some(true));
+        cleanup(&path);
     }
 
     #[test]
@@ -514,7 +665,7 @@ mod tests {
         assert_eq!(open.len(), 1);
         assert_eq!(open[0].task_id, "sub_open");
 
-        let changed = ledger.interrupt_open_tasks("Portal restarted while the task was running");
+        let changed = ledger.interrupt_open_tasks("Portal restarted while the task was running", None);
         assert_eq!(changed.len(), 1);
         assert_eq!(
             ledger.task("sub_open").unwrap().status(),
@@ -522,6 +673,26 @@ mod tests {
         );
         assert!(ledger.task("sub_open").unwrap().error.is_some());
         assert!(ledger.open_tasks().is_empty());
+    }
+
+    #[test]
+    fn pruning_keeps_managed_receipts_until_their_owner_recovers() {
+        let mut book = Ledger::empty(PathBuf::new());
+        book.start_task("pending", "k", "b", "/ws", None);
+        book.tasks[0].permission_subject = Some("owner".into());
+        book.finish_task("pending", LedgerTaskStatus::Done, 1, 1, None);
+        for i in 0..MAX_FINISHED_TASKS {
+            let id = format!("new_{i}");
+            book.start_task(&id, "k", "b", "/ws", None);
+            book.tasks.last_mut().unwrap().permission_subject = Some("owner".into());
+            book.finish_task(&id, LedgerTaskStatus::Done, 1, 1, None);
+            book.set_callback_state(&id, LedgerCallbackState::Sent);
+        }
+        book.prune(Some("owner"));
+        assert!(book.task("pending").is_some());
+        book.set_callback_state("pending", LedgerCallbackState::Sent);
+        book.prune(Some("owner"));
+        assert!(book.task("pending").is_none());
     }
 
     #[test]
@@ -533,7 +704,7 @@ mod tests {
             ledger.start_task(&id, "k", "b", "/ws", None);
             ledger.finish_task(&id, LedgerTaskStatus::Done, 0, 0, None);
         }
-        ledger.prune();
+        ledger.prune(None);
 
         let finished = ledger.tasks.iter().filter(|t| !t.status().is_open()).count();
         assert_eq!(finished, MAX_FINISHED_TASKS);

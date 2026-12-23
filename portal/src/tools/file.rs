@@ -46,14 +46,71 @@ fn checksum(bytes: &[u8]) -> String {
 fn check_revision(arguments: &Value, bytes: &[u8]) -> Result<()> {
     if let Some(expected) = arguments.get("expected_sha256") {
         anyhow::ensure!(
-            expected.as_str() == Some(checksum(bytes).as_str()),
+            expected.as_str().is_some_and(|hash| hash.eq_ignore_ascii_case(&checksum(bytes))),
             "file_conflict: File changed since it was read. Read it again and reapply only the intended edits."
         );
     }
     Ok(())
 }
 
-async fn atomic_write(path: &Path, bytes: &[u8], create_only: bool) -> std::io::Result<()> {
+#[derive(Default)]
+pub(crate) struct Commit<'a> {
+    pub delivery: Option<&'a crate::subagent::ledger::Delivery>,
+    pub scope: Option<(&'a crate::permissions::Store, i64)>,
+    pub mode_revision: Option<i64>,
+    pub chat: Option<&'a crate::permissions::chat::Binding>,
+    pub shared: Option<tokio::sync::watch::Receiver<()>>,
+}
+
+impl Commit<'_> {
+    pub(super) fn check(&self) -> Result<()> {
+        anyhow::ensure!(self.shared.as_ref().is_none_or(|grant| grant.has_changed().is_ok()),
+            "Shared permission revoked before file submission");
+        if let Some((store, revision)) = self.scope {
+            anyhow::ensure!(store.current_revision()? == revision
+                && self.mode_revision.is_none_or(|expected| expected == store.access_mode().revision)
+                && self.chat.is_none_or(|chat| store.chats.current(chat)),
+                "Permissions or chat changed before file submission. Review the operation again.");
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn read(&self, config: &PortalConfig, tool: &str, args: Value) -> Result<Value> {
+        let operation = async {
+            let filter = || self.scope.map(|(store, _)| store.file_filter(
+                config.security.permission_mode == crate::config::PermissionMode::FullAccess)).transpose();
+            match tool {
+                "portal_file_read" => read(config, args).await,
+                "portal_file_list" => list(config, args, filter()?).await,
+                "portal_search" => super::search::search(config, args, filter()?).await,
+                _ => anyhow::bail!("Unsupported file read"),
+            }
+        };
+        let Some((store, revision)) = self.scope else { return operation.await };
+        let mode = store.access_mode();
+        self.check()?;
+        let read = store.guard_read(mode, revision, operation);
+        let value = if let Some(mut grant) = self.shared.clone() {
+            tokio::select! {
+                biased;
+                _ = grant.changed() => anyhow::bail!("Shared permission revoked during read"),
+                result = read => result?,
+            }
+        } else { read.await? };
+        self.check()?;
+        Ok(value)
+    }
+
+    async fn claim(&self) -> Result<()> {
+        self.check()?;
+        if let Some(task) = self.delivery {
+            task.claim_existing().await?;
+        }
+        self.check()
+    }
+}
+
+async fn atomic_write(path: &Path, bytes: &[u8], reviewed: Option<&ReviewedTarget>, commit: &Commit<'_>) -> std::io::Result<()> {
     use tokio::io::AsyncWriteExt;
     struct Temporary(PathBuf);
     impl Drop for Temporary {
@@ -72,14 +129,16 @@ async fn atomic_write(path: &Path, bytes: &[u8], create_only: bool) -> std::io::
         file.set_permissions(metadata.permissions()).await?;
     }
     file.write_all(bytes).await?;
-    file.flush().await?;
+    file.sync_all().await?;
     drop(file);
-    if create_only {
-        // Link an already flushed file without ever replacing an existing entry.
-        tokio::fs::hard_link(&temp.0, path).await?;
-    } else {
-        tokio::fs::rename(&temp.0, path).await?;
+    if let Some(reviewed) = reviewed {
+        reviewed.check(path).map_err(std::io::Error::other)?;
     }
+    commit.claim().await.map_err(std::io::Error::other)?;
+    if let Some(reviewed) = reviewed {
+        reviewed.check(path).map_err(std::io::Error::other)?;
+    }
+    tokio::fs::rename(&temp.0, path).await?;
     Ok(())
 }
 
@@ -272,6 +331,16 @@ pub(crate) fn sensitive_read(config: &PortalConfig, path: &Path) -> Result<bool>
     Ok(secret || config.config_path.as_ref().map(|p| p.canonicalize()).transpose()?.as_deref() == Some(path))
 }
 
+pub(crate) fn validate_write_components(relative: &Path) -> Result<()> {
+    for part in relative.components() {
+        let raw = part.as_os_str().to_string_lossy().to_ascii_lowercase();
+        let name = raw.trim_end_matches(['.', ' ']);
+        anyhow::ensure!(!name.contains(':') && !matches!(name, ".git" | ".codex" | ".agents" | "portal.toml" | "desktop-portal.toml" | "mcp.toml") && !crate::sensitive_paths::is_secret_name(name),
+            "Protected configuration cannot be changed in supervised mode");
+    }
+    Ok(())
+}
+
 pub(crate) fn authorize_write(config: &PortalConfig, path: &Path) -> Result<()> {
     use crate::config::PermissionMode;
     if config.security.permission_mode == PermissionMode::FullAccess { return Ok(()); }
@@ -293,12 +362,7 @@ pub(crate) fn authorize_write(config: &PortalConfig, path: &Path) -> Result<()> 
     }
     let root = canonical_workspace_root(config)?;
     let relative = path.strip_prefix(&root)?;
-    for part in relative.components() {
-        let raw = part.as_os_str().to_string_lossy().to_ascii_lowercase();
-        let name = raw.trim_end_matches(['.', ' ']);
-        anyhow::ensure!(!name.contains(':') && !matches!(name, ".git" | ".codex" | ".agents" | "portal.toml" | "desktop-portal.toml" | "mcp.toml") && !crate::sensitive_paths::is_secret_name(name),
-            "Protected configuration cannot be changed in supervised mode");
-    }
+    validate_write_components(relative)?;
     if let Some(config_path) = &config.config_path {
         let canonical = config_path.canonicalize()?;
         anyhow::ensure!(path != canonical, "Cannot change active Portal configuration in supervised mode");
@@ -549,27 +613,100 @@ pub(super) fn destination(config: &PortalConfig, source: &Path, args: &Value, co
     Ok(target)
 }
 
-pub async fn copy(config: &PortalConfig, arguments: Value) -> Result<Value> {
+// A canonical name alone does not distinguish a replacement at the same path.
+// For a new file, pin the nearest existing directory and the missing suffix.
+#[derive(PartialEq)]
+pub(crate) enum ReviewedTarget {
+    File(same_file::Handle, std::time::SystemTime, u64),
+    Directory(same_file::Handle),
+    New(PathBuf, same_file::Handle),
+}
+
+impl ReviewedTarget {
+    pub(crate) fn capture(path: &Path, create: bool) -> Result<Self> {
+        if create {
+            let mut parent = path.parent().context("Missing destination directory")?;
+            while !parent.try_exists()? {
+                parent = parent.parent().context("Missing destination directory")?;
+            }
+            anyhow::ensure!(parent.canonicalize()? == parent && parent.is_dir(), "Invalid destination directory");
+            return Ok(Self::New(parent.to_owned(), same_file::Handle::from_path(parent)?));
+        }
+        let metadata = path.symlink_metadata()?;
+        anyhow::ensure!(metadata.is_file() || metadata.is_dir(), "Expected a regular file or directory");
+        let handle = same_file::Handle::from_path(path)?;
+        Self::from_handle(handle)
+    }
+
+    fn from_handle(handle: same_file::Handle) -> Result<Self> {
+        let info = handle.as_file().metadata()?;
+        if info.is_dir() { return Ok(Self::Directory(handle)); }
+        anyhow::ensure!(info.is_file(), "Expected an existing regular file");
+        Ok(Self::File(handle, info.modified()?, info.len()))
+    }
+
+    pub(super) fn check(&self, path: &Path) -> Result<()> {
+        anyhow::ensure!(self == &Self::capture(path, matches!(self, Self::New(..)))?,
+            "File or directory changed while awaiting confirmation. Review it again.");
+        Ok(())
+    }
+}
+
+async fn create_file(path: &Path, bytes: &[u8], reviewed: Option<&ReviewedTarget>, commit: &Commit<'_>) -> Result<()> {
     use tokio::io::AsyncWriteExt;
-    let source = arguments.get("path").and_then(Value::as_str).ok_or_else(|| anyhow::anyhow!("Missing source path"))?;
+    let parent = path.parent().context("Missing destination directory")?;
+    commit.check()?;
+    let delivery = commit.delivery;
+    if let Some(task) = delivery {
+        task.begin(path, checksum(bytes)).await?;
+    }
+    let open = async {
+        if let Some(reviewed) = reviewed { reviewed.check(path)?; }
+        tokio::fs::create_dir_all(parent).await?;
+        anyhow::ensure!(parent.canonicalize()? == parent, "File target changed after approval");
+        commit.check()?;
+        Ok::<_, anyhow::Error>(tokio::fs::OpenOptions::new().write(true).create_new(true).open(path).await?)
+    };
+    let mut file = match open.await {
+        Ok(file) => file,
+        Err(error) => {
+            if let Some(task) = delivery { task.finish(path, false).await?; }
+            return Err(error).context("Could not create a new file. No existing file was replaced");
+        }
+    };
+    // An error after creation leaves the result uncertain. Do not unlink a path
+    // which may now refer to somebody else's file, or report a successful save.
+    file.write_all(bytes).await?;
+    file.sync_all().await?;
+    if let Some(task) = delivery { task.finish(path, true).await?; }
+    Ok(())
+}
+
+pub(crate) async fn copy(config: &PortalConfig, arguments: Value, approved_target: Option<&Path>, reviewed: Option<&ReviewedTarget>, commit: &Commit<'_>) -> Result<Value> {
+    let source = arguments.get("path").and_then(Value::as_str).context("Missing source path")?;
     let source = resolve_existing_path(config, source)?;
     let target = destination(config, &source, &arguments, true)?;
     let lock = mutation_lock(&target);
     let _guard = lock.lock().await;
+    anyhow::ensure!(approved_target.is_none_or(|p| p == target), "Copy destination changed after approval");
     let bytes = bounded_bytes(config, &source, 128 * 1024 * 1024).await?;
-    tokio::fs::create_dir_all(target.parent().unwrap()).await?;
-    let mut file = tokio::fs::OpenOptions::new().write(true).create_new(true).open(&target).await?;
-    file.write_all(&bytes).await?;
-    file.flush().await?;
+    create_file(&target, &bytes, reviewed, commit).await?;
     Ok(write_result(&target, &bytes, "Input file staged in workspace".into()))
 }
 
-pub async fn write(config: &PortalConfig, arguments: Value) -> Result<Value> {
-    let path_str = arguments
-        .get("path")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow::anyhow!("Missing 'path' argument"))?;
+#[cfg(test)]
+async fn write(config: &PortalConfig, arguments: Value) -> Result<Value> {
+    write_content(config, arguments, &Commit::default(), None).await
+}
 
+pub(crate) fn validate_creation(arguments:&Value, max_size:usize) -> Result<()> {
+    let (bytes, encoding, _) = decode_write(arguments)?;
+    let extra = if encoding == UTF8_SIG && !bytes.starts_with(BOM.as_bytes()) { BOM.len() } else { 0 };
+    anyhow::ensure!(bytes.len() + extra <= max_size, "Content too large");
+    Ok(())
+}
+
+fn decode_write(arguments: &Value) -> Result<(Vec<u8>, &str, bool)> {
     let raw_content = arguments
         .get("content")
         .and_then(|v| v.as_str())
@@ -580,18 +717,13 @@ pub async fn write(config: &PortalConfig, arguments: Value) -> Result<Value> {
         .and_then(super::value_as_bool)
         .unwrap_or(false);
 
-    let append = arguments
-        .get("append")
-        .and_then(super::value_as_bool)
-        .unwrap_or(false);
-
     let encoding = match arguments.get("encoding") {
         None => UTF8,
         Some(value) => value.as_str().context("encoding must be a string")?,
     };
 
     // Decode content based on encoding
-    let mut bytes = match encoding {
+    let bytes = match encoding {
         BASE64 => {
             use base64::Engine;
             base64::engine::general_purpose::STANDARD
@@ -609,13 +741,35 @@ pub async fn write(config: &PortalConfig, arguments: Value) -> Result<Value> {
         _ => anyhow::bail!("Unsupported encoding {encoding:?}. Expected one of: {}", WRITE_ENCODINGS.join(", ")),
     };
 
+    Ok((bytes, encoding, unescape))
+}
+
+pub(crate) async fn write_content(config: &PortalConfig, arguments: Value, commit: &Commit<'_>, reviewed: Option<ReviewedTarget>) -> Result<Value> {
+    let create_only = arguments.get("create_only").and_then(super::value_as_bool).unwrap_or(false);
+    let path_str = arguments
+        .get("path")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("Missing 'path' argument"))?;
+
+    let append = arguments
+        .get("append")
+        .and_then(super::value_as_bool)
+        .unwrap_or(false);
+
+    let (mut bytes, encoding, unescape) = decode_write(&arguments)?;
+
     let path = resolve_write_path(config, path_str)?;
     authorize_write(config, &path)?;
+    anyhow::ensure!(config.security.approved_file.as_deref().is_none_or(|p| p == path), "File target changed after approval");
     let lock = mutation_lock(&path);
     let _guard = lock.lock().await;
+    commit.check()?;
+    if !create_only {
+        if let Some(reviewed) = &reviewed { reviewed.check(&path)?; }
+    }
     if encoding == UTF8_SIG {
         // Decide under the same lock as the append, including the first append to a new file.
-        let needs_bom = if append {
+        let needs_bom = if append && !create_only {
             match tokio::fs::metadata(&path).await {
                 Ok(metadata) => metadata.len() == 0,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
@@ -670,6 +824,10 @@ pub async fn write(config: &PortalConfig, arguments: Value) -> Result<Value> {
         encoding
     );
 
+    if create_only {
+        create_file(&path, &bytes, reviewed.as_ref(), commit).await?;
+        return Ok(write_result(&path, &bytes, "Created new file".into()));
+    }
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await.map_err(write_error)?;
     }
@@ -677,13 +835,18 @@ pub async fn write(config: &PortalConfig, arguments: Value) -> Result<Value> {
     if append {
         use tokio::io::AsyncWriteExt;
         let mut file = tokio::fs::OpenOptions::new()
-            .create(true)
-            .create_new(create_only)
+            .create(reviewed.is_none())
             .append(true)
             .open(&path)
             .await
             .map_err(write_error)?;
         authorize_append(config, &file).await?;
+        if let Some(expected) = &reviewed {
+            let opened = file.try_clone().await?.into_std().await;
+            let actual = ReviewedTarget::from_handle(same_file::Handle::from_file(opened)?)?;
+            anyhow::ensure!(expected == &actual, "Append target changed after approval");
+        }
+        commit.claim().await?;
         file.write_all(&bytes)
             .await
             .map_err(|e| anyhow::anyhow!("Failed to append to {}: {}", path.display(), e))?;
@@ -693,7 +856,7 @@ pub async fn write(config: &PortalConfig, arguments: Value) -> Result<Value> {
             .await
             .map_err(|e| anyhow::anyhow!("Failed to flush {}: {}", path.display(), e))?;
     } else {
-        atomic_write(&path, &bytes, create_only).await.map_err(write_error)?;
+        atomic_write(&path, &bytes, reviewed.as_ref(), commit).await.map_err(write_error)?;
     }
 
     let verb = if append { "Appended" } else { "Written" };
@@ -709,7 +872,7 @@ pub async fn write(config: &PortalConfig, arguments: Value) -> Result<Value> {
     ))
 }
 
-pub async fn list(config: &PortalConfig, arguments: Value) -> Result<Value> {
+pub async fn list(config: &PortalConfig, arguments: Value, filter: Option<crate::permissions::ReadFilter>) -> Result<Value> {
     let path_str = arguments
         .get("path")
         .and_then(|v| v.as_str())
@@ -727,6 +890,7 @@ pub async fn list(config: &PortalConfig, arguments: Value) -> Result<Value> {
         .map_err(|e| anyhow::anyhow!("Failed to list {}: {}", path.display(), e))?;
 
     while let Some(entry) = dir.next_entry().await? {
+        if filter.as_ref().is_some_and(|f| !f.includes(&entry.path())) { continue; }
         let name = entry.file_name().to_string_lossy().to_string();
         let meta = entry.metadata().await?;
         let modified = meta
@@ -760,19 +924,27 @@ pub async fn list(config: &PortalConfig, arguments: Value) -> Result<Value> {
     }))
 }
 
-pub async fn edit(config: &PortalConfig, arguments: Value) -> Result<Value> {
+#[cfg(test)]
+async fn edit(config: &PortalConfig, arguments: Value) -> Result<Value> {
+    edit_content(config, arguments, None, &Commit::default()).await
+}
+
+pub(crate) async fn edit_content(config: &PortalConfig, arguments: Value, reviewed: Option<ReviewedTarget>, commit: &Commit<'_>) -> Result<Value> {
     let path_str = arguments
         .get("path")
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow::anyhow!("Missing 'path' argument"))?;
     let path = resolve_existing_path(config, path_str)?;
     authorize_write(config, &path)?;
+    anyhow::ensure!(config.security.approved_file.as_deref().is_none_or(|p| p == path), "File target changed after approval");
     let lock = mutation_lock(&path);
     let _guard = lock.lock().await;
+    commit.check()?;
+    if let Some(reviewed) = &reviewed { reviewed.check(&path)?; }
     let bytes = bounded_bytes(config, &path, config.security.max_file_size).await?;
     check_revision(&arguments, &bytes)?;
     let (content, changed_line, replaced, edit_count) = apply_edits(config, &arguments, bytes)?;
-    atomic_write(&path, content.as_bytes(), false).await?;
+    atomic_write(&path, content.as_bytes(), reviewed.as_ref(), commit).await?;
     let start = changed_line.saturating_sub(4);
     let mut context = String::new();
     for (index, line) in content.lines().enumerate().skip(start).take(8) {
@@ -1093,6 +1265,51 @@ mod tests {
             std::path::PathBuf::from("/workspace")
         };
         config
+    }
+
+    #[tokio::test]
+    async fn revoke_while_waiting_for_file_lock_prevents_submission() {
+        use crate::permissions::{Rule, Store};
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let profile = root.join("profile");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::create_dir(&workspace).unwrap();
+        let store = Store::open(&profile.join("client"), "a".repeat(64)).unwrap();
+        let mut config = test_config();
+        config.security.workspace_root = workspace.canonicalize().unwrap();
+        let target = config.security.workspace_root.join("report.txt");
+        std::fs::write(&target, "original").unwrap();
+        let lock = mutation_lock(&target);
+        let revision = store.current_revision().unwrap();
+        for shared in [true, false] {
+            let held = lock.lock().await;
+            let commit = Commit { scope: Some((&store, revision)), shared: shared.then(||store.watch_sandbox("grant")), ..Default::default() };
+            let args = serde_json::json!({"path":"report.txt","content":"changed","append":true});
+            let write = write_content(&config, args, &commit, None);
+            tokio::pin!(write);
+            tokio::select! {
+                biased;
+                result = &mut write => panic!("target was locked: {result:?}"),
+                _ = tokio::task::yield_now() => {}
+            }
+            if shared {
+                store.revoke_sandbox("other").await;
+                commit.check().unwrap();
+                store.revoke_sandbox("grant").await;
+            } else {
+                let mut entry = store.inspect(&target).unwrap();
+                entry.rule = Some(Rule::Deny);
+                store.save(revision, &[entry]).unwrap();
+            }
+            drop(held);
+            assert!(write.await.unwrap_err().to_string().contains("before file submission"));
+            assert!(atomic_write(&target, b"replacement", None, &commit).await.is_err());
+            assert_eq!(std::fs::read(&target).unwrap(), b"original");
+            assert_eq!(std::fs::read_dir(&workspace).unwrap().count(), 1);
+        }
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn expected_path(path: &str) -> PathBuf {
@@ -1426,6 +1643,43 @@ mod harness_tests {
             .as_str()
             .unwrap()
             .contains("   1|"));
+    }
+
+    #[tokio::test]
+    async fn revision_accepts_uppercase_edits_and_mixed_case_overwrites() {
+        let (dir, config) = Workspace::new();
+        let path = dir.0.join("notes.txt");
+        std::fs::write(&path, "first").unwrap();
+        let edited = edit(&config, serde_json::json!({
+            "path": "notes.txt", "old_text": "first", "new_text": "second",
+            "expected_sha256": checksum(b"first").to_ascii_uppercase()
+        })).await.unwrap();
+        assert_eq!(edited["sha256"], checksum(b"second"));
+
+        let mut mixed = edited["sha256"].as_str().unwrap().to_owned();
+        let midpoint = mixed.len() / 2;
+        mixed[..midpoint].make_ascii_uppercase();
+        write(&config, serde_json::json!({
+            "path": "notes.txt", "content": "third", "expected_sha256": mixed
+        })).await.unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "third");
+    }
+
+    #[tokio::test]
+    async fn revision_rejects_stale_uppercase_hash_for_edits_and_overwrites() {
+        let (dir, config) = Workspace::new();
+        let path = dir.0.join("notes.txt");
+        std::fs::write(&path, "first").unwrap();
+        let stale = checksum(b"first").to_ascii_uppercase();
+        std::fs::write(&path, "first plus external changes").unwrap();
+        assert!(edit(&config, serde_json::json!({
+            "path": "notes.txt", "old_text": "first", "new_text": "second",
+            "expected_sha256": stale
+        })).await.is_err());
+        assert!(write(&config, serde_json::json!({
+            "path": "notes.txt", "content": "third", "expected_sha256": stale
+        })).await.is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "first plus external changes");
     }
 
     #[tokio::test]
