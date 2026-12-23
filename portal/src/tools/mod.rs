@@ -935,7 +935,7 @@ impl ToolHost {
             let session = arguments["session_id"].as_str().context("Missing session_id")?;
             anyhow::ensure!(
                 self.process_manager.belongs_to_scene(session, caller.scene).await,
-                "Unknown process in this scene"
+                "Unknown session in this scene"
             );
         }
         if caller.task.is_some() {
@@ -1136,6 +1136,9 @@ impl ToolHost {
         } else { invocation_config.security.permission_mode };
         if let Some(result) = self.call_client_capability(tool_name, &arguments, scene_id, capability_mode).await? {
             return Ok(result);
+        }
+        if self.client_handler.is_desktop() && invocation_config.security.permission_mode == crate::config::PermissionMode::FullAccess {
+            invocation_config.security.permission_mode = crate::config::PermissionMode::Supervised;
         }
         let mut plan = security::plan(&invocation_config, tool_name, &arguments, self.client_handler.is_desktop())?;
         let site_review = if tool_name == "portal_web_fetch" && plan.decision != security::Decision::Deny {
@@ -1467,7 +1470,7 @@ impl ToolHost {
                     guarded_arguments = Some(guarded);
                     preview
                 } else { arguments.clone() };
-                let request = serde_json::json!({"tool": tool_name, "taskId":self.approval_task, "livePermissionMode":live_permission_mode, "arguments": approval_arguments(tool_name, &preview, resource),
+                let request = serde_json::json!({"tool": tool_name, "taskId":self.approval_task, "arguments": approval_arguments(tool_name, &preview, resource),
                     "resourceRevision": mount_revision.or(scoped_revision),
                     "sandbox": if self.chat.is_some() {sandbox.as_ref()} else {None},
                     "taskSandbox": &task_sandbox, "submission": sandbox.as_ref().and_then(|_| self.chat.as_ref().map(|chat| &chat.id)),
@@ -1483,7 +1486,7 @@ impl ToolHost {
                     "managedTask": if managed { self.delivery.as_ref().map(|d|d.task_id()) } else {None},
                     "chatSource": self.chat.as_ref().map(|source|serde_json::json!({
                         "summary":source.summary,"manual":source.manual,
-                        "confirmRequest":false
+                        "confirmRequest":pending_source.is_some() && mode_store.is_some()
                     })),
                     "workspace": invocation_config.security.workspace_root, "destination": destination,
                     "isolation": plan.isolation, "target": plan.file, "reason": plan.reason});

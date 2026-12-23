@@ -448,13 +448,14 @@ async fn chat_refusal_is_shared_by_queued_calls_and_retries_but_not_new_submissi
     assert_eq!(doc["content"][0]["text"], "group documentation");
     assert_eq!(reviewer.prompts.load(Ordering::SeqCst), 0);
     let manual = |rpc| host.call_from_rpc("portal_work", json!({"operation":"goal.list"}), Some("scene"), &Value::Null, rpc);
-    let denied = |result: Result<Value>| assert!(result.unwrap_err().to_string().contains("denied by user"));
+    let denied = |result: Result<Value>| { let error = result.unwrap_err().to_string(); assert!(error.contains("denied by user"), "{error}"); };
     let (a, b) = tokio::join!(manual(1), manual(2));
     denied(a);
     denied(b);
     assert_eq!(reviewer.prompts.load(Ordering::SeqCst), 1);
     let meta = json!({"portal_submission":id, "portal_step":"another-step"});
-    denied(host.call_from_rpc("portal_client", json!({"capability":"work","operation":"goal.list"}), Some("scene"), &meta, 3).await);
+    assert!(host.call_from_rpc("portal_client", json!({"capability":"work","operation":"goal.list"}), Some("scene"), &meta, 8).await.unwrap_err().to_string().contains("Use portal_work"));
+    denied(host.call_from_rpc("portal_work", json!({"operation":"goal.list"}), Some("scene"), &meta, 3).await);
     assert_eq!(reviewer.prompts.load(Ordering::SeqCst), 1);
     for (rpc, target) in [(4, "one"), (5, "two"), (6, "one")] {
         denied(host.call_from_rpc("portal_work", json!({"operation":"goal.get","id":target}), Some("scene"), &meta, rpc).await);

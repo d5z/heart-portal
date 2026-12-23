@@ -309,9 +309,9 @@ impl super::ToolHost {
                 .handle_task_computer(&args, scene_id, task_id)
                 .await
         } else if let (Some(chat), Some(store), true) = (&self.chat, self.client_handler.permissions(), !discovery && call["capability"] == "work") {
-            // Both Work spellings share the same refusal for this submission.
-            let reviewed = store.chats.review(chat, (&call["operation"], &call["command"], &call["input"]), async {
-                match self.client_handler.handle_client_command("capability", &args, scene_id).await {
+            // Repeated Work calls share denials only within this submission.
+            let reviewed = store.chats.review(chat, (&call["operation"], &call["command"], &call["id"], &call["input"]), async {
+                match self.client_handler.handle_chat_work(&args, scene_id, chat).await {
                     Err(error) if serde_json::from_str::<Value>(&error.to_string())
                         .is_ok_and(|reason| reason["error"] == "approval_denied") => Ok("deny".into()),
                     result => result,
@@ -437,6 +437,12 @@ pub trait ClientHandler: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Option<PermissionMode>> + Send + '_>> {
         Box::pin(async { None })
     }
+    fn handle_chat_work<'a>(
+        &'a self, args: &'a str, scene_id: Option<&'a str>, source: &'a crate::permissions::chat::Binding,
+    ) -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
+        let _ = source;
+        self.handle_client_command("capability", args, scene_id)
+    }
     fn handle_task_computer<'a>(
         &'a self,
         _args: &'a str,
@@ -529,7 +535,12 @@ impl ClientHandler for DesktopClientHandler {
         args: &'a str,
         scene_id: Option<&'a str>,
     ) -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
-        self.send_client_command(verb, args, scene_id, None)
+        self.send_client_command(verb, args, scene_id, None, None)
+    }
+    fn handle_chat_work<'a>(
+        &'a self, args: &'a str, scene_id: Option<&'a str>, source: &'a crate::permissions::chat::Binding,
+    ) -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
+        self.send_client_command("capability", args, scene_id, None, Some(source))
     }
     fn handle_task_computer<'a>(
         &'a self,
@@ -537,7 +548,7 @@ impl ClientHandler for DesktopClientHandler {
         scene_id: Option<&'a str>,
         task_id: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
-        self.send_client_command("capability", args, scene_id, Some(task_id))
+        self.send_client_command("capability", args, scene_id, Some(task_id), None)
     }
 }
 
@@ -548,6 +559,7 @@ impl DesktopClientHandler {
         args: &'a str,
         scene_id: Option<&'a str>,
         task_id: Option<&'a str>,
+        source: Option<&'a crate::permissions::chat::Binding>,
     ) -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
         Box::pin(async move {
             let bytes = tokio::fs::read(&self.file)
@@ -605,6 +617,9 @@ impl DesktopClientHandler {
                     "Desktop capability protocol mismatch. Update Desktop and Portal together."
                 );
                 body["call"] = serde_json::from_str(args)?;
+                if let Some(chat) = source {
+                    body["submission"] = serde_json::json!({"id":chat.id,"manual":chat.manual,"summary":chat.summary});
+                }
             } else {
                 body["args"] = args.into();
             }
@@ -949,10 +964,13 @@ mod tests {
         }
         let mut config = PortalConfig::default();
         config.security.workspace_root = std::env::temp_dir();
-        for host in [
-            ToolHost::new(&config),
-            ToolHost::new(&config).with_client_handler(Arc::new(Echo)),
-        ] {
+        // Desktop uses the packaged sandbox executable, not the test harness.
+        let mut desktop = config.clone();
+        desktop.security.permission_mode = PermissionMode::Supervised;
+        let plan = super::super::security::plan(&desktop, "portal_exec", &json!({"command":"@echo marker"}), true).unwrap();
+        assert_ne!(plan.isolation, "host-tool");
+        {
+            let host = ToolHost::new(&config);
             let command = if cfg!(windows) {
                 "@echo shell-marker"
             } else {
