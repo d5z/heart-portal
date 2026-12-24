@@ -913,7 +913,10 @@ mod tests {
             assert!(receiver.try_recv().is_err());
             let changed = NativeResult { summary: "another version".into(), ..body(executor) };
             let conflict = publish_result(State(state.clone()), headers.clone(), Json(changed)).await.unwrap_err();
-            assert_eq!(conflict.0, StatusCode::GATEWAY_TIMEOUT);
+            // A different payload cannot be retried under an existing event ID.
+            assert_eq!(conflict.0, StatusCode::UNPROCESSABLE_ENTITY);
+            let Json(original) = publish_result(State(state.clone()), headers.clone(), Json(body(executor))).await.unwrap();
+            assert_eq!(original, receipt);
             assert!(receiver.try_recv().is_err());
         }
         let internal = || NativeResult { task_id: "sub_worker".into(), event_id: "sub_worker:workflow".into(), ..body("internal") };

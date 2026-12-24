@@ -47,7 +47,9 @@ impl Store {
                 Some("accepted") => return Ok(Receipt::Accepted),
                 Some("rejected") => return Ok(Receipt::Rejected),
                 Some("unknown") => {}
-                _ => return Ok(Receipt::Unknown), // Different body or destination.
+                // Retrying this same conflicting request can never deliver it.
+                None => return Ok(Receipt::Rejected),
+                _ => return Ok(Receipt::Unknown),
             }
         }
         if let Some(id) = &cfg.work_submission {
@@ -136,7 +138,7 @@ mod tests {
                     .callback(&cfg, id, &json!({}))
                     .await
                     .unwrap(),
-                Receipt::Unknown
+                Receipt::Rejected
             );
         }
         assert_eq!(calls.load(Ordering::SeqCst), 5);
