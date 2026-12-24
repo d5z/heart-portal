@@ -58,6 +58,7 @@ pub(crate) struct Store {
     pub chats: super::chat::Chats,
     // Relay routing identity is shared by chat and task bridges, including --name overrides.
     pub device_place: String,
+    callback_sends: Mutex<std::collections::HashSet<String>>,
     device_tasks: Mutex<std::collections::HashMap<String, std::sync::Weak<crate::subagent::TaskState>>>,
     // One live switch for this subject, shared by the relay and task bridges.
     pub commands: std::sync::OnceLock<tokio::sync::watch::Sender<bool>>,
@@ -496,6 +497,7 @@ impl Store {
             suspended: AtomicBool::new(suspended),
             chats: Default::default(),
             device_place: String::new(),
+            callback_sends: Default::default(),
             device_tasks: Default::default(),
             commands: Default::default(),
             access: access::Access::open(&db,&subject,&dir)?,

@@ -129,7 +129,7 @@ impl HeartCallback {
             return;
         };
         tokio::spawn(async move {
-            if cfg.submit(task_id.clone(), payload, false).await != Receipt::Accepted {
+            if cfg.submit(task_id.clone(), payload).await != Receipt::Accepted {
                 warn!(%task_id, "Background result notification was not confirmed");
             }
         });
@@ -208,12 +208,12 @@ pub(crate) enum Receipt {
 }
 
 impl CallbackConfig {
-    pub(crate) async fn submit(self, id: String, payload: Value, check_only: bool) -> Receipt {
+    pub(crate) async fn submit(self, id: String, payload: Value) -> Receipt {
         if let Some(handler) = &self.desktop {
             let Some(store) = handler.permissions() else {
                 return Receipt::Unknown;
             };
-            return store.callback(&self, &id, &payload, check_only).await.unwrap_or_else(|error| {
+            return store.callback(&self, &id, &payload).await.unwrap_or_else(|error| {
                 warn!(%error, "Could not record the managed callback");
                 Receipt::Unknown
             });
@@ -247,6 +247,11 @@ pub async fn deliver_callback(cfg: CallbackConfig, task_id: String, payload: Val
             return false;
         }
     };
+    deliver_body(&cfg, &task_id, body).await == Receipt::Accepted
+}
+
+pub(crate) async fn deliver_body(cfg: &CallbackConfig, task_id: &str, body: Vec<u8>) -> Receipt {
+    let mut outcome = Receipt::Unknown;
     let mut last_err = String::from("no attempt made");
     let started = time::Instant::now();
     for attempt in 0..CALLBACK_ATTEMPTS {
@@ -258,10 +263,16 @@ pub async fn deliver_callback(cfg: CallbackConfig, task_id: String, payload: Val
                 let status = resp.status();
                 if status.is_success() {
                     info!(%task_id, %status, attempt = attempt + 1, elapsed_ms = started.elapsed().as_millis() as u64, "Heart accepted callback");
-                    return true;
+                    return Receipt::Accepted;
                 }
                 last_err = format!("HTTP {status}");
                 if !should_retry_status(status.as_u16()) {
+                    // The desktop retries temporary refusals with the same event ID.
+                    if status.is_client_error() && !matches!(status,
+                        reqwest::StatusCode::REQUEST_TIMEOUT | reqwest::StatusCode::CONFLICT |
+                        reqwest::StatusCode::TOO_MANY_REQUESTS) {
+                        outcome = Receipt::Rejected;
+                    }
                     break;
                 }
             }
@@ -280,7 +291,7 @@ pub async fn deliver_callback(cfg: CallbackConfig, task_id: String, payload: Val
         redact_url(&cfg.url),
         last_err
     );
-    false
+    outcome
 }
 
 // ── portal_exec (background) payload ────────────────────────────────

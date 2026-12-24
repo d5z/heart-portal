@@ -2420,7 +2420,7 @@ impl SubagentManager {
         self.task_finished.send_replace(());
 
         if let Some((callback, payload)) = delivery {
-            self.deliver_result(callback, task.task_id.clone(), payload, false);
+            self.deliver_result(callback, task.task_id.clone(), payload);
         }
     }
 
@@ -2433,11 +2433,11 @@ impl SubagentManager {
         }
     }
 
-    fn deliver_result(self: &Arc<Self>, callback: CallbackConfig, task_id: String, payload: Value, check_only: bool) {
+    fn deliver_result(self: &Arc<Self>, callback: CallbackConfig, task_id: String, payload: Value) {
         let manager = Arc::clone(self);
         tokio::spawn(async move {
             use crate::heart_callback::Receipt;
-            let receipt = callback.submit(task_id.clone(), payload, check_only).await;
+            let receipt = callback.submit(task_id.clone(), payload).await;
             let (state, live) = match receipt {
                 Receipt::Accepted => (LedgerCallbackState::Sent, CallbackState::Sent),
                 Receipt::Rejected => (LedgerCallbackState::Failed, CallbackState::Failed),
@@ -3029,8 +3029,8 @@ impl SubagentManager {
             let path = state.join(format!("task-{id}.callback"));
             let entry = tokio::fs::read(path).await.ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
             if let Some(mut entry) = entry.filter(|e| e["destination"] == callback.url && e["payload"]["task_id"] == id) {
-                // Managed recovery consults the original local receipt without reposting.
-                self.deliver_result(callback.clone(), id, entry["payload"].take(), true);
+                // Retry the original envelope only for the same owner and destination.
+                self.deliver_result(callback.clone(), id, entry["payload"].take());
             } else {
                 let mut ledger = self.ledger.lock().await;
                 ledger.set_callback_state(&id, LedgerCallbackState::Unconfirmed);
@@ -3066,7 +3066,7 @@ impl SubagentManager {
                 }
             });
             self.save_pending_callback(&callback, &record.task_id, &payload).await;
-            self.deliver_result(callback.clone(), record.task_id, payload, false);
+            self.deliver_result(callback.clone(), record.task_id, payload);
         }
     }
 
@@ -4258,7 +4258,7 @@ exit /b 0
             ledger.save().unwrap();
             let cfg = m.callback.config().unwrap();
             m.save_pending_callback(&cfg, id, &payload).await;
-            assert_eq!(cfg.submit(id.into(), payload, false).await, crate::heart_callback::Receipt::Accepted);
+            assert_eq!(cfg.submit(id.into(), payload).await, crate::heart_callback::Receipt::Accepted);
         }
         let saved = std::fs::read(&path).unwrap();
         for (subject, expected) in [("b".repeat(64), LedgerCallbackState::Pending), (owner, LedgerCallbackState::Sent)] {

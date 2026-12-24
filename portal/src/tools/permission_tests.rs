@@ -1027,7 +1027,7 @@ async fn review_running_search_never_returns_data_after_restore() -> Result<()> 
 }
 
 #[tokio::test]
-async fn background_session_belongs_to_the_launching_task() -> Result<()> {
+async fn background_session_is_visible_in_the_same_subject_and_scene_but_input_stays_bound() -> Result<()> {
     let (_root, host, handler, meta) = managed_mode_host()?;
     handler.0.change_access_mode(0, true).await?;
     let command = if cfg!(windows) { json!({"shell":"powershell","command":"Start-Sleep -Seconds 20","background":true}) }
@@ -1036,17 +1036,28 @@ async fn background_session_belongs_to_the_launching_task() -> Result<()> {
     let info: Value = serde_json::from_str(launched["content"][0]["text"].as_str().unwrap())?;
     let session = &info["session_id"];
     assert!(session.is_string());
+    handler.0.chats.end(meta["portal_submission"].as_str().unwrap());
+    assert!(host.process_manager.list(Some("scene"), Some("another subject")).await.is_empty());
+    assert!(host.process_manager.check_session(session.as_str().unwrap(), Some("scene"),
+        Some("another subject"), None, true).await.is_err());
     for scene in ["scene", "other"] {
         let id = handler.0.chats.begin(scene.into(), "independent".into())?;
         let foreign = json!({"portal_submission":id, "portal_step":"step"});
         let list = host.call_from_rpc("portal_process",json!({"action":"list"}),Some(scene),&foreign,2).await?;
-        assert!(!list.to_string().contains(session.as_str().unwrap()));
+        assert_eq!(list.to_string().contains(session.as_str().unwrap()), scene == "scene");
         for (n,action) in ["log", "poll", "write", "kill"].into_iter().enumerate() {
-            let args = json!({"action":action,"session_id":session,"data":"test"});
+            if scene == "scene" && action == "kill" { continue; }
+            let args = json!({"action":action,"session_id":session,"data":"test","timeout_ms":1});
             let result = host.call_from_rpc("portal_process", args, Some(scene), &foreign, n as u64 + 3).await;
-            assert!(result.unwrap_err().to_string().contains("Unknown session"));
+            if scene == "scene" && action != "write" {
+                result?;
+            } else {
+                assert!(result.unwrap_err().to_string().contains("Unknown session"));
+            }
         }
     }
+    let next = handler.0.chats.begin("scene".into(), "stop my server".into())?;
+    let meta = json!({"portal_submission":next,"portal_step":"stop"});
     host.set_commands(false);
     let args = json!({"action":"kill","session_id":session});
     let stopping = host.call_from_rpc("portal_process", args.clone(), Some("scene"), &meta, 9).await?;
@@ -1353,7 +1364,38 @@ async fn approval_binds_the_file_contents_and_absence() {
 }
 
 #[tokio::test]
-async fn desktop_file_management_requires_its_own_confirmation() {
+async fn managed_full_access_moves_exclusively_and_respects_denied_folders() -> Result<()> {
+    let (root, host, handler, meta) = managed_mode_host()?;
+    let workspace = root.0.join("workspace");
+    let denied = workspace.join("restricted");
+    std::fs::create_dir(&denied)?;
+    let mut rule = handler.0.inspect(&denied)?;
+    rule.rule = Some(crate::permissions::Rule::DenyEdit);
+    handler.0.save(0, &[rule])?;
+    handler.0.change_access_mode(0, true).await?;
+    std::fs::write(workspace.join("source"), "original")?;
+    std::fs::write(workspace.join("occupied"), "existing")?;
+    std::fs::write(denied.join("private"), "private")?;
+    let manage = |args, rpc| host.call_from_rpc("portal_file_manage", args, Some("scene"), &meta, rpc);
+    for (n, args) in [
+        json!({"action":"mkdir","path":"restricted/new"}),
+        json!({"action":"move","path":"source","destination":"restricted/new"}),
+        json!({"action":"move","path":"restricted/private","destination":"new"}),
+        json!({"action":"move","path":"source","destination":"occupied"}),
+    ].into_iter().enumerate() {
+        let result = manage(args, n as u64).await;
+        assert!(result.is_err() || result?["isError"] == true);
+    }
+    assert_eq!(std::fs::read_to_string(workspace.join("occupied"))?, "existing");
+    assert_eq!(std::fs::read_to_string(denied.join("private"))?, "private");
+    manage(json!({"action":"mkdir","path":"new"}), 5).await?;
+    manage(json!({"action":"move","path":"source","destination":"new/result"}), 6).await?;
+    assert_eq!(std::fs::read_to_string(workspace.join("new/result"))?, "original");
+    Ok(())
+}
+
+#[tokio::test]
+async fn unmanaged_desktop_file_management_requires_its_own_confirmation() {
     struct Desktop(Mutex<Vec<Value>>);
     impl ClientHandler for Desktop {
         fn is_desktop(&self) -> bool { true }
