@@ -662,6 +662,13 @@ impl DesktopClientHandler {
                 body["call"] = serde_json::from_str(args)?;
                 if let Some(chat) = source {
                     body["submission"] = serde_json::json!({"id":chat.id,"manual":chat.manual,"summary":chat.summary});
+                    if let Some(task) = &chat.completion {
+                        let store = self.permissions().context("Work owner unavailable")?;
+                        anyhow::ensure!(chat.callback && store.chats.current(chat), "Work callback expired");
+                        body["submission"]["completion"] = serde_json::json!({
+                            "taskId":task, "subject":store.subject()
+                        });
+                    }
                 }
             } else {
                 body["args"] = args.into();

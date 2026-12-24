@@ -494,7 +494,11 @@ async fn publish_result(State(state): State<WorkState>, headers: HeaderMap, Json
     };
     let valid_workflow = body.workflow.as_ref().is_none_or(|workflow|
         workflow.work_id.strip_prefix("work_").is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
-            && body.event_id == format!("{}:workflow", body.task_id)
+            && (body.event_id == format!("{}:workflow", body.task_id)
+                || (body.executor == "internal" && workflow.review_task_id.is_none()
+                    && body.event_id.strip_prefix(&format!("{}:supplement:", body.task_id))
+                        .and_then(|id| id.strip_suffix(":workflow"))
+                        .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())))
             && workflow.review_task_id.as_ref().is_none_or(|id| id.len() <= 170 && (id.starts_with("sub_") || id.starts_with("agent_"))));
     let valid_status = matches!(body.status.as_str(), "done" | "failed" | "interrupted" | "timeout" | "budget_exhausted")
         || (body.workflow.is_some() && body.status == "cancelled");
@@ -934,6 +938,16 @@ mod tests {
         assert_eq!(payload["scene_id"], "desktop-main");
         assert!(payload["summary"].as_str().unwrap().contains(&format!("portal_work {}", json!({"operation":"delivery.for-task","id":work_id}))));
         assert_eq!(payload["result"]["workflow"]["work_id"], work_id);
+        let supplement = |id: &str| NativeResult {
+            event_id: format!("sub_worker:supplement:{id}:workflow"),
+            workflow: Some(WorkflowResult { work_id: work_id.clone(), review_task_id: None }), ..internal()
+        };
+        let invalid = publish_result(State(state.clone()), headers.clone(), Json(supplement("bad"))).await.unwrap_err();
+        assert_eq!(invalid.0, StatusCode::BAD_REQUEST);
+        let revision = uuid::Uuid::new_v4().to_string();
+        let Json(sent) = publish_result(State(state.clone()), headers.clone(), Json(supplement(&revision))).await.unwrap();
+        assert_eq!(sent["delivered"], true);
+        assert_eq!(receiver.try_recv().unwrap()["task_id"], format!("sub_worker:supplement:{revision}:workflow"));
         assert_eq!(payload["result"]["workflow"]["review_task_id"], "agent_codex_review");
         let question_id = Uuid::new_v4().to_string();
         let answer = || AnsweredQuestion {

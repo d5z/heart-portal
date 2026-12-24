@@ -18,6 +18,7 @@ pub(crate) struct Chats(
 
 struct SendRecord {
     callback_until: Option<std::time::Instant>,
+    completion: Option<String>,
     source_review: Arc<tokio::sync::Mutex<Option<(i64, bool)>>>,
     scene: String,
     access: Arc<crate::tools::exec::TaskAccess>,
@@ -29,6 +30,7 @@ struct SendRecord {
 #[derive(Clone)]
 pub(crate) struct Binding {
     pub callback: bool,
+    pub completion: Option<String>,
     source_review: Arc<tokio::sync::Mutex<Option<(i64, bool)>>>,
     pub id: String,
     pub access: Arc<crate::tools::exec::TaskAccess>,
@@ -99,6 +101,7 @@ impl Chats {
             id.clone(),
             SendRecord {
                 callback_until: None,
+                completion: None,
                 source_review: Default::default(),
                 scene,
                 access,
@@ -111,13 +114,14 @@ impl Chats {
     }
     // A callback is never a candidate for missing metadata, plan continuation,
     // device authority or a delegated executor grant.
-    pub fn begin_work_callback(&self, id: &str, scene: &str) -> Result<()> {
+    pub fn begin_work_callback(&self, id: &str, scene: &str, completion: Option<&str>) -> Result<()> {
         ensure!(!scene.is_empty() && scene.len() <= 256, "Invalid Work scene");
         let mut sends = self.0.lock().unwrap();
         let now = std::time::Instant::now();
         sends.retain(|_, row| row.callback_until.is_none_or(|end| now < end));
         ensure!(!sends.contains_key(id), "Duplicate Work association");
         sends.insert(id.to_owned(), SendRecord {
+            completion: completion.map(str::to_owned),
             callback_until: Some(now + std::time::Duration::from_secs(15 * 60)),
             scene: scene.to_owned(), summary: "Work".into(), access: Default::default(),
             source_review: Default::default(), steps: Default::default(), refusals: Default::default(),
@@ -234,6 +238,7 @@ impl Chats {
         ensure!(send.steps.insert((step, rpc)), "Duplicate chat tool call");
         Ok(Binding {
             callback: send.callback_until.is_some(),
+            completion: send.completion.clone(),
             source_review: send.source_review.clone(),
             id,
             access: send.access.clone(),
@@ -251,11 +256,13 @@ mod tests {
     #[test]
     fn callback_needs_explicit_metadata_and_never_delegates() -> Result<()> {
         let chats = Chats::default();
-        chats.begin_work_callback("callback", "original")?;
+        chats.begin_work_callback("callback", "original", Some("sub_done"))?;
         assert!(chats.bind(Some("original"), &Value::Null, 1).is_err());
         let meta = json!({"portal_submission":"callback","portal_step":"review"});
         assert!(chats.bind(Some("other"), &meta, 2).is_err());
-        assert!(chats.bind(Some("original"), &meta, 3)?.callback);
+        let binding = chats.bind(Some("original"), &meta, 3)?;
+        assert!(binding.callback);
+        assert_eq!(binding.completion.as_deref(), Some("sub_done"));
         assert!(chats.bind(Some("original"), &meta, 3).is_err());
         assert!(chats.delegated("callback", "original").is_none());
         assert!(chats.task_access("callback", "original").is_none());

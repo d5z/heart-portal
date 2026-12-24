@@ -52,11 +52,23 @@ impl Store {
                 _ => return Ok(Receipt::Unknown),
             }
         }
-        if let Some(id) = &cfg.work_submission {
-            let scene = payload["scene_id"].as_str().unwrap_or_default();
-            self.chats.begin_work_callback(id, scene)?;
+        // Ordinary built-in completions are delivered by the engine, even without a
+        // desktop poll. Keep the association out of the persisted payload and fingerprint.
+        let scene = payload["scene_id"].as_str().unwrap_or_default();
+        let completion = cfg.work_submission.is_none()
+            && event.starts_with("sub_")
+            && !scene.is_empty()
+            && payload["task_id"] == event
+            && payload["result"]["kind"] == "subagent"
+            && payload["result"]["task_id"] == event;
+        let mut delivery = cfg.clone();
+        if completion {
+            delivery.work_submission = Some(uuid::Uuid::new_v4().to_string());
         }
-        let receipt = crate::heart_callback::deliver_body(cfg, event, body).await;
+        if let Some(id) = &delivery.work_submission {
+            self.chats.begin_work_callback(id, scene, completion.then_some(event))?;
+        }
+        let receipt = crate::heart_callback::deliver_body(&delivery, event, body).await;
         let outcome = match receipt {
             Receipt::Accepted => "accepted",
             Receipt::Rejected => "rejected",
@@ -80,6 +92,41 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
         Arc,
     };
+
+    #[tokio::test]
+    async fn builtin_completion_is_bound_to_the_posted_scene_without_changing_the_envelope() {
+        let (send, mut received) = tokio::sync::mpsc::channel(1);
+        let app = Router::new().route("/", post(move |headers: axum::http::HeaderMap, body: String| {
+            let send = send.clone();
+            async move {
+                send.send((headers, body)).await.unwrap();
+                StatusCode::ACCEPTED
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let callback = HeartCallback::new();
+        callback.set(format!("http://{}/", listener.local_addr().unwrap()), "test".into(), "test".into());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&root).unwrap();
+        let store = Store::open(&root.join("client"), "b".repeat(64)).unwrap();
+        let cfg = callback.config().unwrap();
+        let payload = json!({"task_id":"sub_example","scene_id":"s","result":{"kind":"subagent","task_id":"sub_example","status":"done"}});
+        assert_eq!(store.callback(&cfg, "sub_example", &payload).await.unwrap(), Receipt::Accepted);
+        let (headers, text) = received.recv().await.unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), payload);
+        let id = headers["X-Portal-Submission"].to_str().unwrap();
+        let meta = json!({"portal_submission":id, "portal_step":"inspect"});
+        assert!(store.chats.bind(Some("other"), &meta, 1).is_err());
+        let scope = store.chats.bind(Some("s"), &meta, 2).unwrap();
+        assert_eq!(scope.completion.as_deref(), Some("sub_example"));
+        assert!(store.chats.task_access(id, "s").is_none());
+        assert_eq!(store.callback(&cfg, "sub_example", &payload).await.unwrap(), Receipt::Accepted);
+        assert!(received.try_recv().is_err());
+        server.abort();
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[tokio::test]
     async fn managed_callbacks_retry_transient_failures_and_remember_terminal_receipts() {
