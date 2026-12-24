@@ -578,7 +578,9 @@ mod tests {
     }
     #[test]
     fn folder_review_uses_the_named_ancestor_before_the_first_read() -> Result<()> {
-        let root = std::env::temp_dir().join(format!("sample project {}", uuid::Uuid::new_v4()));
+        // The temp directory can itself be an alias. The task names a real project path.
+        let temp = crate::config::workspace_path_from_canonical(std::env::temp_dir().canonicalize()?);
+        let root = temp.join(format!("sample project {}", uuid::Uuid::new_v4()));
         let nested = root.join("nested");
         std::fs::create_dir_all(&nested)?;
         let file = nested.join("input.txt");
