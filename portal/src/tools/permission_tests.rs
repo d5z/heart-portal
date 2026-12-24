@@ -1259,9 +1259,13 @@ async fn access_mode_revocation_stops_foreground_and_background_host_commands() 
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[tokio::test]
 async fn a_changed_file_target_requires_another_decision_before_writing() {
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink as link_dir;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_dir as link_dir;
     struct Redirect(PathBuf, Mutex<Vec<String>>);
     impl ClientHandler for Redirect {
         fn handle_client_command<'a>(&'a self, verb: &'a str, args: &'a str, _: Option<&'a str>)
@@ -1272,8 +1276,11 @@ async fn a_changed_file_target_requires_another_decision_before_writing() {
                 let request: Value = serde_json::from_str(args)?;
                 targets.push(request["target"].as_str().unwrap().to_owned());
                 if targets.len() == 1 {
+                    #[cfg(windows)]
+                    std::fs::remove_dir(self.0.join("current"))?;
+                    #[cfg(unix)]
                     std::fs::remove_file(self.0.join("current"))?;
-                    std::os::unix::fs::symlink(self.0.join("second"), self.0.join("current"))?;
+                    link_dir(self.0.join("second"), self.0.join("current"))?;
                     return Ok("allow-once".into());
                 }
                 Ok("deny".into())
@@ -1283,7 +1290,14 @@ async fn a_changed_file_target_requires_another_decision_before_writing() {
     let (_fixture, config) = fixture(PermissionMode::Supervised);
     let root = config.security.workspace_root.canonicalize().unwrap();
     for name in ["first", "second"] { std::fs::create_dir(root.join(name)).unwrap(); }
-    std::os::unix::fs::symlink(root.join("first"), root.join("current")).unwrap();
+    if let Err(error) = link_dir(root.join("first"), root.join("current")) {
+        #[cfg(windows)]
+        if error.kind() == std::io::ErrorKind::PermissionDenied {
+            eprintln!("Skipping directory symlink test: {error}");
+            return;
+        }
+        panic!("Cannot create test link: {error}");
+    }
     let client = Arc::new(Redirect(root.clone(), Mutex::new(vec![])));
     let host = ToolHost::new(&config).with_client_handler(client.clone());
     let result = host.call("portal_file_write", json!({"path":"current/report","content":"test"})).await;

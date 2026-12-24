@@ -1573,6 +1573,27 @@ impl ToolHost {
                 } else {
                     prompt.await
                 };
+                // Resolve the original spelling again before saving any grant. A link can
+                // now select a different object even if the old object is still intact.
+                if plan.file.is_some() && matches!(approved.as_deref(), Ok("allow-once" | "allow-always")) {
+                    let current = security::plan(&invocation_config, tool_name, &arguments, self.client_handler.is_desktop())?;
+                    if current.file != plan.file || current.destination != destination {
+                        anyhow::ensure!(current.decision != security::Decision::Deny,
+                            "Operation scope changed while waiting for approval; operation denied");
+                        if let (Some(store), Some(mode)) = (store, initial_mode) {
+                            store.watch_access(mode)?;
+                            if let Some(revision) = scoped_revision {
+                                anyhow::ensure!(store.current_revision()? == revision,
+                                    "Permissions changed. Review this file operation again.");
+                            }
+                        }
+                        // Rebuild preview and policy under the same receipt, without carrying
+                        // the old decision or holding its review locks across the next prompt.
+                        drop(pending_source);
+                        drop(file_choice);
+                        return Box::pin(self.call_with_submission(tool_name, arguments, scene_id, submission)).await;
+                    }
+                }
                 match approved {
                     Ok(answer) if answer == "allow-once" => info!(tool = tool_name, allowed = true, outcome = "allowed", "tool approval resolved"),
                     Ok(answer) if file_choice.is_some() && answer == "allow-always" => remember_file = true,
