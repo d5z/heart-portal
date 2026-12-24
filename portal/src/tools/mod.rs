@@ -881,6 +881,15 @@ impl ToolHost {
             || !name.starts_with("portal_");
         if !local_effect { return self.call_with_scene(name, args, scene).await; }
         anyhow::ensure!(self.authenticated_relay, "Managed chat operations require an authenticated Relay");
+        // The dedicated Work catalog, action help and planning instructions
+        // are static. Keep the normal parser and desktop validation in place.
+        if (meta.is_null() || meta.is_object())
+            && meta.get("portal_submission").is_none()
+            && meta.get("portal_step").is_none()
+            && client::static_work_request(name, &args)?
+        {
+            return self.call_with_scene(name, args, scene).await;
+        }
         let binding = store.chats.bind(scene, meta, rpc)?;
         // call_with_submission fills an omitted scene. Preserve an explicit
         // value so the spawn handler can reject conflicting routing.
@@ -1100,8 +1109,11 @@ impl ToolHost {
         } else {None};
         let managed = store.is_some() && (self.delivery.is_some() || self.chat.is_some());
         let mut invocation_config = self.config.clone();
+        let project_file = matches!(tool_name,
+            "portal_file_read" | "portal_search" | "portal_file_list" | "portal_file_write"
+            | "portal_file_edit" | "portal_file_copy" | "portal_file_manage");
         if let (Some(chat), Some(store)) = (&self.chat, store) {
-            if matches!(tool_name, "portal_exec" | "portal_file_read" | "portal_search" | "portal_file_list" | "portal_file_write" | "portal_file_edit") {
+            if tool_name == "portal_exec" || project_file {
                 if let Some(root) = chat.access.directory.current(store, None)? {
                     invocation_config.security.workspace_root = root.to_owned();
                 }
@@ -1114,7 +1126,7 @@ impl ToolHost {
                         invocation_config.security.workspace_root = project;
                     }
                 }
-            } else if matches!(tool_name, "portal_file_read" | "portal_search" | "portal_file_list" | "portal_file_write" | "portal_file_edit") {
+            } else if project_file {
                 if let Some(project) = delivery.project(store, None)? {
                     invocation_config.security.workspace_root = project;
                 }

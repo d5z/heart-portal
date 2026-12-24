@@ -38,6 +38,8 @@ The authenticated local permission channel accepts an explicit file selection fo
 
 A desktop workspace change for an active managed Pi run first stops that run and revokes pending operations and task grants. The local Work API records an interrupted turn without cancelling its parent item. The desktop folder picker supplies the folder identity and permission revision. Only an explicitly submitted description of the remaining work enters a new Pi session, linked by the original task ID. No files, historical messages or approvals are copied. Subsequent turns recheck the selected directory and keep the original output paths in earlier turns. No project registration or default workspace change is implied.
 
+In a chat or task with a selected project, relative file paths use the same project root for reads, writes, copies, directory creation and moves. The engine checks the selected directory identity and applies the existing file permissions to each operation.
+
 Managed Pi file steps keep task-level outcomes across turns. Resuming a suspended turn consumes only its own tool receipts. Read contents awaiting delivery to Pi stay in memory. After a restart, a matched receipt reports unavailable contents so independent steps can continue without repeating the read. The desktop projects only file names and outcomes for the active permission subject. When settings cover a pending ordinary request, the original task still needs explicit continuation. Listing requests does not authorize or run them.
 
 A managed create-only Pi write that encounters an occupied name pauses in the original task. Once the required access is approved, the client can cancel this delivery or accept the proposed sibling name. The engine computes the name and checks the original subject, request, revision, proposal number, directory identity and policy before exclusive creation. Another collision needs a fresh choice. Waiting survives restart, and completed writes in the same batch retain their receipts. This extends only the authenticated local permission channel.
@@ -86,6 +88,9 @@ The catalog exposes Work as `tools.work = "portal_work"`. Use `portal_work`
 for Work discovery, requests and result lookups. Calling `portal_client` with
 `capability: "work"` fails before dispatch. The desktop normalizes the Work CLI
 and structured requests against the same action schema before approval.
+The authenticated Relay can request the dedicated Work catalog, static action
+help and planning instructions without a live chat submission. Reading account
+data, including status polling, still requires a verified source.
 
 Computer use is exposed as `portal_computer` only when the connected Desktop
 advertises `computerProtocol: 1` alongside capability protocol 2. Call `{}` for

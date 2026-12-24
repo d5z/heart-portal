@@ -90,6 +90,20 @@ fn work_documentation(call: &Value) -> bool {
     )
 }
 
+pub(super) fn static_work_request(name: &str, args: &Value) -> Result<bool> {
+    Ok(match name {
+        "portal_work" => operation_help(args) || args["operation"] == "goal.plan",
+        "portal_exec" => command_call(args["command"].as_str().unwrap_or_default())?
+            .as_ref().is_some_and(work_documentation),
+        _ => false,
+    })
+}
+
+fn operation_help(call: &Value) -> bool {
+    call.is_object() && (call["operation"].is_null() || call["operation"]
+        .as_str().is_some_and(|op| !op.contains('.') || op.ends_with(".help")))
+}
+
 fn parse_capability(
     arguments: serde_json::Value,
     fixed_capability: Option<&str>,
@@ -306,10 +320,7 @@ impl super::ToolHost {
             "Client commands do not support shell escalation"
         );
         let discovery = work_documentation(&call)
-            || (tool_name != "portal_exec"
-                && call["operation"]
-                    .as_str()
-                    .is_none_or(|op| !op.contains('.') || op.ends_with(".help")));
+            || (tool_name != "portal_exec" && operation_help(&call));
         anyhow::ensure!(
             discovery || mode != PermissionMode::ReadOnly,
             "Tool denied by permission mode"
@@ -707,6 +718,7 @@ mod tests {
         ] {
             let call = command_call(command)?.unwrap();
             assert_eq!(work_documentation(&call), expected, "{command}");
+            assert_eq!(static_work_request("portal_exec", &json!({"command":command}))?, expected);
         }
         Ok(())
     }

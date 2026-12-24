@@ -443,12 +443,16 @@ async fn chat_refusal_is_shared_by_queued_calls_and_retries_but_not_new_submissi
     let mut host = ToolHost::new(&config).with_client_handler(reviewer.clone());
     host.authenticated_relay = true;
     let chats = &reviewer.store.chats;
-    let id = chats.begin("scene".into(), "review".into())?;
     let doc = host.call_from_rpc("portal_work", json!({"operation":"goal"}), Some("scene"), &Value::Null, 0).await?;
     assert_eq!(doc["content"][0]["text"], "group documentation");
     assert_eq!(reviewer.prompts.load(Ordering::SeqCst), 0);
     let manual = |rpc| host.call_from_rpc("portal_work", json!({"operation":"goal.list"}), Some("scene"), &Value::Null, rpc);
     let denied = |result: Result<Value>| { let error = result.unwrap_err().to_string(); assert!(error.contains("denied by user"), "{error}"); };
+    assert!(manual(0).await.unwrap_err().to_string().contains("No active submission"));
+    for invalid in [json!({"portal_step":"unbound"}), json!({"portal_submission":"stale","portal_step":"old"})] {
+        assert!(host.call_from_rpc("portal_work", json!({"operation":"goal"}), Some("scene"), &invalid, 0).await.is_err());
+    }
+    let id = chats.begin("scene".into(), "review".into())?;
     let (a, b) = tokio::join!(manual(1), manual(2));
     denied(a);
     denied(b);
@@ -755,6 +759,55 @@ fn managed_mode_host() -> Result<(Fixture,ToolHost,Arc<ModeDesktop>,Value)> {
     host.authenticated_relay = true;
     let id = handler.0.chats.begin("scene".into(),"inspect project".into())?;
     Ok((root,host,handler,json!({"portal_submission":id,"portal_step":"step"})))
+}
+
+#[tokio::test]
+async fn selected_project_resolves_relative_copy_and_management_paths() -> Result<()> {
+    struct Desktop(crate::permissions::Store);
+    impl ClientHandler for Desktop {
+        fn permissions(&self) -> Option<&crate::permissions::Store> { Some(&self.0) }
+        fn is_desktop(&self) -> bool { true }
+        fn handle_client_command<'a>(&'a self, verb: &'a str, _: &'a str, _: Option<&'a str>)
+            -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
+            Box::pin(async move {
+                Ok(match verb {
+                    "chat-active" => "active",
+                    "sandbox-project" => "",
+                    "security-approve" | "sandbox-review" => "allow-once",
+                    _ => anyhow::bail!("Unexpected request {verb}"),
+                }.into())
+            })
+        }
+    }
+    let (root, config) = fixture(PermissionMode::Supervised);
+    let workspace = &config.security.workspace_root;
+    let project = root.0.join("selected");
+    let profile = root.0.join("profile");
+    std::fs::create_dir(&profile)?;
+    std::fs::create_dir(&project)?;
+    std::fs::write(project.join("seed"), "project")?;
+    std::fs::write(workspace.join("seed"), "default")?;
+    let desktop = Arc::new(Desktop(crate::permissions::Store::open(
+        &profile.join("registration"), "e".repeat(64))?));
+    let mut host = ToolHost::new(&config).with_client_handler(desktop.clone());
+    host.authenticated_relay = true;
+    let scene = Some("room");
+    let id = desktop.0.chats.begin("room".into(), "organize project".into())?;
+    let meta = json!({"portal_submission":id,"portal_step":"organize"});
+    let binding = desktop.0.chats.bind(scene, &meta, 1)?;
+    let project = project.canonicalize()?;
+    binding.access.directory.select(&crate::tools::exec::sandbox_boundary(&project, &project)?, workspace)?;
+    host.call_from_rpc("portal_file_copy", json!({"path":"seed","destination":"copy"}), scene, &meta, 2).await?;
+    assert_eq!(std::fs::read_to_string(project.join("copy"))?, "project");
+    let result = host.call_from_rpc("portal_file_manage", json!({"operations":[
+        {"action":"mkdir","path":"new"},
+        {"action":"move","path":"seed","destination":"new/result"}
+    ]}), scene, &meta, 3).await?;
+    assert_ne!(result["isError"], true, "{result}");
+    assert_eq!(std::fs::read_to_string(project.join("new/result"))?, "project");
+    assert_eq!(std::fs::read_to_string(workspace.join("seed"))?, "default");
+    assert!(!workspace.join("copy").exists() && !workspace.join("new").exists());
+    Ok(())
 }
 
 #[tokio::test]
