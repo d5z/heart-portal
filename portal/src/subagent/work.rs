@@ -20,11 +20,22 @@ const MAX_FILE_BYTES: usize = 128 * 1024 * 1024;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SubmittedImage { name: String, media_type: String, data: String }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Relocation {
+    pub path: PathBuf,
+    pub object: String,
+    pub subject: String,
+    pub revision: i64,
+}
+
 #[derive(Default)]
 pub(crate) struct WorkSubmission {
+    pub access: Option<std::sync::Arc<crate::tools::exec::TaskAccess>>,
     pub images: Vec<WorkImage>,
     pub defer_callback: bool,
     pub(super) model: RequestedModel,
+    pub(super) relocation: Option<Relocation>,
 }
 
 pub(crate) struct WorkImage { name: String, extension: String, bytes: Vec<u8> }
@@ -86,7 +97,7 @@ pub(super) async fn store_images(state: &FsPath, id: &str, images: Vec<WorkImage
 
 impl SubagentManager {
     pub(crate) async fn retry_work(self: &Arc<Self>, id: &str, mut submission: WorkSubmission) -> Result<Value> {
-        let task = self.ledger.lock().await.task(id).context("任务不存在或已过期")?.clone();
+        let task = self.work_task(id).await?;
         anyhow::ensure!(!task.status().is_open() && task.status() != LedgerTaskStatus::Done, "只能重试未成功结束的任务");
         let file = self.config.resolved_state_dir().join(format!("task-{id}.jsonl"));
         let text = tokio::fs::read_to_string(file).await.context("无法读取原始运行指令")?;
@@ -122,11 +133,11 @@ impl SubagentManager {
         anyhow::ensure!(!message.trim().is_empty() && message.len() <= 16_000, "请输入 1–16000 字节的消息");
         let (parent, chain) = {
             let ledger = self.ledger.lock().await;
-            let parent = ledger.task(id).context("任务不存在或已过期")?.clone();
+            let parent = self.owned_task(&ledger, id).context("任务不存在或已过期")?.clone();
             anyhow::ensure!(!parent.status().is_open(), "任务仍在执行，请等待完成后继续对话");
             // Follow ancestry, not session names: Being may reuse the default session for unrelated work.
             let mut chain = vec![parent.clone()];
-            while let Some(previous) = chain.last().and_then(|t| t.parent_task_id.as_deref()).and_then(|id| ledger.task(id)) {
+            while let Some(previous) = chain.last().and_then(|t| t.parent_task_id.as_deref()).and_then(|id| self.owned_task(&ledger, id)) {
                 chain.push(previous.clone());
             }
             (parent, chain)
@@ -251,6 +262,7 @@ struct FollowUp {
     message: String,
     #[serde(default)]
     defer_callback: bool,
+    relocation: Option<Relocation>,
     #[serde(default, rename = "modelSelection")]
     model: RequestedModel,
     #[serde(default)]
@@ -261,7 +273,7 @@ struct FollowUp {
 impl FollowUp {
     async fn with_file_paths(state: &WorkState, id: &str, receipts: &[String], message: String) -> Result<(String, StagedFiles)> {
         if receipts.is_empty() { return Ok((message, StagedFiles::default())); }
-        let task = state.host.subagent.ledger.lock().await.task(id).context("任务不存在或已过期")?.clone();
+        let task = state.host.subagent.work_task(id).await?;
         let scene = task.scene_id.as_deref().context("此会话没有来源对话。请在当前对话创建执行会话后上传文件。")?;
         attach_files(state, receipts, scene, &task.workdir, message).await
     }
@@ -310,7 +322,9 @@ struct AnsweredQuestion {
 }
 type WorkResult = std::result::Result<Json<Value>, (StatusCode, Json<Value>)>;
 fn failure(error: impl std::fmt::Display) -> (StatusCode, Json<Value>) {
-    (StatusCode::CONFLICT, Json(json!({"error": error.to_string()})))
+    let message = error.to_string();
+    tracing::warn!(reason=crate::tools::failure_kind(&message), "Local Work request failed");
+    (StatusCode::CONFLICT, Json(json!({"error": message})))
 }
 fn authorize(state: &WorkState, headers: &HeaderMap) -> std::result::Result<(), (StatusCode, Json<Value>)> {
     let supplied = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("");
@@ -341,7 +355,8 @@ async fn resolve_dispatch(State(state): State<WorkState>, Path(launch): Path<Str
     let session = format!("work-{launch}");
     {
         let ledger = state.host.subagent.ledger.lock().await;
-        if let Some(task) = ledger.tasks.iter().find(|row| row.session == session && row.parent_task_id.is_none()) {
+        let existing = state.host.subagent.owned_tasks(&ledger).find(|row| row.session == session && row.parent_task_id.is_none());
+        if let Some(task) = existing {
             return Ok(Json(json!({"status":"started", "task_id":task.task_id})));
         }
     }
@@ -365,7 +380,7 @@ async fn create(State(state): State<WorkState>, headers: HeaderMap, Json(body): 
             if !claim_dispatch(&file, "admitted").map_err(failure)? {
                 let session = format!("work-{launch}");
                 let ledger = state.host.subagent.ledger.lock().await;
-                if let Some(task) = ledger.tasks.iter().find(|row| row.session == session && row.parent_task_id.is_none()) {
+                if let Some(task) = state.host.subagent.owned_tasks(&ledger).find(|row| row.session == session && row.parent_task_id.is_none()) {
                     let mut receipt = json!({"task_id":task.task_id, "session":session, "status":task.status()});
                     if let Some(model) = &task.model_selection { receipt["modelSelection"] = json!(model); }
                     return Ok(Json(receipt));
@@ -381,8 +396,11 @@ async fn create(State(state): State<WorkState>, headers: HeaderMap, Json(body): 
     };
     let reply = match attach_files(&state, &body.file_receipts, &body.scene_id, &body.workdir, body.brief).await {
         Ok((brief, staged)) => {
+            let access = headers.get("x-work-submission").and_then(|id| {
+                state.host.subagent.handler().permissions()?.chats.delegated(id.to_str().ok()?, &body.scene_id)
+            });
             let reply = state.host.call_with_submission("portal_subagent_spawn", json!({"brief":brief, "workdir":body.workdir, "scene_id":body.scene_id, "session":format!("work-{launch}")}), Some(&body.scene_id),
-                WorkSubmission { images, defer_callback: body.defer_callback, model: body.model }).await;
+                WorkSubmission { access, images, defer_callback: body.defer_callback, model: body.model, relocation: None }).await;
             if reply.as_ref().is_ok_and(|result| result["isError"] != true) { staged.keep(); }
             reply
         }
@@ -403,13 +421,22 @@ async fn create(State(state): State<WorkState>, headers: HeaderMap, Json(body): 
 async fn follow_up(State(state): State<WorkState>, Path(id): Path<String>, headers: HeaderMap, Json(body): Json<FollowUp>) -> WorkResult {
     authorize(&state, &headers)?;
     let images = image_bytes(body.attachments).map_err(|error| (StatusCode::BAD_REQUEST, Json(json!({"error":error.to_string()}))))?;
+    if body.relocation.is_some() && (!images.is_empty() || !body.file_receipts.is_empty() || !matches!(body.model, RequestedModel::Inherit)) {
+        return Err(failure("A folder change accepts only the reviewed remaining steps"));
+    }
     let (message, staged) = FollowUp::with_file_paths(&state, &id, &body.file_receipts, body.message).await.map_err(failure)?;
     let result = state.host.call_with_submission("portal_subagent_control", json!({"action":"continue", "task_id":id, "message":message}), None,
-        WorkSubmission { images, model: body.model, defer_callback: body.defer_callback }).await.map_err(failure)?;
+        WorkSubmission { images, model: body.model, relocation: body.relocation, defer_callback: body.defer_callback, ..Default::default() }).await.map_err(failure)?;
     if result["isError"] == true { return Err((StatusCode::CONFLICT, Json(result))); }
     staged.keep();
     let receipt: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap_or("")).map_err(failure)?;
     Ok(Json(receipt))
+}
+
+async fn pause_for_move(State(state): State<WorkState>, Path(id): Path<String>, headers: HeaderMap) -> WorkResult {
+    authorize(&state, &headers)?;
+    state.host.subagent.pause_for_move(&id).await.map_err(failure)?;
+    Ok(Json(json!({"task_id":id})))
 }
 
 async fn cancel(State(state): State<WorkState>, Path(id): Path<String>, headers: HeaderMap) -> WorkResult {
@@ -419,7 +446,7 @@ async fn cancel(State(state): State<WorkState>, Path(id): Path<String>, headers:
 }
 async fn steer(State(state): State<WorkState>, Path(id): Path<String>, headers: HeaderMap, Json(body): Json<FollowUp>) -> WorkResult {
     authorize(&state, &headers)?;
-    if !matches!(body.model, RequestedModel::Inherit) {
+    if body.relocation.is_some() || !matches!(body.model, RequestedModel::Inherit) {
         return Err((StatusCode::BAD_REQUEST, Json(json!({"error":"Cannot switch models during a running turn"}))));
     }
     let images = image_bytes(body.attachments).map_err(|error| (StatusCode::BAD_REQUEST, Json(json!({"error":error.to_string()}))))?;
@@ -450,6 +477,14 @@ async fn retry(State(state): State<WorkState>, Path(id): Path<String>, headers: 
     let receipt: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap_or("")).map_err(failure)?;
     Ok(Json(receipt))
 }
+fn callback_response(receipt: crate::heart_callback::Receipt) -> WorkResult {
+    use crate::heart_callback::Receipt;
+    match receipt {
+        Receipt::Accepted => Ok(Json(json!({"delivered":true}))),
+        Receipt::Rejected => Err((StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"delivered":false})))),
+        Receipt::Unknown => Err((StatusCode::GATEWAY_TIMEOUT, Json(json!({"unconfirmed":true})))),
+    }
+}
 async fn publish_result(State(state): State<WorkState>, headers: HeaderMap, Json(body): Json<NativeResult>) -> WorkResult {
     authorize(&state, &headers)?;
     let valid_task = match body.executor.as_str() {
@@ -459,7 +494,11 @@ async fn publish_result(State(state): State<WorkState>, headers: HeaderMap, Json
     };
     let valid_workflow = body.workflow.as_ref().is_none_or(|workflow|
         workflow.work_id.strip_prefix("work_").is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
-            && body.event_id == format!("{}:workflow", body.task_id)
+            && (body.event_id == format!("{}:workflow", body.task_id)
+                || (body.executor == "internal" && workflow.review_task_id.is_none()
+                    && body.event_id.strip_prefix(&format!("{}:supplement:", body.task_id))
+                        .and_then(|id| id.strip_suffix(":workflow"))
+                        .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())))
             && workflow.review_task_id.as_ref().is_none_or(|id| id.len() <= 170 && (id.starts_with("sub_") || id.starts_with("agent_"))));
     let valid_status = matches!(body.status.as_str(), "done" | "failed" | "interrupted" | "timeout" | "budget_exhausted")
         || (body.workflow.is_some() && body.status == "cancelled");
@@ -480,8 +519,7 @@ async fn publish_result(State(state): State<WorkState>, headers: HeaderMap, Json
         "brief": body.title, "status": body.status, "result": body.summary, "event_id": body.event_id, "truncated": true,
     });
     if let Some(workflow) = body.workflow { result["workflow"] = json!(workflow); }
-    state.host.deliver_work_result(body.event_id, result, summary).await.map_err(failure)?;
-    Ok(Json(json!({"delivered":true})))
+    callback_response(state.host.deliver_work_result(headers.get("x-work-submission").and_then(|id| id.to_str().ok()), body.event_id, result, summary).await.map_err(failure)?)
 }
 
 async fn publish_question_answer(State(state): State<WorkState>, headers: HeaderMap, Json(body): Json<AnsweredQuestion>) -> WorkResult {
@@ -501,8 +539,146 @@ async fn publish_question_answer(State(state): State<WorkState>, headers: Header
         "kind": "work_question_answered", "scene_id": body.scene_id, "task_id": body.task_id,
         "item_id": body.item_id, "question_id": body.question_id, "event_id": event_id,
     });
-    state.host.deliver_work_result(event_id, result, summary).await.map_err(failure)?;
-    Ok(Json(json!({"delivered":true})))
+    callback_response(state.host.deliver_work_result(headers.get("x-work-submission").and_then(|id| id.to_str().ok()), event_id, result, summary).await.map_err(failure)?)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag="action", rename_all="camelCase", deny_unknown_fields)]
+enum PermissionCommand {
+    BeginChat { scene:String, summary:String, plan:Option<String>, confirmed:Option<String> },
+    TaskFile { id:String, scene:String, path:PathBuf, registration:bool },
+    EndChat { id:String },
+    Settings,
+    Workspace,
+    ImportWorkspaceFile(crate::permissions::WorkspaceImport),
+    CommitWorkspace { id:String, revision:i64, entry:crate::permissions::Entry },
+    Inspect { path: PathBuf },
+    Resource { path: PathBuf },
+    Devices { task: Option<String> },
+    SystemCopy { id:String, revision:i64, capability:crate::permissions::Capability, path:PathBuf },
+    ChangeDevice { revision:i64, change:crate::permissions::DeviceChange },
+    Shutdown,
+    AccessMode,
+    RevokeSandbox { id: String },
+    ChangeAccessMode { revision:i64, full:bool },
+    SetCommands { enabled:bool },
+    LocalTools { kind: String },
+    SetLocalTool { kind:String, id:String, revision:i64, enabled:bool },
+    SetKitTools { id:String, revision:i64, enabled:bool, tools:Vec<String> },
+    SetGrantBlocked { id:String, revision:i64, blocked:bool },
+    Save { revision:i64, entries:Vec<crate::permissions::Entry> },
+    Grants,
+    Revoke { id:String, revision:i64 },
+    Waiting,
+    Review { id:String, revision:i64, copy: Option<super::approval::CopyDecision> },
+}
+
+async fn permissions(State(state):State<WorkState>, headers:HeaderMap, Json(command):Json<PermissionCommand>) -> WorkResult {
+    authorize(&state,&headers)?;
+    let manager=&state.host.subagent;
+    let handler=manager.handler();
+    let store=handler.permissions().ok_or_else(||failure("Managed permissions unavailable"))?;
+    if headers.get("x-portal-subject").and_then(|h|h.to_str().ok())!=Some(store.subject()) {
+        return Err(failure("Portal account changed"));
+    }
+    let value=match command {
+        PermissionCommand::BeginChat{scene,summary,plan,confirmed}=>{
+            let disabled = crate::tools::disabled_devices_for(&summary, store);
+            let id = store.chats.begin_submission(scene,summary,plan,confirmed).map_err(failure)?;
+            json!({"id":id, "disabledDevices":disabled})
+        },
+        PermissionCommand::TaskFile{id,scene,path,registration}=>{
+            let (access,summary)=store.chats.task_access(&id,&scene).ok_or_else(||failure("Submission ended"))?;
+            let file=path.canonicalize().map_err(failure)?;
+            store.check_path(&file).map_err(failure)?;
+            let decision=store.evaluate_mode(&file,crate::permissions::Impact::Read,store.access_mode().full).map_err(failure)?;
+            if decision==Some(crate::permissions::Decision::Deny) {return Err(failure("File access prohibited"));}
+            let allowed=if registration {
+                // An explicitly named project can be recorded, but this does not grant any I/O.
+                file.is_dir() && store.project_candidate(&file).map_err(failure)?
+                    && crate::tools::exec::ProjectDirectory::mentioned(&file,&summary)==Some(file.as_path())
+            } else {
+                file.is_file() && !crate::tools::file::sensitive_read(&manager.portal_config,&file).map_err(failure)?
+                    && (store.access_mode().full || access.covers_file(store,&scene,&file,crate::permissions::Impact::Read).await.map_err(failure)?)
+            };
+            json!({"allowed":allowed && store.chats.active(&id)})
+        },
+        PermissionCommand::EndChat{id}=>{store.chats.end(&id);json!({})},
+        PermissionCommand::Workspace=>{
+            let (revision,entry)=store.workspace(&manager.portal_config.security.workspace_root).map_err(failure)?;
+            json!({"revision":revision,"entry":entry,"dedicated":store.is_dedicated(&entry.path)})
+        }
+        PermissionCommand::CommitWorkspace{id,revision,entry}=>{
+            store.commit_workspace(&manager.portal_config.security.workspace_root,&id,revision,entry).map_err(failure)?;
+            json!({})
+        }
+        PermissionCommand::Settings=>{
+            let (revision,entries)=store.settings().map_err(failure)?;
+            json!({"revision":revision,"entries":entries})
+        }
+        PermissionCommand::Resource{path}=>store.resource(&path).map_err(failure)?,
+        PermissionCommand::ImportWorkspaceFile(source) => {
+            let config = manager.portal_config.clone();
+            let handler = handler.clone();
+            tokio::task::spawn_blocking(move || {
+                let store = handler.permissions().context("Managed permissions unavailable")?;
+                Ok::<_, anyhow::Error>(json!(store.import_workspace_file(&config, source)))
+            }).await.map_err(failure)?.map_err(failure)?
+        }
+        PermissionCommand::SystemCopy{id,revision,capability,path}=>{
+            let config = manager.portal_config.clone();
+            let handler = handler.clone();
+            tokio::task::spawn_blocking(move || crate::tools::system_copy::read(
+                handler.permissions().ok_or_else(||anyhow::anyhow!("Managed permissions unavailable"))?, &config, &id, revision, capability, &path,
+            )).await.map_err(failure)?.map_err(failure)?
+        }
+        PermissionCommand::Devices { task } => {
+            let mut policy = json!(store.devices().map_err(failure)?);
+            if let Some(id) = task {
+                let tasks = store.device_tasks();
+                if !tasks.contains_key(&id) { return Err(failure("Device task ended")); }
+                policy["taskScenes"] = json!(tasks);
+            }
+            policy
+        }
+        PermissionCommand::ChangeDevice{revision,change}=>{
+            let saved=store.change_device(revision,change).map_err(failure)?;
+            state.host.notify_tools_changed();
+            json!(saved)
+        },
+        PermissionCommand::Shutdown => {
+            state.host.request_shutdown();
+            json!({})
+        }
+        PermissionCommand::AccessMode => json!(store.access_mode()),
+        PermissionCommand::RevokeSandbox{id} => store.revoke_sandbox(&id).await,
+        PermissionCommand::ChangeAccessMode{ revision, full } =>
+            store.change_access_mode(revision, full).await.map_err(failure)?,
+        PermissionCommand::SetCommands{enabled}=>{
+            state.host.set_commands(enabled);
+            json!({"enabled":enabled})
+        },
+        PermissionCommand::LocalTools{kind}=>state.host.local_tools(&kind,None).await.map_err(failure)?,
+        PermissionCommand::SetLocalTool{kind,id,revision,enabled} => state.host
+            .local_tools(&kind, Some((&id, revision, crate::permissions::ToolChange::App(enabled)))).await.map_err(failure)?,
+        PermissionCommand::SetKitTools{id,revision,enabled,tools} => state.host
+            .local_tools("kit", Some((&id, revision, crate::permissions::ToolChange::Tools(&tools, enabled)))).await.map_err(failure)?,
+        PermissionCommand::SetGrantBlocked{id,revision,blocked}=>crate::permissions::Store::stop_report(
+            store.change_grant(&id,revision,Some(blocked)).map_err(failure)?).await,
+        PermissionCommand::Inspect{path}=>json!(store.inspect(&path).map_err(failure)?),
+        PermissionCommand::Save{revision,entries}=>{
+            let (revision,exits) = store.save_rules(revision,&entries).map_err(failure)?;
+            let mut report = crate::permissions::Store::stop_report(exits).await;
+            report["revision"] = json!(revision);
+            report
+        },
+        PermissionCommand::Grants=>store.saved_grants().map_err(failure)?,
+        PermissionCommand::Revoke{id,revision}=>crate::permissions::Store::stop_report(
+            store.change_grant(&id,revision,None).map_err(failure)?).await,
+        PermissionCommand::Waiting=>manager.waiting_files(store).await.map_err(failure)?,
+        PermissionCommand::Review{id,revision,copy}=>manager.resume_file(&id,revision,copy).await.map_err(failure)?,
+    };
+    Ok(Json(value))
 }
 
 /// Only client-managed engines publish this loopback capability; the renderer never sees it.
@@ -520,10 +696,12 @@ pub async fn start(host: ToolHost) -> Result<Option<tokio::task::JoinHandle<()>>
     };
     let builtin = state.host.subagent.uses_task_bridge() && state.host.subagent.daemon().has_builtin_runner();
     let router = Router::new()
+        .route("/api/permissions", post(permissions))
         .route("/api/subagent/attachments", post(upload_file))
         .route("/api/subagent/tasks", post(create))
         .route("/api/subagent/dispatches/{launch}/resolve", post(resolve_dispatch))
         .route("/api/subagent/tasks/{id}/messages", post(follow_up))
+        .route("/api/subagent/tasks/{id}/pause", post(pause_for_move))
         .route("/api/subagent/tasks/{id}/cancel", post(cancel))
         .route("/api/subagent/tasks/{id}/steer", post(steer))
         .route("/api/subagent/tasks/{id}/retry", post(retry))
@@ -701,7 +879,15 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
-        let host = ToolHost::new(&PortalConfig::default());
+        let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        fs::create_dir(&root).unwrap();
+        let file = root.join("client");
+        let handler = crate::tools::client::DesktopClientHandler {
+            permissions: Some(crate::permissions::Store::open(&file, "c".repeat(64)).unwrap()),
+            file,
+            endpoint: format!("http://{address}"),
+        };
+        let host = ToolHost::new(&PortalConfig::default()).with_client_handler(std::sync::Arc::new(handler));
         host.set_callback_config(format!("http://{address}/api/callback"), "fixture-token".into(), "Test Portal".into());
         let state = WorkState { host, token: "private-work-capability".into(), uploads: Default::default() };
         let body = |executor: &str| NativeResult {
@@ -726,6 +912,16 @@ mod tests {
             assert!(payload["summary"].as_str().unwrap().contains(&format!("portal_work {}", json!({"operation":"run.history","id":format!("agent_{executor}_session")}))));
             assert_eq!(payload["result"]["result"], "Work result");
             assert_eq!(payload["result"]["portal_name"], "Test Portal");
+            let Json(repeated) = publish_result(State(state.clone()), headers.clone(), Json(body(executor))).await.unwrap();
+            assert_eq!(repeated, receipt);
+            assert!(receiver.try_recv().is_err());
+            let changed = NativeResult { summary: "another version".into(), ..body(executor) };
+            let conflict = publish_result(State(state.clone()), headers.clone(), Json(changed)).await.unwrap_err();
+            // A different payload cannot be retried under an existing event ID.
+            assert_eq!(conflict.0, StatusCode::UNPROCESSABLE_ENTITY);
+            let Json(original) = publish_result(State(state.clone()), headers.clone(), Json(body(executor))).await.unwrap();
+            assert_eq!(original, receipt);
+            assert!(receiver.try_recv().is_err());
         }
         let internal = || NativeResult { task_id: "sub_worker".into(), event_id: "sub_worker:workflow".into(), ..body("internal") };
         let invalid = publish_result(State(state.clone()), headers.clone(), Json(internal())).await.unwrap_err();
@@ -742,6 +938,16 @@ mod tests {
         assert_eq!(payload["scene_id"], "desktop-main");
         assert!(payload["summary"].as_str().unwrap().contains(&format!("portal_work {}", json!({"operation":"delivery.for-task","id":work_id}))));
         assert_eq!(payload["result"]["workflow"]["work_id"], work_id);
+        let supplement = |id: &str| NativeResult {
+            event_id: format!("sub_worker:supplement:{id}:workflow"),
+            workflow: Some(WorkflowResult { work_id: work_id.clone(), review_task_id: None }), ..internal()
+        };
+        let invalid = publish_result(State(state.clone()), headers.clone(), Json(supplement("bad"))).await.unwrap_err();
+        assert_eq!(invalid.0, StatusCode::BAD_REQUEST);
+        let revision = uuid::Uuid::new_v4().to_string();
+        let Json(sent) = publish_result(State(state.clone()), headers.clone(), Json(supplement(&revision))).await.unwrap();
+        assert_eq!(sent["delivered"], true);
+        assert_eq!(receiver.try_recv().unwrap()["task_id"], format!("sub_worker:supplement:{revision}:workflow"));
         assert_eq!(payload["result"]["workflow"]["review_task_id"], "agent_codex_review");
         let question_id = Uuid::new_v4().to_string();
         let answer = || AnsweredQuestion {
@@ -759,6 +965,7 @@ mod tests {
         assert_eq!(payload["result"]["question_id"], question_id);
         assert!(payload["summary"].as_str().unwrap().contains("run.send"));
         server.abort();
+        fs::remove_dir_all(root).unwrap();
     }
 }
 

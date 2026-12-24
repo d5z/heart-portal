@@ -23,30 +23,68 @@ use super::ToolInfo;
 /// Manages custom MCP tools defined by the being.
 #[derive(Clone)]
 pub struct CustomToolHost {
-    client: Arc<Mutex<Option<Arc<McpClient>>>>,
-    /// Map from tool name → server name (for routing calls)
-    tool_routes: Arc<Mutex<Vec<(String, String)>>>,
-    /// Cached tool list
-    tools: Arc<Mutex<Vec<ToolInfo>>>,
+    active: Arc<Mutex<Registration>>,
+}
+
+#[derive(Default)]
+struct Registration {
+    client: Option<Arc<McpClient>>,
+    routes: Vec<(ToolInfo, String)>,
+    permits: std::collections::HashMap<String, String>,
 }
 
 impl CustomToolHost {
     pub fn new() -> Self {
         Self {
-            client: Arc::new(Mutex::new(None)),
-            tool_routes: Arc::new(Mutex::new(Vec::new())),
-            tools: Arc::new(Mutex::new(Vec::new())),
+            active: Default::default(),
         }
     }
 
-    /// Shutdown existing custom MCP servers
     pub async fn shutdown(&self) {
-        if let Some(client) = self.client.lock().await.take() {
+        let previous = std::mem::take(&mut *self.active.lock().await);
+        if let Some(client) = previous.client {
             client.abort();
         }
-        self.tool_routes.lock().await.clear();
-        self.tools.lock().await.clear();
-        info!("Custom MCP servers shut down");
+    }
+
+    pub(super) async fn disable(&self, name: &str) {
+        let mut state = self.active.lock().await;
+        state.permits.remove(name);
+        state.routes.retain(|(_, owner)| owner != name);
+        if let Some(client) = &state.client {
+            client.abort_server(name);
+        }
+    }
+
+    pub(super) async fn registered(&self, name: &str, permit: &str) -> Vec<ToolInfo> {
+        let state = self.active.lock().await;
+        if state
+            .permits
+            .get(name)
+            .is_none_or(|current| current != permit)
+        {
+            return vec![];
+        }
+        state
+            .routes
+            .iter()
+            .filter(|(_, owner)| owner == name)
+            .map(|(tool, _)| tool.clone())
+            .collect()
+    }
+
+    pub(super) async fn permitted_tool(
+        &self,
+        name: &str,
+    ) -> Option<super::local_access::LocalOperation> {
+        let state = self.active.lock().await;
+        let (tool, owner) = state.routes.iter().find(|(tool, _)| tool.name == name)?;
+        Some(super::local_access::LocalOperation {
+            kit: false,
+            app: owner.clone(),
+            tool: tool.clone(),
+            permit: state.permits.get(owner)?.clone(),
+        })
     }
 
     /// Load custom tools from workspace/tools/mcp.toml.
@@ -61,21 +99,21 @@ impl CustomToolHost {
     /// name = "another"
     /// command = ["python3", "another.py"]
     /// ```
-    pub async fn load(&self, workspace_root: &Path) -> Result<usize> {
+    pub(super) fn configured(workspace_root: &Path) -> Result<Vec<McpServerConfig>> {
         let config_path = workspace_root.join("tools").join("mcp.toml");
 
-        if !config_path.exists() {
-            debug!("No custom tools config at {}", config_path.display());
-            return Ok(0);
+        if !config_path.try_exists()? {
+            return Ok(vec![]);
         }
+        let content = crate::bounded_file::text(&config_path, 256 * 1024)?;
+        parse_custom_mcp_config(&content, workspace_root)
+    }
 
-        info!("Loading custom tools from {}", config_path.display());
-        let content = tokio::task::spawn_blocking(move || {
-            crate::bounded_file::text(&config_path, 256 * 1024)
-        })
-        .await??;
-
-        let configs = parse_custom_mcp_config(&content, workspace_root)?;
+    pub(super) async fn load(
+        &self,
+        configs: Vec<McpServerConfig>,
+        permits: std::collections::HashMap<String, String>,
+    ) -> Result<usize> {
         if configs.is_empty() {
             info!("No custom MCP servers configured");
             return Ok(0);
@@ -103,7 +141,6 @@ impl CustomToolHost {
         }
 
         // Build tool list and route map
-        let mut tools = Vec::new();
         let mut routes = Vec::new();
 
         for (server_name, tool_info) in &discovered {
@@ -114,66 +151,80 @@ impl CustomToolHost {
                 description: tool_info.description.clone(),
                 input_schema: tool_info.input_schema.clone(),
             };
-            routes.push((tool.name.clone(), server_name.clone()));
-            tools.push(tool);
+            routes.push((tool, server_name.clone()));
         }
-
-        info!(
-            "Discovered {} custom tools: {}",
-            tool_count,
-            tools
-                .iter()
-                .map(|t| t.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-
-        // Store
-        let client_arc = Arc::new(client);
-        *self.client.lock().await = Some(client_arc);
-        *self.tool_routes.lock().await = routes;
-        *self.tools.lock().await = tools;
-
+        *self.active.lock().await = Registration {
+            client: Some(Arc::new(client)),
+            routes,
+            permits,
+        };
         Ok(tool_count)
     }
 
     /// List all custom tools
     pub async fn list_tools(&self) -> Vec<ToolInfo> {
-        self.tools.lock().await.clone()
+        self.active
+            .lock()
+            .await
+            .routes
+            .iter()
+            .map(|(tool, _)| tool.clone())
+            .collect()
     }
 
-    /// Check if a tool name belongs to custom tools
     pub async fn has_tool(&self, name: &str) -> bool {
-        self.tool_routes.lock().await.iter().any(|(n, _)| n == name)
+        self.active
+            .lock()
+            .await
+            .routes
+            .iter()
+            .any(|(tool, _)| tool.name == name)
     }
 
     pub async fn tool_match_count(&self, name: &str) -> usize {
         let name = name.replace('-', "_");
-        self.tool_routes
+        self.active
             .lock()
             .await
+            .routes
             .iter()
-            .filter(|(n, _)| n.replace('-', "_") == name)
+            .filter(|(tool, _)| tool.name.replace('-', "_") == name)
             .count()
     }
 
-    /// Call a custom tool by proxying to the underlying MCP server
-    pub async fn call(&self, tool_name: &str, arguments: Value) -> Result<Value> {
-        let server_name = {
-            let routes = self.tool_routes.lock().await;
-            routes
+    pub(super) async fn call(
+        &self,
+        tool_name: &str,
+        arguments: Value,
+        reviewed: Option<&super::local_access::LocalOperation>,
+        can_submit: impl FnOnce() -> bool + Send,
+    ) -> Result<Value> {
+        let (server_name, client_arc) = {
+            let state = self.active.lock().await;
+            let (tool, name) = state
+                .routes
                 .iter()
-                .find(|(name, _)| name == tool_name)
-                .map(|(_, server)| server.clone())
-                .ok_or_else(|| anyhow::anyhow!("Unknown custom tool: {}", tool_name))?
+                .find(|(tool, _)| tool.name == tool_name)
+                .ok_or_else(|| anyhow::anyhow!("Unknown custom tool: {}", tool_name))?;
+            anyhow::ensure!(
+                match reviewed {
+                    Some(approval) =>
+                        !approval.kit
+                            && &approval.app == name
+                            && &approval.tool == tool
+                            && state.permits.get(name) == Some(&approval.permit),
+                    None => !state.permits.contains_key(name),
+                },
+                "Custom tool permission changed"
+            );
+            (
+                name.clone(),
+                state
+                    .client
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("Custom MCP client not initialized"))?,
+            )
         };
-        let client_arc = self
-            .client
-            .lock()
-            .await
-            .as_ref()
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("Custom MCP client not initialized"))?;
 
         // Tool name matches MCP server's tool name directly (no prefix stripping needed)
         let real_name = tool_name;
@@ -183,7 +234,7 @@ impl CustomToolHost {
             tool_name, server_name, real_name
         );
         let result = client_arc
-            .call_tool(&server_name, real_name, arguments)
+            .call_tool(&server_name, real_name, arguments, can_submit)
             .await?;
 
         // Wrap in MCP content format. Avoid double-encoding JSON: if the MCP server returned a
@@ -326,6 +377,29 @@ fn parse_custom_mcp_config(content: &str, workspace_root: &Path) -> Result<Vec<M
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_new_schema_on_the_same_server_invalidates_an_open_review() {
+        let host = CustomToolHost::new();
+        let tool = ToolInfo {
+            name: "export".into(),
+            description: "Export report".into(),
+            input_schema: serde_json::json!({"type":"object"}),
+        };
+        {
+            let mut state = host.active.lock().await;
+            state.routes.push((tool, "reports".into()));
+            state.permits.insert("reports".into(), "unchanged".into());
+        }
+        let reviewed = host.permitted_tool("export").await.unwrap();
+        host.active.lock().await.routes[0].0.input_schema["required"] =
+            serde_json::json!(["destination"]);
+        let error = host
+            .call("export", serde_json::json!({}), Some(&reviewed), || true)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Custom tool permission changed");
+    }
 
     #[test]
     fn local_executables_are_resolved_without_guessing_runtime_names() {

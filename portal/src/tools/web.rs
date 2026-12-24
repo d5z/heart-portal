@@ -5,6 +5,86 @@ use serde_json::Value;
 use std::net::IpAddr;
 use tracing::debug;
 
+impl super::ToolHost {
+    // The local reader and Home web_read share this gate. Search queries and
+    // cached pages are not direct visits. Unlisted sites retain the caller's policy.
+    pub(crate) async fn review_public_read(
+        &self, targets: &Value, scene: Option<&str>,
+    ) -> Result<Option<i64>> {
+        use crate::permissions::{DeviceChange, SiteRule};
+        use anyhow::{ensure, Context};
+        let Some(store) = self.client_handler.permissions() else { return Ok(None) };
+        let mut policy = store.devices()?;
+        let mut sites = std::collections::BTreeMap::new();
+        policy.web_targets(targets, &mut sites, None)?;
+        if sites.is_empty() { return Ok(None); }
+        let (access, task) = if let Some(delivery) = &self.delivery {
+            let task = delivery.device_task(scene).context("Website task ended")?;
+            (delivery.access.as_ref().context("Missing task permissions")?, Some(task.task_id.as_str()))
+        } else if let Some(chat) = &self.chat {
+            ensure!(store.chats.current(chat), "Chat request changed");
+            (&chat.access, None)
+        } else {
+            anyhow::bail!("Website access requires an active task");
+        };
+        if sites.values().all(|rule| *rule == SiteRule::Allow) {
+            return Ok(Some(policy.revision));
+        }
+        let mode = store.access_mode();
+        let mut source = match &self.chat {
+            Some(chat) => store.chats.pending_source(chat, mode.revision).await?,
+            None => None,
+        };
+        // Serialize only the decisions, not the subsequent network requests.
+        let mut choices = access.sites.lock().await;
+        let current = || -> Result<()> {
+            ensure!(self.chat.as_ref().is_none_or(|chat| store.chats.current(chat))
+                && self.delivery.as_ref().is_none_or(|d| d.device_task(scene).is_some()),
+                "Website task ended");
+            store.watch_access(mode)?;
+            Ok(())
+        };
+        current()?;
+        policy = store.devices()?;
+        for origin in sites.keys() {
+            match policy.sites.get(origin) {
+                Some(SiteRule::Allow) => continue,
+                Some(SiteRule::Ask) => {}
+                _ => anyhow::bail!("Website permissions changed"),
+            }
+            if let Some(&(version, allowed)) = choices.get(origin) {
+                if version == policy.site_version(origin) && source.is_none() {
+                    ensure!(allowed, "Website access declined for this task");
+                    continue;
+                }
+            }
+            let request = serde_json::json!({
+                "tool":"portal_web_fetch", "isolation":"public-site-read",
+                "arguments":{"origin":origin}, "workspace":self.config.security.workspace_root,
+                "managedTask":task, "chatSource":self.chat.as_ref().map(|chat|
+                    serde_json::json!({"summary":chat.summary,"manual":chat.manual})),
+            });
+            let answer = self.client_handler.handle_client_command(
+                "security-approve", &request.to_string(), scene,
+            ).await?;
+            current()?;
+            policy = store.check_web(targets, Some(policy.revision))?;
+            let allowed = matches!(answer.as_str(), "allow-task" | "allow-always");
+            if let Some(pending) = source.take() { pending.resolve(mode.revision, allowed)?; }
+            if answer == "allow-always" {
+                policy = store.change_device(policy.revision, DeviceChange::Site {
+                    original: Some(origin.clone()), origin: origin.clone(), rule: SiteRule::Allow,
+                })?;
+                self.notify_tools_changed();
+            } else {
+                choices.insert(origin.clone(), (policy.site_version(origin), allowed));
+                ensure!(allowed, "Website access declined for this task");
+            }
+        }
+        Ok(Some(policy.revision))
+    }
+}
+
 /// Returns true if `url` may be fetched (http/https only; blocks common SSRF targets).
 pub fn is_safe_url(url: &str) -> bool {
     let Ok(url) = url::Url::parse(url) else { return false; };
@@ -54,6 +134,12 @@ fn ip_is_safe(ip: IpAddr) -> bool {
     }
 }
 
+pub(super) fn byte_limit(arguments: &Value) -> u64 {
+    arguments.get("max_chars")
+        .and_then(super::value_as_u64)
+        .unwrap_or(50_000).clamp(1, 1_000_000)
+}
+
 pub async fn fetch(arguments: Value) -> Result<Value> {
     let url = arguments.get("url")
         .and_then(|v| v.as_str())
@@ -63,9 +149,7 @@ pub async fn fetch(arguments: Value) -> Result<Value> {
         anyhow::bail!("URL is not allowed (blocked for SSRF protection)");
     }
 
-    let max_bytes = arguments.get("max_chars")
-        .and_then(super::value_as_u64)
-        .unwrap_or(50_000).clamp(1, 1_000_000) as usize;
+    let max_bytes = byte_limit(&arguments) as usize;
     let initial = url::Url::parse(url)?;
     debug!("web_fetch: host={:?}, max_bytes={}", initial.host_str(), max_bytes);
     let bytes = tokio::time::timeout(std::time::Duration::from_secs(15), fetch_bytes(initial, max_bytes))

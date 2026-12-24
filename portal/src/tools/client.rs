@@ -59,6 +59,51 @@ fn command_call(command: &str) -> Result<Option<serde_json::Value>> {
     }))
 }
 
+// Match only static Work documentation. In particular, a resource read
+// through @work or the compatibility CLI still needs a verified submission.
+fn work_documentation(call: &Value) -> bool {
+    if call["capability"] != "work" {
+        return false;
+    }
+    if call["operation"] == "goal.plan" {
+        return true;
+    }
+    let Some(command) = call["command"].as_str() else {
+        return false;
+    };
+    if matches!(command, "plan" | "help" | "--help" | "cli") {
+        return true;
+    }
+    let Some(args) = command.strip_prefix("cli ").or_else(|| command.strip_prefix("tool ")) else {
+        return false;
+    };
+    if !args.is_ascii() {
+        return false;
+    }
+    let mut words = args.split_ascii_whitespace();
+    matches!(
+        (words.next(), words.next(), words.next(), words.next()),
+        (Some(_), None, None, None)
+            | (Some("goal"), Some("plan"), None, None)
+            | (Some(_), Some("--help"), None, None)
+            | (Some(_), Some(_), Some("--help"), None)
+    )
+}
+
+pub(super) fn static_work_request(name: &str, args: &Value) -> Result<bool> {
+    Ok(match name {
+        "portal_work" => operation_help(args) || args["operation"] == "goal.plan",
+        "portal_exec" => command_call(args["command"].as_str().unwrap_or_default())?
+            .as_ref().is_some_and(work_documentation),
+        _ => false,
+    })
+}
+
+fn operation_help(call: &Value) -> bool {
+    call.is_object() && (call["operation"].is_null() || call["operation"]
+        .as_str().is_some_and(|op| !op.contains('.') || op.ends_with(".help")))
+}
+
 fn parse_capability(
     arguments: serde_json::Value,
     fixed_capability: Option<&str>,
@@ -274,10 +319,8 @@ impl super::ToolHost {
                 .is_none_or(|v| v == "use_default"),
             "Client commands do not support shell escalation"
         );
-        let discovery = tool_name != "portal_exec"
-            && call["operation"]
-                .as_str()
-                .is_none_or(|op| !op.contains('.') || op.ends_with(".help"));
+        let discovery = work_documentation(&call)
+            || (tool_name != "portal_exec" && operation_help(&call));
         anyhow::ensure!(
             discovery || mode != PermissionMode::ReadOnly,
             "Tool denied by permission mode"
@@ -298,13 +341,27 @@ impl super::ToolHost {
                 );
             }
         }
-        call["allowExec"] = self.config.tools.exec.into();
+        if !discovery {
+            self.confirm_request(tool_name, arguments, scene_id).await?;
+        }
+        call["allowExec"] = (*self.commands.borrow()).into();
         call["supervised"] = (mode == PermissionMode::Supervised).into();
         let args = call.to_string();
         let response = if let Some(task_id) = self.approval_task.as_deref() {
             self.client_handler
                 .handle_task_computer(&args, scene_id, task_id)
                 .await
+        } else if let (Some(chat), Some(store), true) = (&self.chat, self.client_handler.permissions(), !discovery && call["capability"] == "work") {
+            // Repeated Work calls share denials only within this submission.
+            let reviewed = store.chats.review(chat, (&call["operation"], &call["command"], &call["id"], &call["input"]), async {
+                match self.client_handler.handle_chat_work(&args, scene_id, chat).await {
+                    Err(error) if serde_json::from_str::<Value>(&error.to_string())
+                        .is_ok_and(|reason| reason["error"] == "approval_denied") => Ok("deny".into()),
+                    result => result,
+                }
+            }).await?;
+            anyhow::ensure!(reviewed != "deny", "Work operation denied by user. Do not repeat this request.");
+            Ok(reviewed)
         } else {
             self.client_handler
                 .handle_client_command("capability", &args, scene_id)
@@ -405,6 +462,7 @@ fn computer_response(text: &str) -> Result<Value> {
 }
 
 pub trait ClientHandler: Send + Sync {
+    fn permissions(&self) -> Option<&crate::permissions::Store> { None }
     fn is_desktop(&self) -> bool {
         false
     }
@@ -421,6 +479,12 @@ pub trait ClientHandler: Send + Sync {
         &self,
     ) -> Pin<Box<dyn Future<Output = Option<PermissionMode>> + Send + '_>> {
         Box::pin(async { None })
+    }
+    fn handle_chat_work<'a>(
+        &'a self, args: &'a str, scene_id: Option<&'a str>, source: &'a crate::permissions::chat::Binding,
+    ) -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
+        let _ = source;
+        self.handle_client_command("capability", args, scene_id)
     }
     fn handle_task_computer<'a>(
         &'a self,
@@ -455,23 +519,9 @@ impl ClientHandler for NoClientHandler {
 pub struct DesktopClientHandler {
     pub file: PathBuf,
     pub endpoint: String,
-    pub policy_key: Option<ring::hmac::Key>,
+    pub(crate) permissions: Option<crate::permissions::Store>,
 }
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SavedPolicy {
-    version: u8,
-    settings: PolicySettings,
-    full_access_proof: Option<String>,
-}
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PolicySettings {
-    endpoint: String,
-    permission_mode: String,
-}
-
-// A local executor override can only restrict the signed desktop grant.
+// A local executor override can only restrict the desktop grant.
 fn subagent_allows_full_access(file: &std::path::Path) -> bool {
     let bytes = match std::fs::read(file) {
         Ok(bytes) => bytes,
@@ -519,47 +569,8 @@ impl ClientHandler for DesktopClientHandler {
         })
     }
 
-    fn live_permission_mode(
-        &self,
-    ) -> Pin<Box<dyn Future<Output = Option<PermissionMode>> + Send + '_>> {
-        Box::pin(async move {
-            let key = self.policy_key.as_ref()?;
-            // Desktop atomically replaces this protected file on commit. Reading
-            // it also works for a background engine after Desktop has quit.
-            let file = self.file.with_file_name("connection.json");
-            let saved = tokio::task::spawn_blocking(move || {
-                let reader = std::io::BufReader::new(std::fs::File::open(file).ok()?);
-                serde_json::from_reader::<_, SavedPolicy>(reader).ok()
-            })
-            .await
-            .ok()
-            .flatten();
-            let full_access = saved
-                .filter(|p| {
-                    p.version == 1
-                        && p.settings.endpoint == self.endpoint
-                        && p.settings.permission_mode == "full-access"
-                })
-                .and_then(|p| p.full_access_proof)
-                .and_then(|signature| {
-                    base64::engine::general_purpose::STANDARD
-                        .decode(signature)
-                        .ok()
-                })
-                .is_some_and(|proof| {
-                    ring::hmac::verify(
-                        key,
-                        format!("portal-desktop/full-access/{}", self.endpoint).as_bytes(),
-                        &proof,
-                    )
-                    .is_ok()
-                });
-            Some(if full_access {
-                PermissionMode::FullAccess
-            } else {
-                PermissionMode::Supervised
-            })
-        })
+    fn permissions(&self) -> Option<&crate::permissions::Store> {
+        self.permissions.as_ref()
     }
     fn handle_client_command<'a>(
         &'a self,
@@ -567,7 +578,12 @@ impl ClientHandler for DesktopClientHandler {
         args: &'a str,
         scene_id: Option<&'a str>,
     ) -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
-        self.send_client_command(verb, args, scene_id, None)
+        self.send_client_command(verb, args, scene_id, None, None)
+    }
+    fn handle_chat_work<'a>(
+        &'a self, args: &'a str, scene_id: Option<&'a str>, source: &'a crate::permissions::chat::Binding,
+    ) -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
+        self.send_client_command("capability", args, scene_id, None, Some(source))
     }
     fn handle_task_computer<'a>(
         &'a self,
@@ -575,7 +591,7 @@ impl ClientHandler for DesktopClientHandler {
         scene_id: Option<&'a str>,
         task_id: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
-        self.send_client_command("capability", args, scene_id, Some(task_id))
+        self.send_client_command("capability", args, scene_id, Some(task_id), None)
     }
 }
 
@@ -586,6 +602,7 @@ impl DesktopClientHandler {
         args: &'a str,
         scene_id: Option<&'a str>,
         task_id: Option<&'a str>,
+        source: Option<&'a crate::permissions::chat::Binding>,
     ) -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
         Box::pin(async move {
             let bytes = tokio::fs::read(&self.file)
@@ -607,7 +624,7 @@ impl DesktopClientHandler {
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(std::time::Duration::from_secs(5));
             let client = match verb {
-                "security-approve" | "capability" | "file-trash" => client,
+                "security-approve" | "capability" | "file-trash" | "device-action" | "sandbox-review" => client,
                 HOME_WEB_COMMAND => client.timeout(std::time::Duration::from_secs(40)),
                 _ => client.timeout(std::time::Duration::from_secs(10)),
             };
@@ -643,6 +660,16 @@ impl DesktopClientHandler {
                     "Desktop capability protocol mismatch. Update Desktop and Portal together."
                 );
                 body["call"] = serde_json::from_str(args)?;
+                if let Some(chat) = source {
+                    body["submission"] = serde_json::json!({"id":chat.id,"manual":chat.manual,"summary":chat.summary});
+                    if let Some(task) = &chat.completion {
+                        let store = self.permissions().context("Work owner unavailable")?;
+                        anyhow::ensure!(chat.callback && store.chats.current(chat), "Work callback expired");
+                        body["submission"]["completion"] = serde_json::json!({
+                            "taskId":task, "subject":store.subject()
+                        });
+                    }
+                }
             } else {
                 body["args"] = args.into();
             }
@@ -677,6 +704,31 @@ mod tests {
     use crate::{config::PortalConfig, tools::ToolHost};
     use serde_json::json;
     use std::sync::Arc;
+
+    #[test]
+    fn work_help_is_static_but_account_reads_require_a_source() -> Result<()> {
+        for operation in ["goal.plan", "goal.list", "task.create"] {
+            let call = parse_capability(json!({"operation":operation}), Some("work"))?;
+            assert_eq!(work_documentation(&call), operation == "goal.plan");
+        }
+        for (command, expected) in [
+            ("heart-portal work", true),
+            ("heart-portal work task --help", true),
+            ("heart-portal work task get --help", true),
+            ("heart-portal work goal plan", true),
+            ("heart-portal work goal list", false),
+            ("heart-portal work task get task_id", false),
+            ("heart-portal work task create --input {} --help", false),
+            ("@work goals", false),
+            ("@work", false),
+            ("@scenes", false),
+        ] {
+            let call = command_call(command)?.unwrap();
+            assert_eq!(work_documentation(&call), expected, "{command}");
+            assert_eq!(static_work_request("portal_exec", &json!({"command":command}))?, expected);
+        }
+        Ok(())
+    }
 
     struct Echo;
     impl ClientHandler for Echo {
@@ -962,7 +1014,7 @@ mod tests {
         let handler = DesktopClientHandler {
             file: file.clone(),
             endpoint: "test".into(),
-            policy_key: None,
+            permissions: None,
         };
         for (registration, expected) in [
             (json!({"capabilityProtocol":2}), false),
@@ -987,10 +1039,13 @@ mod tests {
         }
         let mut config = PortalConfig::default();
         config.security.workspace_root = std::env::temp_dir();
-        for host in [
-            ToolHost::new(&config),
-            ToolHost::new(&config).with_client_handler(Arc::new(Echo)),
-        ] {
+        // Desktop uses the packaged sandbox executable, not the test harness.
+        let mut desktop = config.clone();
+        desktop.security.permission_mode = PermissionMode::Supervised;
+        let plan = super::super::security::plan(&desktop, "portal_exec", &json!({"command":"@echo marker"}), true).unwrap();
+        assert_ne!(plan.isolation, "host-tool");
+        {
+            let host = ToolHost::new(&config);
             let command = if cfg!(windows) {
                 "@echo shell-marker"
             } else {
@@ -1299,7 +1354,7 @@ mod tests {
         let handler = Arc::new(DesktopClientHandler {
             file: file.clone(),
             endpoint: "https://fixture.test/a".into(),
-            policy_key: None,
+            permissions: None,
         });
         let first_handler = handler.clone();
         let first = tokio::spawn(async move {
@@ -1366,7 +1421,7 @@ mod tests {
         let handler = DesktopClientHandler {
             file: file.clone(),
             endpoint: "https://fixture.test/a".into(),
-            policy_key: None,
+            permissions: None,
         };
         let args = r#"{"capability":"computer","operation":"computer.observe","input":{"app":"TextEdit"}}"#;
         handler
@@ -1415,7 +1470,7 @@ mod tests {
         .await
         .unwrap();
         let handler = DesktopClientHandler {
-            policy_key: None,
+            permissions: None,
             file: file.clone(),
             endpoint: "https://fixture.test/a".into(),
         };

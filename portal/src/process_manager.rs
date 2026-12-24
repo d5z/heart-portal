@@ -41,6 +41,9 @@ pub struct ProcessManager {
 
 pub struct ManagedProcess {
     scene_id: Option<String>,
+    subject: Option<String>,
+    submission: Option<String>,
+    host_mode: Option<tokio::sync::watch::Receiver<bool>>,
     pub session_id: String,
     pub pid: u32,
     pub command: String,
@@ -169,6 +172,7 @@ impl OutputBuffer {
 pub enum ProcessStatus {
     Running,
     Exited(i32),
+    Unconfirmed,
 }
 
 #[derive(Clone, Debug)]
@@ -304,6 +308,7 @@ impl ProcessManager {
         workdir: &str,
         extra_env: &[(String, String)],
     ) -> Result<SessionInfo> {
+        let (_switch, commands) = tokio::sync::watch::channel(true);
         self.spawn_with_shell(
             config,
             command,
@@ -311,6 +316,8 @@ impl ProcessManager {
             extra_env,
             ExecShell::Default,
             OutputEncoding::Auto.for_shell(ExecShell::Default),
+            None,
+            commands,
             None,
         )
         .await
@@ -325,6 +332,8 @@ impl ProcessManager {
         shell: ExecShell,
         output_encoding: OutputEncoding,
         scene_id: Option<&str>,
+        mut commands: tokio::sync::watch::Receiver<bool>,
+        mut host: Option<crate::permissions::HostRun>,
     ) -> Result<SessionInfo> {
         validate_exec_allowlist(command, &config.security.exec_allowlist)?;
 
@@ -350,6 +359,8 @@ impl ProcessManager {
             cmd.env(k, v);
         }
 
+        anyhow::ensure!(!commands.has_changed()? && *commands.borrow(), "Command permission changed before launch");
+        if let Some(run) = &host { run.check()?; }
         let (mut child, process_owner) = crate::mcp::ProcessOwner::spawn_tool(&mut cmd)?;
         let process_owner = Arc::new(process_owner);
         let pid = child.id().unwrap_or_else(|| {
@@ -381,8 +392,13 @@ impl ProcessManager {
         let killed = Arc::new(AtomicBool::new(false));
 
         // Register before the exit watcher runs, even for very short commands.
+        #[cfg(windows)]
+        let sandboxed = config.security.permission_mode != crate::config::PermissionMode::FullAccess;
         let proc = ManagedProcess {
             scene_id: scene_id.map(str::to_owned),
+            subject: host.as_ref().filter(|run| run.submission.is_some()).map(|run| run.subject.clone()),
+            submission: host.as_ref().and_then(|run| run.submission.clone()),
+            host_mode: host.as_ref().map(|run| run.mode.clone()),
             session_id: session_id.clone(),
             pid,
             command: command.to_string(),
@@ -393,7 +409,7 @@ impl ProcessManager {
             status: Arc::clone(&status),
             output_encoding,
             #[cfg(windows)]
-            sandboxed: config.security.permission_mode != crate::config::PermissionMode::FullAccess,
+            sandboxed,
             killed: Arc::clone(&killed),
             notify: Arc::clone(&notify),
             exited_at: None,
@@ -412,16 +428,41 @@ impl ProcessManager {
         let killed_wait = Arc::clone(&killed);
         let callback_output_encoding = output_encoding;
         tokio::spawn(async move {
-            #[cfg(unix)]
-            {
-                let _ = process_owner.wait_unreaped().await;
-                process_owner.terminate();
-            }
-            let wait_status = child.wait().await.ok();
+            let wait_exit = async {
+                #[cfg(unix)]
+                {
+                    let _ = process_owner.wait_unreaped().await;
+                    process_owner.terminate();
+                }
+                child.wait().await.ok()
+            };
+            let revoked = async {
+                tokio::select! {
+                    Ok(()) = commands.changed() => (),
+                    _ = crate::permissions::HostRun::revoked(&mut host) => (),
+                }
+            };
+            let wait_status = tokio::select! {
+                result = wait_exit => result,
+                _ = revoked => {
+                    killed_wait.store(true, Ordering::SeqCst);
+                    #[cfg(windows)]
+                    if sandboxed {
+                        crate::windows_sandbox::cancel(pid).await;
+                    }
+                    process_owner.terminate();
+                    child.wait().await.ok()
+                }
+            };
             #[cfg(windows)]
             process_owner.terminate();
+            let confirmed = wait_status.is_some() && process_owner.confirmed_stopped().await;
+            if let Some(run) = host { run.finish(confirmed); }
             let killed = killed_wait.load(Ordering::SeqCst);
             let code = session_exit_code(wait_status.as_ref(), killed);
+            if code != 0 || !confirmed {
+                warn!(session=%sid_wait, exit_code=code, killed, confirmed, "Background command failed");
+            }
             let now = tokio::time::Instant::now();
             {
                 let mut g = sessions_wait.lock().await;
@@ -447,7 +488,7 @@ impl ProcessManager {
             // instead of keeping the session alive through a stale handle.
             stdin_wait.lock().await.take();
             let mut st = st_b.lock().await;
-            *st = ProcessStatus::Exited(code);
+            *st = if confirmed { ProcessStatus::Exited(code) } else { ProcessStatus::Unconfirmed };
             drop(slot);
             drop(st);
 
@@ -455,7 +496,7 @@ impl ProcessManager {
             n_exit.notify_waiters();
 
             // kill / shutdown are deliberate — never wake the being for them.
-            if killed_wait.load(Ordering::SeqCst) {
+            if !confirmed || killed_wait.load(Ordering::SeqCst) {
                 debug!("session {sid_wait} was killed; skipping callback");
                 return;
             }
@@ -541,7 +582,7 @@ impl ProcessManager {
                 )
             };
 
-            if !bytes.is_empty() || matches!(st, ProcessStatus::Exited(_)) {
+            if !bytes.is_empty() || !matches!(st, ProcessStatus::Running) {
                 return Ok(PollResult {
                     output: bytes,
                     next_offset: next,
@@ -618,7 +659,7 @@ impl ProcessManager {
         if data.len() > MAX_STDIN_WRITE_BYTES {
             anyhow::bail!("stdin write exceeds max {} bytes", MAX_STDIN_WRITE_BYTES);
         }
-        let stdin = {
+        let (stdin, mut host_mode) = {
             let guard = self.sessions.lock().await;
             let s = guard
                 .get(session_id)
@@ -626,15 +667,22 @@ impl ProcessManager {
             if s.exited_at.is_some() || matches!(*s.status.lock().await, ProcessStatus::Exited(_)) {
                 anyhow::bail!("Session has exited");
             }
-            Arc::clone(&s.stdin)
+            (Arc::clone(&s.stdin), s.host_mode.clone())
         };
-        let mut stdin = stdin.lock().await;
-        let stdin = stdin
-            .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("stdin not available for this session"))?;
-        stdin.write_all(data).await?;
-        stdin.flush().await?;
-        Ok(())
+        let write = async {
+            let mut stdin = stdin.lock().await;
+            let stdin = stdin.as_mut()
+                .ok_or_else(|| anyhow::anyhow!("stdin not available for this session"))?;
+            stdin.write_all(data).await?;
+            stdin.flush().await?;
+            Ok(())
+        };
+        let Some(mode) = &mut host_mode else { return write.await };
+        tokio::select! {
+            biased;
+            _ = mode.changed() => anyhow::bail!("Command permission revoked. Input may be partial. Do not replay."),
+            result = write => result,
+        }
     }
 
     pub async fn kill(&self, session_id: &str) -> Result<()> {
@@ -710,18 +758,28 @@ impl ProcessManager {
         Ok(())
     }
 
+    pub async fn check_session(&self, session: &str, scene: Option<&str>, subject: Option<&str>,
+        submission: Option<&str>, existing_only: bool) -> Result<()> {
+        validate_session_id(session)?;
+        let sessions = self.sessions.lock().await;
+        anyhow::ensure!(sessions.get(session).is_some_and(|p| p.scene_id.as_deref() == scene
+            && p.subject.as_deref() == subject && (existing_only || p.submission.as_deref() == submission)),
+            "Unknown session: {session}");
+        Ok(())
+    }
+
     pub async fn belongs_to_scene(&self, id:&str, scene:Option<&str>) -> bool {
         self.sessions.lock().await.get(id).is_some_and(|s|s.scene_id.as_deref() == scene)
     }
 
-    pub async fn list(&self, scene:Option<&str>) -> Vec<SessionInfo> {
+    pub async fn list(&self, scene:Option<&str>, subject:Option<&str>) -> Vec<SessionInfo> {
         let guard = self.sessions.lock().await;
         let mut out = Vec::new();
-        for s in guard.values().filter(|s|s.scene_id.as_deref() == scene) {
+        for s in guard.values().filter(|s|s.subject.as_deref() == subject && s.scene_id.as_deref() == scene) {
             let st = s.status.lock().await.clone();
             let uptime_s = match &st {
                 ProcessStatus::Running => s.started_at.elapsed().as_secs(),
-                ProcessStatus::Exited(_) => s
+                ProcessStatus::Exited(_) | ProcessStatus::Unconfirmed => s
                     .exited_at
                     .map(|ex| ex.saturating_duration_since(s.started_at).as_secs())
                     .unwrap_or(0),
@@ -759,7 +817,7 @@ impl ProcessManager {
                 let st = p.status.lock().await.clone();
                 match st {
                     ProcessStatus::Running => false,
-                    ProcessStatus::Exited(_) => {
+                    ProcessStatus::Exited(_) | ProcessStatus::Unconfirmed => {
                         if let Some(ex) = p.exited_at {
                             now.duration_since(ex) >= EXIT_RETENTION
                         } else {

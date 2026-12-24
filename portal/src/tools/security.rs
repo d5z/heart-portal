@@ -5,26 +5,38 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 use std::path::PathBuf;
 
-#[derive(Debug, PartialEq)]
-pub enum Decision { Allow, Ask, Deny }
+pub(crate) use crate::permissions::Decision;
+use crate::permissions::{self, Impact, Rule};
 
 #[derive(PartialEq)]
 pub struct Plan {
     pub decision: Decision,
     pub file: Option<PathBuf>,
     pub destination: Option<PathBuf>,
-    pub host_command: bool,
+    pub impact: Impact,
+    /// Once a new file was proposed, it must never become an overwrite while waiting.
+    pub create_only: bool,
     pub isolation: &'static str,
     pub reason: &'static str,
 }
 
 /// Compute the operation and its scope before asking. Caller-supplied approvals
 /// never become capabilities; only ToolHost may apply a successfully reviewed plan.
-pub fn plan(config: &PortalConfig, name: &str, args: &Value) -> Result<Plan> {
+pub fn plan(config: &PortalConfig, name: &str, args: &Value, desktop: bool) -> Result<Plan> {
     let mode = config.security.permission_mode;
-    let mut plan = Plan { decision: decide(mode, name), file: None, destination: None, host_command: false,
+    let mut plan = Plan { decision: decide(mode, name), file: None, destination: None, impact: Impact::Read, create_only: false,
         isolation: "host-tool", reason: "External tool or host operation" };
-    if mode == PermissionMode::FullAccess { return Ok(plan); }
+    if name == "portal_file_write" {
+        if let Some(flag) = args.get("create_only") {
+            plan.create_only = super::value_as_bool(flag).context("create_only must be a boolean")?;
+        }
+        anyhow::ensure!(!plan.create_only || args.get("expected_sha256").is_none(),
+            "Cannot require both a new file and an existing revision");
+    }
+    let full = mode == PermissionMode::FullAccess;
+    if full && name != "portal_file_write" && !(desktop && name == "portal_file_edit") {
+        return Ok(plan);
+    }
     if matches!(name, "portal_file_read" | "portal_file_write" | "portal_file_edit" | "portal_file_list" | "portal_search" | "portal_file_copy" | "portal_file_manage") {
         if name == "portal_file_copy" && mode == PermissionMode::ReadOnly { return Ok(plan); }
         let write = matches!(name, "portal_file_write" | "portal_file_edit" | "portal_file_manage");
@@ -36,8 +48,17 @@ pub fn plan(config: &PortalConfig, name: &str, args: &Value) -> Result<Plan> {
         for candidate in std::iter::once(path).chain(args.get("destination").and_then(Value::as_str)) {
             let Some(std::path::Component::Prefix(prefix)) = std::path::Path::new(candidate).components().next() else { continue };
             use std::path::Prefix;
-            anyhow::ensure!(!matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..) | Prefix::DeviceNS(..)),
+            anyhow::ensure!(full || !matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..) | Prefix::DeviceNS(..)),
                 "Network/device paths require full access; they cannot be inspected before approval");
+        }
+        // Never turn a colliding leaf link into a proposal in its referent's directory.
+        if plan.create_only && desktop {
+            let mut probe = config.clone();
+            probe.security.permission_mode = PermissionMode::FullAccess;
+            let logical = super::file::resolve_path_logical(&probe, path)?;
+            if let Ok(meta) = logical.symlink_metadata() {
+                anyhow::ensure!(meta.is_file() && !meta.is_symlink(), "Expected a regular file");
+            }
         }
         let create = name == "portal_file_write" || (name == "portal_file_manage" && args["action"] == "mkdir");
         let target = super::file::approval_target(config, path, create)?;
@@ -45,40 +66,49 @@ pub fn plan(config: &PortalConfig, name: &str, args: &Value) -> Result<Plan> {
             plan.destination = Some(super::file::destination(config, &target, args, name == "portal_file_copy")?);
         }
         let outside = !target.starts_with(super::file::canonical_workspace_root(config)?);
-        if mode == PermissionMode::ReadOnly && outside {
+        if name == "portal_file_write" {
+            let exists = target.try_exists()?;
+            anyhow::ensure!(desktop || !exists || !plan.create_only, "File already exists. Choose a new destination.");
+            anyhow::ensure!(exists || args.get("expected_sha256").is_none(), "The expected file no longer exists");
+            plan.create_only |= !exists;
+        }
+        if mode == PermissionMode::ReadOnly && !target.starts_with(super::file::canonical_workspace_root(config)?) {
             plan.decision = Decision::Deny;
             return Ok(plan);
         }
-        let needs_approval = outside || write || name == "portal_file_copy" || super::file::sensitive_read(config, &target)?;
-        plan.decision = if needs_approval {
-            if mode == PermissionMode::ReadOnly { Decision::Deny } else { Decision::Ask }
-        } else { Decision::Allow };
+        let impact = if name == "portal_file_manage" { Impact::ProtectedReplace }
+            else if plan.create_only || name == "portal_file_copy" { Impact::Create }
+            else if name == "portal_file_write" && args.get("append").and_then(super::value_as_bool) == Some(true) { Impact::Append }
+            else if !write { Impact::Read }
+            else if target.is_file() && !super::file::sensitive_read(config, &target)?
+                && super::file::validate_write_components(target.strip_prefix(target.ancestors().last().unwrap())?).is_ok()
+            { Impact::Modify } else { Impact::ProtectedReplace };
+        plan.impact = impact;
+        // Only this adapter knows the old modes. They cannot bypass a Desktop
+        // confirmation, nor are they saved as scoped grants.
+        let rule = if full { Rule::Edit }
+            else if impact != Impact::Read { Rule::Ask }
+            else if !outside && !super::file::sensitive_read(config, &target)? { Rule::Read }
+            else if mode == PermissionMode::ReadOnly { Rule::Deny } else { Rule::Ask };
+        plan.decision = match permissions::decide(impact, plan.create_only, &[rule]) {
+            // Combine missing edit permission and the exact effect in one dialog.
+            Decision::Ask if desktop && impact == Impact::ProtectedReplace => Decision::Confirm,
+            Decision::Confirm if !desktop => Decision::Allow,
+            decision => decision,
+        };
         plan.isolation = "file-scope";
-        plan.reason = if write { "Modify this file; every modification requires consent" }
+        plan.reason = if plan.create_only { "Create a new file without replacing existing content" }
+            else if write { "Modify this file within the approved write scope" }
             else if name == "portal_file_copy" { "Copy this input file into the workspace" }
             else if outside { "Read local data outside the workspace" }
             else { "Read sensitive local data" };
         plan.file = Some(target);
     } else if name == "portal_exec" && mode != PermissionMode::ReadOnly {
         let command = args.get("command").and_then(Value::as_str).context("Missing command")?;
-        let scope = match args.get("sandbox_permissions") {
-            None => "use_default",
-            Some(Value::String(value)) if matches!(value.as_str(), "use_default" | "require_escalated") => value,
-            _ => anyhow::bail!("sandbox_permissions must be use_default or require_escalated"),
-        };
-        if super::client::parse_command(command).is_some() {
-            anyhow::ensure!(scope == "use_default", "Client commands do not support shell escalation");
-            plan.decision = Decision::Ask;
-        } else if scope == "require_escalated" {
-            anyhow::ensure!(args.get("justification").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty() && s.len() <= 2000),
-                "Host execution requires a justification");
-            anyhow::ensure!(!args.get("background").and_then(super::value_as_bool).unwrap_or(false),
-                "An approved host command must run in the foreground; background sessions would outlive this approval");
-            plan.decision = Decision::Ask;
-            plan.host_command = true;
-            plan.reason = "Run this command outside the sandbox with host file and network access";
-        } else {
-            plan.decision = Decision::Ask;
+        anyhow::ensure!(args.get("sandbox_permissions").is_none_or(|scope| scope == "use_default"),
+            "Only the default execution scope is supported");
+        plan.decision = Decision::Ask;
+        if super::client::parse_command(command).is_none() {
             plan.isolation = if cfg!(windows) { "windows-lpac-offline" } else if cfg!(target_os = "macos") { "macos-seatbelt-offline" } else { "unavailable" };
             plan.reason = "Run inside the workspace sandbox";
         }
@@ -92,12 +122,41 @@ pub fn plan(config: &PortalConfig, name: &str, args: &Value) -> Result<Plan> {
     Ok(plan)
 }
 
+// Only typed, bounded reads. Shell syntax, tool annotations, help and extra
+// inputs cannot establish a reusable scope.
+pub(super) fn task_read_limit(name: &str, args: &mut Value) -> Result<Option<u64>> {
+    let Some(fields) = args.as_object() else { return Ok(None) };
+    match name {
+        "portal_web_fetch" => {
+            let url = args["url"].as_str().context("Missing URL")?;
+            anyhow::ensure!(super::web::is_safe_url(url), "URL is not allowed");
+            if !fields.keys().all(|k| matches!(k.as_str(), "url" | "max_chars"))
+                || fields.get("max_chars").is_some_and(|v| super::value_as_u64(v).is_none()) {
+                return Ok(None);
+            }
+            let limit = super::web::byte_limit(args);
+            args["max_chars"] = limit.into();
+            Ok(Some(limit))
+        }
+        "portal_work" | "portal_client"
+            if (name == "portal_work" && fields.len() == 2
+                || name == "portal_client" && fields.len() == 3 && args["capability"] == "work")
+                && matches!(args["operation"].as_str(), Some("task.get" | "goal.get"))
+                && args["id"].as_str().is_some_and(|id| !id.is_empty() && !id.starts_with('-')
+                    && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))) =>
+        {
+            Ok(Some(1)) // A single record, never a collection.
+        }
+        _ => Ok(None),
+    }
+}
+
 pub fn decide(mode: PermissionMode, name: &str) -> Decision {
     if mode == PermissionMode::FullAccess { return Decision::Allow; }
     // Only reserved built-ins qualify. External tools and their annotations are untrusted.
-    if matches!(name, "portal_status" | "portal_file_read" | "portal_file_list" |
+    if super::subagent::is_task_flow(name) || matches!(name, "portal_status" | "portal_file_read" | "portal_file_list" |
         "portal_search" | "portal_kits_status" | "portal_kits_setup" | "portal_permissions" |
-        "portal_subagent_status" | "portal_subagent_wait" | "portal_subagent_log" | "portal_subagent_spawn" | "portal_subagent_control") {
+        "portal_subagent_log" | "portal_subagent_control") {
         return Decision::Allow;
     }
     if mode == PermissionMode::ReadOnly { return Decision::Deny; }
@@ -120,10 +179,10 @@ mod tests {
         let mut config = PortalConfig::default();
         config.security.permission_mode = PermissionMode::Supervised;
         for command in ["@echo marker", "@(1,2) | Write-Output", "@{key=1}"] {
-            assert_eq!(plan(&config, "portal_exec", &json!({"command":command})).unwrap().decision, Decision::Ask);
+            assert_eq!(plan(&config, "portal_exec", &json!({"command":command}), true).unwrap().decision, Decision::Ask);
         }
         for command in ["@context", "@scenes", "@plugins list", "@security-approve"] {
-            assert_eq!(plan(&config, "portal_exec", &json!({"command":command})).unwrap().decision, Decision::Ask);
+            assert_eq!(plan(&config, "portal_exec", &json!({"command":command}), true).unwrap().decision, Decision::Ask);
         }
     }
 
@@ -153,7 +212,7 @@ mod tests {
     async fn missing_or_rejected_approval_never_executes_even_with_forged_fields() {
         let mut config = PortalConfig::default();
         config.security.permission_mode = PermissionMode::Supervised;
-        let args = json!({"command":"echo should-not-run", "sandbox_permissions":"require_escalated", "justification":"test host access", "approved":true, "approval":"allow-once"});
+        let args = json!({"command":"echo should-not-run", "approved":true, "approval":"allow-once"});
         assert!(ToolHost::new(&config).call("portal_exec", args.clone()).await.unwrap_err().to_string().contains("approval"));
         let approver = Arc::new(Approver { requests: Mutex::new(vec![]), allow:false });
         let host = ToolHost::new(&config).with_client_handler(approver.clone());
@@ -178,22 +237,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sandbox_host_and_client_commands_all_ask() {
+    async fn sandbox_and_client_commands_ask_and_host_escalation_is_rejected() {
         let mut config = PortalConfig::default();
         config.security.permission_mode = PermissionMode::Supervised;
         let approver = Arc::new(Approver { requests: Mutex::new(vec![]), allow: false });
         let host = ToolHost::new(&config).with_client_handler(approver.clone());
-        let normal = plan(&config, "portal_exec", &json!({"command":"echo hello"})).unwrap();
+        let normal = plan(&config, "portal_exec", &json!({"command":"echo hello"}), true).unwrap();
         assert_eq!(normal.decision, Decision::Ask);
-        assert!(!normal.host_command);
         assert!(host.call_with_scene("portal_exec", json!({"command":"echo hello"}), Some("test-scene")).await.is_err());
         assert!(host.call_with_scene("portal_exec", json!({"command":"echo hello", "sandbox_permissions":"require_escalated", "justification":"host access"}), Some("test-scene")).await.is_err());
         assert!(host.call_with_scene("portal_exec", json!({"command":"  @plugins list"}), Some("test-scene")).await.is_err());
         let requests = approver.requests.lock().unwrap();
-        let shell: serde_json::Value = serde_json::from_str(&requests[1]).unwrap();
-        let client: serde_json::Value = serde_json::from_str(&requests[2]).unwrap();
-        assert_eq!(requests.len(), 3);
-        assert_eq!(shell["isolation"], "host-tool");
+        assert_eq!(requests.len(), 2);
+        let shell: serde_json::Value = serde_json::from_str(&requests[0]).unwrap();
+        let client: serde_json::Value = serde_json::from_str(&requests[1]).unwrap();
+        assert_eq!(shell["isolation"], normal.isolation);
         assert_eq!(client["command"], "list");
     }
 

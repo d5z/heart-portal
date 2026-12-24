@@ -212,6 +212,12 @@ pub(crate) fn configure_shell_command(
     // These describe the supervised Portal, not arbitrary commands it launches.
     cmd.env_remove("HEART_PORTAL_SUPERVISED")
         .env_remove("PORTAL_CONNECT_LINK");
+    // Do not export Desktop's control channel or supervisor handshakes to builds.
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().to_ascii_uppercase().starts_with("HEART_PORTAL_") {
+            cmd.env_remove(name);
+        }
+    }
 
     if std::env::var_os("HOME").is_none() {
         let home = std::env::var("HOME").ok().unwrap_or_else(|| {

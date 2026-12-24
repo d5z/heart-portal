@@ -329,15 +329,64 @@ impl KitManager {
         None
     }
 
+    pub(crate) async fn permitted_tool(
+        &self,
+        name: &str,
+        operation: &str,
+    ) -> Option<(String, ToolInfo)> {
+        let kits = self.kits.lock().await;
+        let state = kits.get(name)?;
+        let tool = state
+            .kit
+            .manifest
+            .tools
+            .iter()
+            .find(|tool| tool.name == operation)?;
+        Some((
+            state.kit.permit.clone()?,
+            ToolInfo {
+                name: tool.name.clone(),
+                description: tool.description.clone(),
+                input_schema: tool.params.clone(),
+            },
+        ))
+    }
+
+    pub(crate) async fn disable(&self, name: &str) {
+        if let Some(mut state) = self.kits.lock().await.remove(name) {
+            state.cancelled.send_replace(true);
+            if let Some(connection) = state.connection.take() {
+                connection.abort();
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub async fn call_tool(
         &self,
         kit_name: &str,
         tool_name: &str,
+        arguments: Value,
+    ) -> Result<Value> {
+        self.call_permitted(kit_name, tool_name, arguments, None, || true)
+            .await
+    }
+
+    pub(crate) async fn call_permitted(
+        &self,
+        kit_name: &str,
+        tool_name: &str,
         mut arguments: Value,
+        permit: Option<&str>,
+        can_submit: impl FnOnce() -> bool + Send,
     ) -> Result<Value> {
         let (params, generation) = {
             let kits = self.kits.lock().await;
             let state = kits.get(kit_name).context("Unknown kit")?;
+            anyhow::ensure!(
+                state.kit.permit.as_deref() == permit,
+                "Kit permission changed"
+            );
             let params = state
                 .kit
                 .manifest
@@ -356,10 +405,13 @@ impl KitManager {
         // Heart's act DSL passes all parameter values as JSON strings; coerce
         // them to the types declared in the kit tool's JSON Schema before the
         // MCP call so kit-side validation does not reject e.g. limit="3".
-        coerce_kit_arguments(&mut arguments, &params);
+        // Managed calls already did this before displaying the arguments.
+        if permit.is_none() {
+            coerce_kit_arguments(&mut arguments, &params);
+        }
 
         // Phase 2: perform the MCP call WITHOUT holding the manager lock.
-        let result = connection.call_tool(tool_name, arguments).await;
+        let result = connection.call_tool(tool_name, arguments, can_submit).await;
         if result
             .as_ref()
             .is_err_and(|error| error.is::<crate::mcp::RequestRejected>())
@@ -691,6 +743,7 @@ impl KitManager {
 
             if let Some(state) = kits.get_mut(&name) {
                 if (force && target.is_none_or(|target| target == name))
+                    || state.kit.permit != kit.permit
                     || state.kit.manifest != kit.manifest
                     || state.kit.command != kit.command
                     || state.kit.kit_dir != kit.kit_dir
@@ -705,8 +758,10 @@ impl KitManager {
                     state.cancelled.send_replace(true);
                     state.cancelled = tokio::sync::watch::channel(false).0;
                     state.start_lock = Arc::new(Mutex::new(()));
+                    let managed = state.kit.permit.is_some();
                     state.kit = kit;
                     if let Some(connection) = state.connection.take() {
+                        if managed { connection.abort(); }
                         retired_connections.push(connection);
                     }
                     state.failure_count = 0;
@@ -756,7 +811,7 @@ impl KitManager {
             .filter(|name| {
                 target.is_none_or(|target| target == name.as_str())
                     && !seen.contains(*name)
-                    && !fresh.invalid_dirs.contains(&kits[*name].kit.kit_dir)
+                    && (kits[*name].kit.permit.is_some() || !fresh.invalid_dirs.contains(&kits[*name].kit.kit_dir))
             })
             .cloned()
             .collect();
@@ -764,6 +819,7 @@ impl KitManager {
             if let Some(mut state) = kits.remove(&name) {
                 state.cancelled.send_replace(true);
                 if let Some(connection) = state.connection.take() {
+                    if state.kit.permit.is_some() { connection.abort(); }
                     retired_connections.push(connection);
                 }
                 info!("Kit '{}' removed", name);
@@ -940,7 +996,7 @@ fn status_text(state: &KitState) -> &'static str {
 /// Best-effort coercion of string-typed act-DSL arguments to the types
 /// declared in a kit tool's JSON Schema `properties`. Parse failures leave
 /// the original value so the kit can report the real validation error.
-fn coerce_kit_arguments(arguments: &mut Value, schema: &Value) {
+pub(crate) fn coerce_kit_arguments(arguments: &mut Value, schema: &Value) {
     let Some(args_obj) = arguments.as_object_mut() else {
         return;
     };
@@ -1280,6 +1336,7 @@ mod tests {
     fn loaded_kit_argv(name: &str, argv: Vec<&str>, eager: Option<bool>) -> LoadedKit {
         let command: Vec<String> = argv.into_iter().map(str::to_string).collect();
         LoadedKit {
+            permit: None,
             manifest: KitManifest {
                 name: name.to_string(),
                 version: "0.1.0".to_string(),

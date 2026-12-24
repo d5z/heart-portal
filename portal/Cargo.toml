@@ -38,6 +38,7 @@ hostname = "0.4"
 socket2 = "0.5"
 url = "2"
 clap = { version = "4", features = ["derive"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

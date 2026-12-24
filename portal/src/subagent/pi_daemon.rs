@@ -740,7 +740,7 @@ impl PiDaemon {
                 "portalApiKey": if builtin.profile.is_some() { None } else {
                     task.api_key.as_deref().or(self.config.api_key.as_deref()).or(Some("portal-keyless"))
                 },
-                "retry": builtin.retry,
+                "retry": builtin.retry, "recovery": builtin.recovery,
                 "prompt": task.prompt, "systemPrompt": task.append_system_prompt,
                 "provider": task.provider, "modelId": task.model, "thinkingLevel": task.thinking,
                 "extension": bridge.extension, "sessionFile": builtin.session_file, "imagePaths": images,
@@ -1406,6 +1406,7 @@ pub(super) struct BuiltinRun {
     pub input: mpsc::Receiver<TaskInput>,
     pub session_file: Option<PathBuf>,
     pub retry: Option<String>,
+    pub recovery: Option<serde_json::Value>,
     pub model_idle_timeout: Duration,
 }
 
