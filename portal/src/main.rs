@@ -639,6 +639,9 @@ async fn run() -> Result<()> {
                         std::env::var("HEART_PORTAL_PERMISSION_SUBJECT").ok()
                             .map(|subject| {
                                 let mut store = permissions::Store::open(std::path::Path::new(&file), subject)?;
+                                if let Ok(pin) = std::env::var("HEART_PORTAL_SHARED_WORKSPACE") {
+                                    if !pin.is_empty() { store.share_workspace(&config.security.workspace_root, &pin)?; }
+                                }
                                 store.device_place = effective_name.clone();
                                 store.bind_workspace(&config.security.workspace_root)
                             }).transpose()?

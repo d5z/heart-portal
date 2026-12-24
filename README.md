@@ -358,6 +358,21 @@ request and the actual scope together. One decision covers both checks.
 A saved directory grant still needs confirmation of an unlinked new task.
 Missing, incomplete or ambiguous sources stop dispatch.
 
+Desktop Work can attach a separate, short-lived submission to review and
+answered-question callbacks. The local Work API passes the opaque value in
+`X-Work-Submission`. Only the `X-Portal-Submission` header goes to Heart.
+The callback JSON and retry identity are unchanged. The authenticated Relay
+must echo the association, step and original scene. These handles are valid
+for up to 15 minutes, never participate in manual chat matching, and cannot
+delegate access. Only `portal_work` may use them. Desktop rechecks the
+account, task, rule and delivery or answered question on the local ledger.
+Other effects continue to require their own permissions.
+
+When the user explicitly shares an existing dedicated workspace on direct
+credential rotation, Desktop pins the selected directory in its encrypted
+connection. The engine checks its directory identity and original registration
+on launch. Sharing does not transfer the original owner's grants or full access.
+
 For managed Pi file operations, a disconnected approval leaves the original
 task in `waiting_approval` and releases its slot. Review by original ID and
 revision covers read, list, search, exclusive create, copy, append and edit.

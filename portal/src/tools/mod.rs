@@ -237,8 +237,11 @@ impl ToolHost {
         self.callback.configure(url, token, portal_name, desktop);
     }
 
-    pub(crate) async fn deliver_work_result(&self, id: String, mut result: Value, summary: String) -> Result<crate::heart_callback::Receipt> {
-        let config = self.callback.config().context("Heart callback is not configured")?;
+    pub(crate) async fn deliver_work_result(&self, submission: Option<&str>, id: String, mut result: Value, summary: String) -> Result<crate::heart_callback::Receipt> {
+        let mut config = self.callback.config().context("Heart callback is not configured")?;
+        if self.client_handler.permissions().is_some() {
+            config.work_submission = submission.and_then(|s| uuid::Uuid::parse_str(s).ok()).map(|id| id.to_string());
+        }
         result["portal_name"] = Value::String(config.portal_name.clone());
         let payload = serde_json::json!({
             "source": "portal",
@@ -891,6 +894,7 @@ impl ToolHost {
             return self.call_with_scene(name, args, scene).await;
         }
         let binding = store.chats.bind(scene, meta, rpc)?;
+        anyhow::ensure!(!binding.callback || name == "portal_work", "Work callback requires portal_work");
         // call_with_submission fills an omitted scene. Preserve an explicit
         // value so the spawn handler can reject conflicting routing.
         let mut host = self.clone();

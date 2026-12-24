@@ -50,6 +50,10 @@ impl Store {
                 _ => return Ok(Receipt::Unknown), // Different body or destination.
             }
         }
+        if let Some(id) = &cfg.work_submission {
+            let scene = payload["scene_id"].as_str().unwrap_or_default();
+            self.chats.begin_work_callback(id, scene)?;
+        }
         let receipt = crate::heart_callback::deliver_body(cfg, event, body).await;
         let outcome = match receipt {
             Receipt::Accepted => "accepted",
@@ -81,7 +85,9 @@ mod tests {
         let count = calls.clone();
         let app = Router::new().route(
             "/",
-            post(move || {
+            post(move |headers: axum::http::HeaderMap, axum::Json(payload): axum::Json<Value>| {
+                assert_eq!(headers["x-portal-submission"], "test-association");
+                assert_eq!(payload, json!({"result":"first","scene_id":"scene"}));
                 let n = count.fetch_add(1, Ordering::SeqCst);
                 async move {
                     match n {
@@ -101,12 +107,13 @@ mod tests {
             "fixture".into(),
             "test".into(),
         );
-        let cfg = callback.config().unwrap();
+        let mut cfg = callback.config().unwrap();
+        cfg.work_submission = Some("test-association".into());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         std::fs::create_dir(&root).unwrap();
         let open = || Store::open(&root.join("client"), "a".repeat(64)).unwrap();
-        let body = json!({"result":"first"});
+        let body = json!({"result":"first","scene_id":"scene"});
         for (id, expected) in [
             ("timeout", Receipt::Accepted),
             ("busy", Receipt::Accepted),
@@ -115,6 +122,7 @@ mod tests {
             let store = open();
             if id == "busy" {
                 assert_eq!(store.callback(&cfg, id, &body).await.unwrap(), Receipt::Unknown);
+                store.chats.end("test-association");
             }
             assert_eq!(store.callback(&cfg, id, &body).await.unwrap(), expected);
             drop(store);

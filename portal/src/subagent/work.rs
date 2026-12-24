@@ -515,7 +515,7 @@ async fn publish_result(State(state): State<WorkState>, headers: HeaderMap, Json
         "brief": body.title, "status": body.status, "result": body.summary, "event_id": body.event_id, "truncated": true,
     });
     if let Some(workflow) = body.workflow { result["workflow"] = json!(workflow); }
-    callback_response(state.host.deliver_work_result(body.event_id, result, summary).await.map_err(failure)?)
+    callback_response(state.host.deliver_work_result(headers.get("x-work-submission").and_then(|id| id.to_str().ok()), body.event_id, result, summary).await.map_err(failure)?)
 }
 
 async fn publish_question_answer(State(state): State<WorkState>, headers: HeaderMap, Json(body): Json<AnsweredQuestion>) -> WorkResult {
@@ -535,7 +535,7 @@ async fn publish_question_answer(State(state): State<WorkState>, headers: Header
         "kind": "work_question_answered", "scene_id": body.scene_id, "task_id": body.task_id,
         "item_id": body.item_id, "question_id": body.question_id, "event_id": event_id,
     });
-    callback_response(state.host.deliver_work_result(event_id, result, summary).await.map_err(failure)?)
+    callback_response(state.host.deliver_work_result(headers.get("x-work-submission").and_then(|id| id.to_str().ok()), event_id, result, summary).await.map_err(failure)?)
 }
 
 #[derive(serde::Deserialize)]
