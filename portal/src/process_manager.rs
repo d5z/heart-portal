@@ -1,5 +1,7 @@
 //! Background process manager for portal_exec (background) + portal_process tools.
 
+mod wait;
+
 use crate::config::PortalConfig;
 use crate::exec_policy::{validate_exec_allowlist, ExecShell};
 use crate::heart_callback::{
@@ -69,6 +71,7 @@ pub struct OutputBuffer {
     total_written: u64,
     /// Last time stdout/stderr delivered bytes (spawn time until first byte).
     last_output_at: time::Instant,
+    last_input: Option<(u64, time::Instant)>,
 }
 
 impl OutputBuffer {
@@ -78,6 +81,7 @@ impl OutputBuffer {
             max_bytes,
             total_written: 0,
             last_output_at: time::Instant::now(),
+            last_input: None,
         }
     }
 
@@ -381,8 +385,9 @@ impl ProcessManager {
         let killed = Arc::new(AtomicBool::new(false));
 
         // Register before the exit watcher runs, even for very short commands.
+        let scene_id = scene_id.map(str::to_owned);
         let proc = ManagedProcess {
-            scene_id: scene_id.map(str::to_owned),
+            scene_id: scene_id.clone(),
             session_id: session_id.clone(),
             pid,
             command: command.to_string(),
@@ -412,12 +417,21 @@ impl ProcessManager {
         let killed_wait = Arc::clone(&killed);
         let callback_output_encoding = output_encoding;
         tokio::spawn(async move {
-            #[cfg(unix)]
-            {
-                let _ = process_owner.wait_unreaped().await;
-                process_owner.terminate();
-            }
-            let wait_status = child.wait().await.ok();
+            // The same owner stops the observer as soon as the shell exits,
+            // even while descendants still hold the output pipes.
+            let wait_status = tokio::select! {
+                biased;
+                status = async {
+                    #[cfg(unix)]
+                    {
+                        let _ = process_owner.wait_unreaped().await;
+                        process_owner.terminate();
+                    }
+                    child.wait().await.ok()
+                } => status,
+                _ = wait::monitor(&output_wait, &killed_wait, &callback, &sid_wait, scene_id.as_deref()),
+                    if callback.portal_name().is_some() => unreachable!(),
+            };
             #[cfg(windows)]
             process_owner.terminate();
             let killed = killed_wait.load(Ordering::SeqCst);
@@ -464,6 +478,7 @@ impl ProcessManager {
             };
 
             let task = CallbackTask {
+                scene_id,
                 session_id: sid_wait.clone(),
                 command: cmd_wait,
                 workdir: workdir_wait,
@@ -618,7 +633,7 @@ impl ProcessManager {
         if data.len() > MAX_STDIN_WRITE_BYTES {
             anyhow::bail!("stdin write exceeds max {} bytes", MAX_STDIN_WRITE_BYTES);
         }
-        let stdin = {
+        let (stdin, output) = {
             let guard = self.sessions.lock().await;
             let s = guard
                 .get(session_id)
@@ -626,14 +641,18 @@ impl ProcessManager {
             if s.exited_at.is_some() || matches!(*s.status.lock().await, ProcessStatus::Exited(_)) {
                 anyhow::bail!("Session has exited");
             }
-            Arc::clone(&s.stdin)
+            (Arc::clone(&s.stdin), Arc::clone(&s.output))
         };
         let mut stdin = stdin.lock().await;
         let stdin = stdin
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("stdin not available for this session"))?;
+        let offset = output.lock().await.total_written;
         stdin.write_all(data).await?;
         stdin.flush().await?;
+        if !data.is_empty() {
+            output.lock().await.last_input = Some((offset, time::Instant::now()));
+        }
         Ok(())
     }
 
@@ -883,6 +902,7 @@ mod tests {
             assert!(text.ends_with(std::str::from_utf8(tail(text.as_bytes(), max)).unwrap()));
         }
         let task = CallbackTask {
+            scene_id: None,
             session_id: "sess_abc".to_string(),
             command: "make test".to_string(),
             workdir: "/home/alice/project".to_string(),
@@ -1046,7 +1066,10 @@ mod tests {
         let mut config = PortalConfig::default();
         config.security.workspace_root = std::env::current_dir().unwrap();
         let info = pm
-            .spawn(&config, "echo portal_callback_test", ".", &[])
+            .spawn_with_shell(
+                &config, "echo portal_callback_test", ".", &[], ExecShell::Default,
+                OutputEncoding::Auto.for_shell(ExecShell::Default), Some("room-a"),
+            )
             .await
             .unwrap();
 
@@ -1056,6 +1079,9 @@ mod tests {
         assert_eq!(query.as_deref(), Some("token=tok_secret"));
         assert_eq!(body["source"], "portal");
         assert_eq!(body["task_id"], info.session_id);
+        assert_eq!(body["scene_id"], "room-a");
+        assert_eq!(body["result"]["scene_id"], "room-a");
+        assert!(body["summary"].as_str().unwrap().contains(&info.session_id));
         assert_eq!(body["result"]["exit_code"], 0);
         assert_eq!(body["result"]["portal_name"], "alice-laptop");
         assert_eq!(body["result"]["workdir"], ".");
@@ -1064,6 +1090,46 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("portal_callback_test"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prompt_check_is_scoped_and_does_not_consume_the_exit_receipt() {
+        let server = start_test_server(axum::http::StatusCode::OK).await;
+        let cb = HeartCallback::new();
+        cb.set(server.url.clone(), "fixture".into(), "test-machine".into());
+        let pm = ProcessManager::new(cb);
+        let mut config = PortalConfig::default();
+        config.security.workspace_root = std::env::current_dir().unwrap();
+        let info = pm
+            .spawn_with_shell(
+                &config,
+                "printf 'Continue? [y/N] '; read answer; echo finished",
+                ".",
+                &[],
+                ExecShell::Default,
+                OutputEncoding::Utf8,
+                Some("room-a"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wait_for_hits(&server, 1, Duration::from_secs(15)).await, 1);
+        let check = server.hits.lock().unwrap()[0].0.clone();
+        assert_ne!(check["task_id"], info.session_id);
+        assert_eq!(check["scene_id"], "room-a");
+        assert_eq!(check["result"]["session_id"], info.session_id);
+        assert_eq!(check["result"]["status"], "running");
+        assert_eq!(check["result"]["reason"], "approval");
+        assert_eq!(check["result"]["check_only"], true);
+        assert!(check["result"].get("exit_code").is_none());
+        assert!(!check.to_string().contains("Continue?"));
+        assert!(!pm.belongs_to_scene(&info.session_id, Some("room-b")).await);
+        pm.write_stdin(&info.session_id, b"n\n").await.unwrap();
+        assert_eq!(wait_for_hits(&server, 2, Duration::from_secs(5)).await, 2);
+        let exit = server.hits.lock().unwrap()[1].0.clone();
+        assert_eq!(exit["task_id"], info.session_id);
+        assert_eq!(exit["result"]["exit_code"], 0);
+        assert!(exit["result"]["output"].as_str().unwrap().contains("finished"));
     }
 
     #[tokio::test]

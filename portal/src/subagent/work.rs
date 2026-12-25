@@ -1,4 +1,5 @@
 //! Desktop Work uses the same ToolHost, session ledger, policy and callbacks as Being tools.
+mod checks;
 use super::{ledger::{LedgerTaskStatus, TaskRecord}, SubagentManager};
 use super::profiles::RequestedModel;
 use crate::tools::ToolHost;
@@ -292,6 +293,27 @@ struct NativeResult {
     status: String,
     summary: String,
     workflow: Option<WorkflowResult>,
+    receipt: Option<WorkReceipt>,
+}
+
+// A notification can represent a handoff. Its event id is not a readable turn id.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct WorkReceipt {
+    item_id: String,
+    result_id: String,
+    outcome: WorkOutcome,
+}
+
+#[derive(Deserialize, Serialize, Copy, Clone)]
+#[serde(rename_all = "snake_case")]
+enum WorkOutcome {
+    ProgressOnly,
+    NeedsInput,
+    NoOutput,
+    Delivery,
+    Review,
+    Finished,
 }
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -453,7 +475,9 @@ async fn retry(State(state): State<WorkState>, Path(id): Path<String>, headers: 
 async fn publish_result(State(state): State<WorkState>, headers: HeaderMap, Json(body): Json<NativeResult>) -> WorkResult {
     authorize(&state, &headers)?;
     let valid_task = match body.executor.as_str() {
-        "codex" | "deepseek" | "agv" => body.task_id.starts_with(&format!("agent_{}_", body.executor)),
+        "codex" | "deepseek" | "agv" | "claude" | "gemini" => {
+            body.task_id.starts_with(&format!("agent_{}_", body.executor))
+        }
         "internal" if body.workflow.is_some() => body.task_id.starts_with("sub_"),
         _ => false,
     };
@@ -463,23 +487,55 @@ async fn publish_result(State(state): State<WorkState>, headers: HeaderMap, Json
             && workflow.review_task_id.as_ref().is_none_or(|id| id.len() <= 170 && (id.starts_with("sub_") || id.starts_with("agent_"))));
     let valid_status = matches!(body.status.as_str(), "done" | "failed" | "interrupted" | "timeout" | "budget_exhausted")
         || (body.workflow.is_some() && body.status == "cancelled");
-    if !valid_task || !valid_workflow || !valid_status ||
+    let valid_receipt = body.receipt.as_ref().is_none_or(|receipt| {
+        let id = &receipt.result_id;
+        let belongs_to = |task: &str| id == task || id.starts_with(&format!("{task}:"));
+        let reviewer = body.workflow.as_ref().and_then(|flow| flow.review_task_id.as_deref());
+        receipt.item_id.strip_prefix("work_").is_some_and(|id| Uuid::parse_str(id).is_ok())
+            && body.workflow.as_ref().is_none_or(|flow| flow.work_id == receipt.item_id)
+            && id.len() <= 320
+            && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':'))
+            && (belongs_to(&body.task_id) || reviewer.is_some_and(belongs_to))
+            && (body.workflow.is_some() || body.event_id == *id || body.event_id == format!("{id}:being-review"))
+    });
+    if !valid_task || !valid_workflow || !valid_status || !valid_receipt ||
         !body.event_id.starts_with(&format!("{}:", body.task_id)) || body.event_id.len() > 320 ||
         body.scene_id.is_empty() || body.scene_id.len() > 256 || body.summary.len() > 8_000
     {
         return Err((StatusCode::BAD_REQUEST, Json(json!({"error":"Invalid Work result"}))));
     }
-    let lookup = match &body.workflow {
-        Some(workflow) => json!({"operation":"delivery.for-task","id":workflow.work_id}),
-        None => json!({"operation":"run.history","id":body.task_id}),
+    let lookup = if let Some(receipt) = &body.receipt {
+        json!({"operation":"delivery.get","id":receipt.result_id})
+    } else if let Some(workflow) = &body.workflow {
+        json!({"operation":"delivery.for-task","id":workflow.work_id})
+    } else {
+        // Direct external sessions have one event per turn, even after a later send.
+        let turn_id = body.event_id.strip_suffix(":being-review").unwrap_or(&body.event_id);
+        json!({"operation":"run.history","input":{"task_id":body.task_id,"turn_id":turn_id}})
     };
-    let summary = format!("Work {}: {}{}", body.executor, body.status,
-        crate::heart_callback::sbs_handoff(Some(&body.scene_id), &format!("portal_work {lookup}")));
+    let summary = if let Some(receipt) = &body.receipt {
+        let next = match receipt.outcome {
+            WorkOutcome::ProgressOnly => "Progress only. Check whether this turn still needs continuation. If authorized, continue the original session once with run.send.",
+            WorkOutcome::NeedsInput => "Input required. Resolve the open question before continuing.",
+            WorkOutcome::NoOutput => "No usable output. Check the tool results and report the unresolved issue.",
+            WorkOutcome::Delivery => "Delivery available. Verify the evidence before reporting it.",
+            WorkOutcome::Review => "Review requested. Follow the review instructions for this version.",
+            WorkOutcome::Finished => "Check the execution outcome before reporting it.",
+        };
+        let current = json!({"operation":"task.get","id":receipt.item_id});
+        let handoff = crate::heart_callback::sbs_handoff(Some(&body.scene_id),
+            &format!("portal_work {lookup} and check portal_work {current} before acting"));
+        format!("Work {}: {}. {next} Do not repeat work already handled.{handoff}", body.executor, body.status)
+    } else {
+        format!("Work {}: {}{}", body.executor, body.status,
+            crate::heart_callback::sbs_handoff(Some(&body.scene_id), &format!("portal_work {lookup}")))
+    };
     let mut result = json!({
         "kind": "subagent", "task_id": body.task_id, "scene_id": body.scene_id, "executor": body.executor,
         "brief": body.title, "status": body.status, "result": body.summary, "event_id": body.event_id, "truncated": true,
     });
     if let Some(workflow) = body.workflow { result["workflow"] = json!(workflow); }
+    if let Some(receipt) = body.receipt { result["receipt"] = json!(receipt); }
     state.host.deliver_work_result(body.event_id, result, summary).await.map_err(failure)?;
     Ok(Json(json!({"delivered":true})))
 }
@@ -528,6 +584,7 @@ pub async fn start(host: ToolHost) -> Result<Option<tokio::task::JoinHandle<()>>
         .route("/api/subagent/tasks/{id}/steer", post(steer))
         .route("/api/subagent/tasks/{id}/retry", post(retry))
         .route("/api/subagent/results", post(publish_result))
+        .route("/api/work/checks", post(checks::publish))
         .route("/api/work/questions/answered", post(publish_question_answer))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_IMAGE_BYTES.div_ceil(3) * 4 + 64 * 1024))
         .with_state(state);
@@ -535,7 +592,7 @@ pub async fn start(host: ToolHost) -> Result<Option<tokio::task::JoinHandle<()>>
     let mut options = std::fs::OpenOptions::new();
     options.create(true).truncate(true).write(true);
     #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
-    options.open(&file)?.write_all(serde_json::to_string(&json!({"pid":std::process::id(), "nonce":nonce, "port":port, "token":token, "launchAdmission":admission, "images":true, "files":true, "steerAttachments":builtin, "modelSelection":builtin, "executorPermissions":true, "workflowCallbacks":true, "questionCallbacks":true}))?.as_bytes())?;
+    options.open(&file)?.write_all(serde_json::to_string(&json!({"pid":std::process::id(), "nonce":nonce, "port":port, "token":token, "launchAdmission":admission, "images":true, "files":true, "steerAttachments":builtin, "modelSelection":builtin, "executorPermissions":true, "workflowCallbacks":true, "questionCallbacks":true, "workReceipts":true, "workChecks":true}))?.as_bytes())?;
     Ok(Some(tokio::spawn(async move { let _ = axum::serve(listener, router).await; })))
 }
 
@@ -707,14 +764,14 @@ mod tests {
         let body = |executor: &str| NativeResult {
             task_id: format!("agent_{executor}_session"), event_id: format!("agent_{executor}_session:turn"),
             scene_id: "desktop-main".into(), executor: executor.into(), title: "Work title".into(),
-            status: "done".into(), summary: "Work result".into(), workflow: None,
+            status: "done".into(), summary: "Work result".into(), workflow: None, receipt: None,
         };
         let denied = publish_result(State(state.clone()), HeaderMap::new(), Json(body("agv"))).await.unwrap_err();
         assert_eq!(denied.0, StatusCode::UNAUTHORIZED);
         assert!(receiver.try_recv().is_err());
         let mut headers = HeaderMap::new();
         headers.insert("authorization", "Bearer private-work-capability".parse().unwrap());
-        for executor in ["codex", "deepseek", "agv"] {
+        for executor in ["codex", "deepseek", "agv", "claude", "gemini"] {
             let Json(receipt) = publish_result(State(state.clone()), headers.clone(), Json(body(executor))).await.unwrap();
             assert_eq!(receipt["delivered"], true);
             let payload = receiver.try_recv().unwrap();
@@ -723,7 +780,7 @@ mod tests {
             assert_eq!(payload["result"]["executor"], executor);
             assert_eq!(payload["result"]["scene_id"], "desktop-main");
             assert_eq!(payload["scene_id"], "desktop-main");
-            assert!(payload["summary"].as_str().unwrap().contains(&format!("portal_work {}", json!({"operation":"run.history","id":format!("agent_{executor}_session")}))));
+            assert!(payload["summary"].as_str().unwrap().contains(&format!("portal_work {}", json!({"operation":"run.history","input":{"task_id":format!("agent_{executor}_session"),"turn_id":format!("agent_{executor}_session:turn")}}))));
             assert_eq!(payload["result"]["result"], "Work result");
             assert_eq!(payload["result"]["portal_name"], "Test Portal");
         }
@@ -732,6 +789,22 @@ mod tests {
         assert_eq!(invalid.0, StatusCode::BAD_REQUEST);
         assert!(receiver.try_recv().is_err());
         let work_id = format!("work_{}", uuid::Uuid::new_v4());
+        let progress = |id: &str| NativeResult {
+            receipt: Some(WorkReceipt {
+                item_id: work_id.clone(), result_id: id.into(), outcome: WorkOutcome::ProgressOnly,
+            }),
+            ..body("codex")
+        };
+        let mismatch = publish_result(State(state.clone()), headers.clone(), Json(progress("agent_codex_session:other"))).await.unwrap_err();
+        assert_eq!(mismatch.0, StatusCode::BAD_REQUEST);
+        assert!(receiver.try_recv().is_err());
+        let turn = "agent_codex_session:turn";
+        let _ = publish_result(State(state.clone()), headers.clone(), Json(progress(turn))).await.unwrap();
+        let payload = receiver.try_recv().unwrap();
+        assert_eq!(payload["result"]["receipt"]["outcome"], "progress_only");
+        let summary = payload["summary"].as_str().unwrap();
+        assert!(summary.contains("Progress only") && summary.contains(&work_id));
+        assert!(summary.contains(&format!("portal_work {}", json!({"operation":"delivery.get","id":turn}))));
         let workflow = NativeResult {
             workflow: Some(WorkflowResult { work_id: work_id.clone(), review_task_id: Some("agent_codex_review".into()) }), ..internal()
         };
@@ -743,6 +816,17 @@ mod tests {
         assert!(payload["summary"].as_str().unwrap().contains(&format!("portal_work {}", json!({"operation":"delivery.for-task","id":work_id}))));
         assert_eq!(payload["result"]["workflow"]["work_id"], work_id);
         assert_eq!(payload["result"]["workflow"]["review_task_id"], "agent_codex_review");
+        let review = NativeResult {
+            workflow: Some(WorkflowResult { work_id: work_id.clone(), review_task_id: Some("agent_codex_review".into()) }),
+            receipt: Some(WorkReceipt {
+                item_id: work_id.clone(), result_id: "agent_codex_review:turn".into(), outcome: WorkOutcome::NeedsInput,
+            }),
+            ..internal()
+        };
+        let _ = publish_result(State(state.clone()), headers.clone(), Json(review)).await.unwrap();
+        let payload = receiver.try_recv().unwrap();
+        assert!(payload["summary"].as_str().unwrap().contains("agent_codex_review:turn"));
+        assert_eq!(payload["result"]["receipt"]["outcome"], "needs_input");
         let question_id = Uuid::new_v4().to_string();
         let answer = || AnsweredQuestion {
             item_id: work_id.clone(), question_id: question_id.clone(), scene_id: "desktop-main".into(), task_id: "sub_worker".into(),

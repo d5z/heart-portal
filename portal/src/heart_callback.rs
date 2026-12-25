@@ -241,6 +241,7 @@ pub async fn deliver_callback(cfg: CallbackConfig, task_id: String, payload: Val
 /// A finished background session, as reported to Heart.
 #[derive(Clone, Debug)]
 pub struct CallbackTask {
+    pub scene_id: Option<String>,
     pub session_id: String,
     pub command: String,
     pub workdir: String,
@@ -259,12 +260,12 @@ pub(crate) fn payload_with_tail(
     let slice = tail(data, max_output);
     let truncated = (slice.len() as u64) < total_output_bytes;
     let command = clamp_str(&task.command, CALLBACK_COMMAND_MAX_BYTES);
-    serde_json::json!({
+    let mut payload = serde_json::json!({
         "source": "portal",
         "task_id": task.session_id,
         "summary": format!(
-            "portal_exec completed: '{}' (exit {})",
-            command, task.exit_code
+            "portal_exec {} completed: '{}' (exit {}). Verify result.output and result.truncated before reporting completion.",
+            task.session_id, command, task.exit_code
         ),
         "result": {
             "session_id": task.session_id,
@@ -278,7 +279,12 @@ pub(crate) fn payload_with_tail(
             "truncated": truncated,
             "total_output_bytes": total_output_bytes,
         }
-    })
+    });
+    if let Some(scene) = &task.scene_id {
+        payload["scene_id"] = Value::String(scene.clone());
+        payload["result"]["scene_id"] = Value::String(scene.clone());
+    }
+    payload
 }
 
 /// Build the `POST /api/callback` body. Output is the *tail* of the ring buffer;
@@ -298,6 +304,7 @@ mod tests {
 
     fn sample_task() -> CallbackTask {
         CallbackTask {
+            scene_id: None,
             session_id: "sess_abc".to_string(),
             command: "make test".to_string(),
             workdir: "/home/alice/project".to_string(),
@@ -314,7 +321,8 @@ mod tests {
 
         assert_eq!(v["source"], "portal");
         assert_eq!(v["task_id"], "sess_abc");
-        assert_eq!(v["summary"], "portal_exec completed: 'make test' (exit 0)");
+        assert!(v["summary"].as_str().unwrap().contains("sess_abc completed: 'make test' (exit 0)"));
+        assert!(v.get("scene_id").is_none());
         assert_eq!(v["result"]["session_id"], "sess_abc");
         assert_eq!(v["result"]["exit_code"], 0);
         assert_eq!(v["result"]["output"], "hello");

@@ -101,10 +101,12 @@ reqwest::Client::builder()
 ```json
 {
   "source": "portal",
-  "task_id": "<session_id>",
-  "summary": "portal_exec completed: '<command>' (exit <code>)",
+  "task_id": "sess_xxx",
+  "scene_id": "room-a",
+  "summary": "portal_exec sess_xxx completed: 'make test' (exit 0). Verify result.output and result.truncated before reporting completion.",
   "result": {
     "session_id": "sess_xxx",
+    "scene_id": "room-a",
     "exit_code": 0,
     "output": "<tail output>",
     "command": "make test",
@@ -118,6 +120,16 @@ reqwest::Client::builder()
 ```
 
 **Output 截取**：tail（不是 head）。`OutputBuffer` 是 ring buffer（1MB），取最后 200KB（留 56KB 给其他字段，总 payload < 256KB）。JSON escape 后超 256KB → 再截断到 128KB tail。
+
+后台命令用启动时的可信场景标识关联退出回执。没有来源场景时省略两处 `scene_id`。运行期间只能在原场景用 `portal_process` 读取同一会话。其他场景拿到会话 ID 也不获得读取权限。进程存活期间，Portal 每 5 秒检查一次最后的提示行。明确的输入标记、常见确认提示持续至少 5 秒，或连续 15 分钟无输入输出时，发出独立的核查通知。提示识别是启发式判断，不能证明程序已挂起。除非程序发出可识别的提示，否则 Portal 无法判定它在等待哪种操作。
+
+核查事件使用独立的 `task_id`，`result.session_id` 标识原会话。`status=running`、`check_only=true`，原因是 `input`、`approval` 或 `quiet`，不含退出码、命令和原始输出。每段静默仅提醒一次。写入后不会再次提示旧问题。退出和主动终止会停止观察。原场景权限保持不变。
+
+Work 使用声明为 `workChecks` 的本机鉴权接口 `POST /api/work/checks`。客户端持久化事件 ID 和回执，服务端验证派发、会话、轮次或审核版本字段。等待核查不会触发验收、重派或授权。
+
+Work 通过 `.portal-work.json` 中的 `workReceipts` 协商可选字段 `receipt`。Desktop 对每条通知提供 `item_id`、`result_id`、`outcome`。Portal 核对结果和会话的对应关系，按 `event_id` 投递，提示用 `delivery.get` 获取当次结果并用 `task.get` 核对当前进度。独立执行会话用 `run.history` 指定 `task_id` 和 `turn_id`。
+
+排查延迟时按事件 ID 对照 Portal 日志中的 `Heart accepted callback`、尝试次数和 HTTP 耗时。HTTP 成功只能确认 Heart 已响应。入箱、合并和唤醒时间需再核对 Heart 记录。
 
 ### 5. 清理死代码
 
