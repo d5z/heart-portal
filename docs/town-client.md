@@ -12,7 +12,7 @@ also explicitly selects `full-access`. File access can leave the workspace and
 commands run on the host without a desktop approval service. Tool enable flags,
 an explicitly configured exec allowlist, and OS permissions still apply.
 
-Town-Client passes `--permission-mode supervised` at launch. Desktop no longer reads global access proofs or accepts a mode change as an approval. Each queued request needs a decision scoped to that operation. If the user enables full access while a single-file prompt is open, an explicit approval still checks the original file identity and rule revision. Commands have no host escalation fallback. Legacy desktop capture is unavailable without user selection of a target.
+Town-Client passes `--permission-mode supervised` at launch. Desktop no longer reads global access proofs or accepts a mode change as an approval. Each queued request needs a decision scoped to that operation. Commands have no host escalation fallback. Legacy desktop capture is unavailable without user selection of a target.
 
 For managed installations, one local approval covers starting a permitted Kit if needed and calling the displayed operation. The prompt uses the installed manifest and normalized arguments. A registered custom tool uses the owning MCP server and its live tool definition. The engine rechecks the installation and the enabled choice before dispatch. A decision neither changes the application switch nor persists a grant. Registration of unknown custom tools still requires explicit reload. The approval metadata stays on the desktop command channel.
 
@@ -28,23 +28,15 @@ The desktop exposes separate `portal_screen_capture` and `portal_input_control` 
 
 System app decisions live in the existing subject-scoped device policy. A task can remember an exact read or a hand-picked copy after explicit confirmation. Every pick still needs user input. An explicit permission-only request can use `permissionOnly: true` with the corresponding `portal_pick_<app>_file` tool for system apps or with `contactEmail` and `pickPhoto`. Saving this choice does not invoke a picker or access app data. Only an active submission can introduce a scope. Settings can change an existing rule or remove it by selecting Ask. Disabling the app suspends its rules. Recheck the active submission and revision before use and after a save.
 
-The first permission release changes only the desktop and its local Portal. Existing Relay metadata may link a request. Without both association fields, only one active request in the same scene may be presented for explicit local confirmation. A partial binding cannot be downgraded to a suggestion. Within an active chat, static Work help and `goal.plan` instructions need no source prompt. Queries for account data, including goal lists, still require a verified source.
+The first permission release changes only the desktop and its local Portal. Existing Relay metadata may link a request. Without both association fields, only one active request in the same scene may be presented for explicit local confirmation. A partial binding cannot be downgraded to a suggestion.
 
 Only an authenticated active chat submission can reuse a read decision. For a bounded public fetch or a typed Work task or goal lookup the engine marks the local approval request with `taskRead`. Only `allow-task` covers another matching read. The older `allow-once` still covers one invocation. The in-memory decision matches the subject, permission revisions, workspace, tool and exact record or URL. Each web read uses the approved byte limit or less. A declined increase leaves the smaller allowance intact. Each invocation performs a fresh read with current policy checks. No grant or response body is persisted by this mechanism.
 
-For ordinary built-in task completions, managed Portal issues a short-lived `X-Portal-Submission` association after recording the task result. The notification body and its retry fingerprint are unchanged. When Relay returns that submission and a step for the same scene, the local v2 Work call carries `submission.completion` with the task ID and permission subject. Desktop checks both against the current result and limits reads to the matching task log and verified parallel group. This association expires after 15 minutes or a restart and cannot grant file access or delegation.
-
-A replacement invitation for a supplemented built-in delivery uses `<task_id>:supplement:<uuid>:workflow`. The initial invitation keeps `<task_id>:workflow`. Desktop issues a replacement only before review begins. After review begins, a revised delivery requires user acceptance.
-
-Managed Work records each callback attempt in the local subject's SQLite store before sending it. Repeated events check the original destination and payload digest. A successful HTTP response means acceptance. Portal retries temporary network failures and server errors after two and four seconds. Desktop reschedules unconfirmed Work notifications after 30 seconds. Restart recovery uses the stored envelope for the original subject and destination. An accepted or permanently rejected receipt ends delivery. A different payload or destination under the same event ID is a terminal local conflict (HTTP 422). The original receipt remains intact. HTTP 504 remains reserved for an uncertain submission. A lost acknowledgement may lead to duplicate notifications.
-
-Within the same permission subject and scene, a verified follow-up may list, poll, read logs and stop an existing background process. Writing to stdin requires the original submission. For managed Full access, directory creation, exclusive moves and system trash skip routine prompts after source confirmation. Explicit file prohibitions and existing approvals still apply.
+Managed Work records each callback attempt in the local subject's SQLite store before sending it. Repeated events check the original destination and payload digest. A successful HTTP response means acceptance. Ambiguous responses and interrupted sends remain unconfirmed without replay. No new Heart endpoint or deduplication guarantee is required.
 
 The authenticated local permission channel accepts an explicit file selection for a single copy into the registered dedicated folder. It verifies the subject, revision, file identity, size, modification time and effective permissions. It rejects links, protected paths and existing destinations. The engine stages a separate copy privately and rechecks the pinned destination before exclusive publication. No permission for the original is saved. This action is unavailable to model tools and requires no upstream service change.
 
 A desktop workspace change for an active managed Pi run first stops that run and revokes pending operations and task grants. The local Work API records an interrupted turn without cancelling its parent item. The desktop folder picker supplies the folder identity and permission revision. Only an explicitly submitted description of the remaining work enters a new Pi session, linked by the original task ID. No files, historical messages or approvals are copied. Subsequent turns recheck the selected directory and keep the original output paths in earlier turns. No project registration or default workspace change is implied.
-
-In a chat or task with a selected project, relative file paths use the same project root for reads, writes, copies, directory creation and moves. The engine checks the selected directory identity and applies the existing file permissions to each operation.
 
 Managed Pi file steps keep task-level outcomes across turns. Resuming a suspended turn consumes only its own tool receipts. Read contents awaiting delivery to Pi stay in memory. After a restart, a matched receipt reports unavailable contents so independent steps can continue without repeating the read. The desktop projects only file names and outcomes for the active permission subject. When settings cover a pending ordinary request, the original task still needs explicit continuation. Listing requests does not authorize or run them.
 
@@ -94,9 +86,6 @@ The catalog exposes Work as `tools.work = "portal_work"`. Use `portal_work`
 for Work discovery, requests and result lookups. Calling `portal_client` with
 `capability: "work"` fails before dispatch. The desktop normalizes the Work CLI
 and structured requests against the same action schema before approval.
-The authenticated Relay can request the dedicated Work catalog, static action
-help and planning instructions without a live chat submission. Reading account
-data, including status polling, still requires a verified source.
 
 Computer use is exposed as `portal_computer` only when the connected Desktop
 advertises `computerProtocol: 1` alongside capability protocol 2. Call `{}` for

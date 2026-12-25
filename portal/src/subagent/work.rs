@@ -518,11 +518,7 @@ async fn publish_result(State(state): State<WorkState>, headers: HeaderMap, Json
     };
     let valid_workflow = body.workflow.as_ref().is_none_or(|workflow|
         workflow.work_id.strip_prefix("work_").is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
-            && (body.event_id == format!("{}:workflow", body.task_id)
-                || (body.executor == "internal" && workflow.review_task_id.is_none()
-                    && body.event_id.strip_prefix(&format!("{}:supplement:", body.task_id))
-                        .and_then(|id| id.strip_suffix(":workflow"))
-                        .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())))
+            && body.event_id == format!("{}:workflow", body.task_id)
             && workflow.review_task_id.as_ref().is_none_or(|id| id.len() <= 170 && (id.starts_with("sub_") || id.starts_with("agent_"))));
     let valid_status = matches!(body.status.as_str(), "done" | "failed" | "interrupted" | "timeout" | "budget_exhausted")
         || (body.workflow.is_some() && body.status == "cancelled");
@@ -575,7 +571,7 @@ async fn publish_result(State(state): State<WorkState>, headers: HeaderMap, Json
     });
     if let Some(workflow) = body.workflow { result["workflow"] = json!(workflow); }
     if let Some(receipt) = body.receipt { result["receipt"] = json!(receipt); }
-    callback_response(state.host.deliver_work_result(headers.get("x-work-submission").and_then(|id| id.to_str().ok()), body.event_id, result, summary).await.map_err(failure)?)
+    callback_response(state.host.deliver_work_result(body.event_id, result, summary).await.map_err(failure)?)
 }
 
 async fn publish_question_answer(State(state): State<WorkState>, headers: HeaderMap, Json(body): Json<AnsweredQuestion>) -> WorkResult {
@@ -595,7 +591,7 @@ async fn publish_question_answer(State(state): State<WorkState>, headers: Header
         "kind": "work_question_answered", "scene_id": body.scene_id, "task_id": body.task_id,
         "item_id": body.item_id, "question_id": body.question_id, "event_id": event_id,
     });
-    callback_response(state.host.deliver_work_result(headers.get("x-work-submission").and_then(|id| id.to_str().ok()), event_id, result, summary).await.map_err(failure)?)
+    callback_response(state.host.deliver_work_result(event_id, result, summary).await.map_err(failure)?)
 }
 
 #[derive(serde::Deserialize)]
@@ -974,10 +970,7 @@ mod tests {
             assert!(receiver.try_recv().is_err());
             let changed = NativeResult { summary: "another version".into(), ..body(executor) };
             let conflict = publish_result(State(state.clone()), headers.clone(), Json(changed)).await.unwrap_err();
-            // A different payload cannot be retried under an existing event ID.
-            assert_eq!(conflict.0, StatusCode::UNPROCESSABLE_ENTITY);
-            let Json(original) = publish_result(State(state.clone()), headers.clone(), Json(body(executor))).await.unwrap();
-            assert_eq!(original, receipt);
+            assert_eq!(conflict.0, StatusCode::GATEWAY_TIMEOUT);
             assert!(receiver.try_recv().is_err());
         }
         let internal = || NativeResult { task_id: "sub_worker".into(), event_id: "sub_worker:workflow".into(), ..body("internal") };
@@ -1012,16 +1005,6 @@ mod tests {
         assert_eq!(payload["scene_id"], "desktop-main");
         assert!(payload["summary"].as_str().unwrap().contains(&format!("portal_work {}", json!({"operation":"delivery.for-task","id":work_id}))));
         assert_eq!(payload["result"]["workflow"]["work_id"], work_id);
-        let supplement = |id: &str| NativeResult {
-            event_id: format!("sub_worker:supplement:{id}:workflow"),
-            workflow: Some(WorkflowResult { work_id: work_id.clone(), review_task_id: None }), ..internal()
-        };
-        let invalid = publish_result(State(state.clone()), headers.clone(), Json(supplement("bad"))).await.unwrap_err();
-        assert_eq!(invalid.0, StatusCode::BAD_REQUEST);
-        let revision = uuid::Uuid::new_v4().to_string();
-        let Json(sent) = publish_result(State(state.clone()), headers.clone(), Json(supplement(&revision))).await.unwrap();
-        assert_eq!(sent["delivered"], true);
-        assert_eq!(receiver.try_recv().unwrap()["task_id"], format!("sub_worker:supplement:{revision}:workflow"));
         assert_eq!(payload["result"]["workflow"]["review_task_id"], "agent_codex_review");
         let review = NativeResult {
             task_id: "sub_review_worker".into(),

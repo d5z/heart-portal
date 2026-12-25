@@ -329,7 +329,6 @@ impl Delivery {
         }
         config.security.workspace_root = project.clone().unwrap_or_else(|| task.workdir.clone());
         config.security.permission_mode = crate::config::PermissionMode::Supervised;
-        let supervised = self.owner.handler().supervise_subagent().await;
         let reusable = match existing.as_ref().map(|e| e.tool.as_str()) {
             None | Some("portal_file_write" | "portal_file_edit") => file::authorize_write(&config, target).is_ok(),
             _ => !file::sensitive_read(&config, target)?,
@@ -363,7 +362,6 @@ impl Delivery {
             }
             let (mut req, ask) = store.prepare(
                 &self.id,
-                supervised,
                 self.grant_route.as_deref().filter(|_| reusable),
                 self.call_id.clone(),
                 batch,
@@ -648,7 +646,7 @@ impl Delivery {
         );
         config.security.workspace_root = req.sandbox_root().to_owned();
         let mode = store.access_mode();
-        let full = mode.full && !req.supervised && req.impact() != crate::permissions::Impact::ProtectedReplace;
+        let full = mode.full && req.impact() != crate::permissions::Impact::ProtectedReplace;
         config.security.permission_mode = if full { crate::config::PermissionMode::FullAccess }
             else { crate::config::PermissionMode::Supervised };
         config.security.approved_file = Some(req.target.clone());
@@ -667,10 +665,6 @@ impl Delivery {
         }
         if let Some(destination) = req.destination() {
             anyhow::ensure!(req.tool() == "portal_file_copy", "Invalid file operation");
-            // Replay the verified destination just like ToolHost. The original
-            // request may use a relative path or omit the default destination.
-            let mut args = args;
-            args["destination"] = serde_json::to_value(destination)?;
             let dest = file::ReviewedTarget::capture(destination, true)?;
             return file::copy(&config, args, Some(destination), Some(&dest), &commit).await;
         }

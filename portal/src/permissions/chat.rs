@@ -17,8 +17,6 @@ pub(crate) struct Chats(
 );
 
 struct SendRecord {
-    callback_until: Option<std::time::Instant>,
-    completion: Option<String>,
     source_review: Arc<tokio::sync::Mutex<Option<(i64, bool)>>>,
     scene: String,
     access: Arc<crate::tools::exec::TaskAccess>,
@@ -29,8 +27,6 @@ struct SendRecord {
 
 #[derive(Clone)]
 pub(crate) struct Binding {
-    pub callback: bool,
-    pub completion: Option<String>,
     source_review: Arc<tokio::sync::Mutex<Option<(i64, bool)>>>,
     pub id: String,
     pub access: Arc<crate::tools::exec::TaskAccess>,
@@ -100,8 +96,6 @@ impl Chats {
         self.0.lock().unwrap().insert(
             id.clone(),
             SendRecord {
-                callback_until: None,
-                completion: None,
                 source_review: Default::default(),
                 scene,
                 access,
@@ -112,39 +106,22 @@ impl Chats {
         );
         Ok(id)
     }
-    // A callback is never a candidate for missing metadata, plan continuation,
-    // device authority or a delegated executor grant.
-    pub fn begin_work_callback(&self, id: &str, scene: &str, completion: Option<&str>) -> Result<()> {
-        ensure!(!scene.is_empty() && scene.len() <= 256, "Invalid Work scene");
-        let mut sends = self.0.lock().unwrap();
-        let now = std::time::Instant::now();
-        sends.retain(|_, row| row.callback_until.is_none_or(|end| now < end));
-        ensure!(!sends.contains_key(id), "Duplicate Work association");
-        sends.insert(id.to_owned(), SendRecord {
-            completion: completion.map(str::to_owned),
-            callback_until: Some(now + std::time::Duration::from_secs(15 * 60)),
-            scene: scene.to_owned(), summary: "Work".into(), access: Default::default(),
-            source_review: Default::default(), steps: Default::default(), refusals: Default::default(),
-        });
-        Ok(())
-    }
     pub fn delegated(&self, id: &str, scene: &str) -> Option<Arc<crate::tools::exec::TaskAccess>> {
-        self.0.lock().unwrap().get(id).filter(|send| send.callback_until.is_none() && send.scene == scene)
+        self.0.lock().unwrap().get(id).filter(|send| send.scene == scene)
             .map(|send| send.access.delegated())
     }
     pub fn task_access(&self, id: &str, scene: &str) -> Option<(Arc<crate::tools::exec::TaskAccess>, String)> {
-        self.0.lock().unwrap().get(id).filter(|send| send.callback_until.is_none() && send.scene == scene).map(|send| (send.access.clone(), send.summary.clone()))
+        self.0.lock().unwrap().get(id).filter(|send| send.scene == scene).map(|send| (send.access.clone(), send.summary.clone()))
     }
     pub fn active(&self, id: &str) -> bool {
-        self.0.lock().unwrap().get(id).is_some_and(|s| s.callback_until.is_none())
+        self.0.lock().unwrap().contains_key(id)
     }
     pub fn current(&self, binding: &Binding) -> bool {
         let sends = self.0.lock().unwrap();
         let Some(source) = sends.get(&binding.id) else {
             return false;
         };
-        source.callback_until.is_none_or(|end| std::time::Instant::now() < end)
-            && (!binding.manual || sends.values().filter(|s| s.callback_until.is_none() && s.scene == source.scene).count() == 1)
+        !binding.manual || sends.values().filter(|s| s.scene == source.scene).count() == 1
     }
     // A single pending decision spans planning and the visible approval.
     // Dropping it on cancellation records nothing. Only the live submission
@@ -214,7 +191,7 @@ impl Chats {
             (None, None) => {
                 // Resolve only one live submission in the authenticated scene.
                 // Recheck uniqueness in current(); binding alone gives no grant.
-                let mut candidates = sends.iter().filter(|(_, s)| s.callback_until.is_none() && s.scene == scene);
+                let mut candidates = sends.iter().filter(|(_, s)| s.scene == scene);
                 let (id, _) = candidates
                     .next()
                     .context("No active submission. Restate the task in the original chat. No action was taken.")?;
@@ -233,12 +210,10 @@ impl Chats {
         };
         let send = sends
             .get_mut(&id)
-            .filter(|s| s.scene == scene && s.callback_until.is_none_or(|end| std::time::Instant::now() < end))
+            .filter(|s| s.scene == scene)
             .context("Submission no longer active")?;
         ensure!(send.steps.insert((step, rpc)), "Duplicate chat tool call");
         Ok(Binding {
-            callback: send.callback_until.is_some(),
-            completion: send.completion.clone(),
             source_review: send.source_review.clone(),
             id,
             access: send.access.clone(),
@@ -252,24 +227,6 @@ impl Chats {
 mod tests {
     use super::*;
     use serde_json::json;
-
-    #[test]
-    fn callback_needs_explicit_metadata_and_never_delegates() -> Result<()> {
-        let chats = Chats::default();
-        chats.begin_work_callback("callback", "original", Some("sub_done"))?;
-        assert!(chats.bind(Some("original"), &Value::Null, 1).is_err());
-        let meta = json!({"portal_submission":"callback","portal_step":"review"});
-        assert!(chats.bind(Some("other"), &meta, 2).is_err());
-        let binding = chats.bind(Some("original"), &meta, 3)?;
-        assert!(binding.callback);
-        assert_eq!(binding.completion.as_deref(), Some("sub_done"));
-        assert!(chats.bind(Some("original"), &meta, 3).is_err());
-        assert!(chats.delegated("callback", "original").is_none());
-        assert!(chats.task_access("callback", "original").is_none());
-        let ordinary = chats.begin("original".into(), "question".into())?;
-        assert_eq!(chats.bind(Some("original"), &Value::Null, 4)?.id, ordinary);
-        Ok(())
-    }
     #[tokio::test]
     async fn mode_source_review_is_shared_only_for_one_message_and_revision() -> Result<()> {
         let chats = Chats::default();

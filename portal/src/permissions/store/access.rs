@@ -89,7 +89,6 @@ impl Drop for Store {
 // Each managed process retains its own revocation signal through exit,
 // including after the request that started a background command has returned.
 pub(crate) struct HostRun {
-    pub(crate) subject: String,
     pub(crate) submission: Option<String>,
     pub(crate) mode: watch::Receiver<bool>,
     exit: oneshot::Sender<bool>,
@@ -160,7 +159,7 @@ impl Store {
             cancel,
             exit: receiver,
         });
-        HostRun { mode, exit, subject: self.subject().to_owned(), submission: None }
+        HostRun { mode, exit, submission: None }
     }
 
     pub fn sandbox_run(

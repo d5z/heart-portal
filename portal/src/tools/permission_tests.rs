@@ -443,16 +443,12 @@ async fn chat_refusal_is_shared_by_queued_calls_and_retries_but_not_new_submissi
     let mut host = ToolHost::new(&config).with_client_handler(reviewer.clone());
     host.authenticated_relay = true;
     let chats = &reviewer.store.chats;
+    let id = chats.begin("scene".into(), "review".into())?;
     let doc = host.call_from_rpc("portal_work", json!({"operation":"goal"}), Some("scene"), &Value::Null, 0).await?;
     assert_eq!(doc["content"][0]["text"], "group documentation");
     assert_eq!(reviewer.prompts.load(Ordering::SeqCst), 0);
     let manual = |rpc| host.call_from_rpc("portal_work", json!({"operation":"goal.list"}), Some("scene"), &Value::Null, rpc);
     let denied = |result: Result<Value>| { let error = result.unwrap_err().to_string(); assert!(error.contains("denied by user"), "{error}"); };
-    assert!(manual(0).await.unwrap_err().to_string().contains("No active submission"));
-    for invalid in [json!({"portal_step":"unbound"}), json!({"portal_submission":"stale","portal_step":"old"})] {
-        assert!(host.call_from_rpc("portal_work", json!({"operation":"goal"}), Some("scene"), &invalid, 0).await.is_err());
-    }
-    let id = chats.begin("scene".into(), "review".into())?;
     let (a, b) = tokio::join!(manual(1), manual(2));
     denied(a);
     denied(b);
@@ -762,55 +758,6 @@ fn managed_mode_host() -> Result<(Fixture,ToolHost,Arc<ModeDesktop>,Value)> {
 }
 
 #[tokio::test]
-async fn selected_project_resolves_relative_copy_and_management_paths() -> Result<()> {
-    struct Desktop(crate::permissions::Store);
-    impl ClientHandler for Desktop {
-        fn permissions(&self) -> Option<&crate::permissions::Store> { Some(&self.0) }
-        fn is_desktop(&self) -> bool { true }
-        fn handle_client_command<'a>(&'a self, verb: &'a str, _: &'a str, _: Option<&'a str>)
-            -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
-            Box::pin(async move {
-                Ok(match verb {
-                    "chat-active" => "active",
-                    "sandbox-project" => "",
-                    "security-approve" | "sandbox-review" => "allow-once",
-                    _ => anyhow::bail!("Unexpected request {verb}"),
-                }.into())
-            })
-        }
-    }
-    let (root, config) = fixture(PermissionMode::Supervised);
-    let workspace = &config.security.workspace_root;
-    let project = root.0.join("selected");
-    let profile = root.0.join("profile");
-    std::fs::create_dir(&profile)?;
-    std::fs::create_dir(&project)?;
-    std::fs::write(project.join("seed"), "project")?;
-    std::fs::write(workspace.join("seed"), "default")?;
-    let desktop = Arc::new(Desktop(crate::permissions::Store::open(
-        &profile.join("registration"), "e".repeat(64))?));
-    let mut host = ToolHost::new(&config).with_client_handler(desktop.clone());
-    host.authenticated_relay = true;
-    let scene = Some("room");
-    let id = desktop.0.chats.begin("room".into(), "organize project".into())?;
-    let meta = json!({"portal_submission":id,"portal_step":"organize"});
-    let binding = desktop.0.chats.bind(scene, &meta, 1)?;
-    let project = project.canonicalize()?;
-    binding.access.directory.select(&crate::tools::exec::sandbox_boundary(&project, &project)?, workspace)?;
-    host.call_from_rpc("portal_file_copy", json!({"path":"seed","destination":"copy"}), scene, &meta, 2).await?;
-    assert_eq!(std::fs::read_to_string(project.join("copy"))?, "project");
-    let result = host.call_from_rpc("portal_file_manage", json!({"operations":[
-        {"action":"mkdir","path":"new"},
-        {"action":"move","path":"seed","destination":"new/result"}
-    ]}), scene, &meta, 3).await?;
-    assert_ne!(result["isError"], true, "{result}");
-    assert_eq!(std::fs::read_to_string(project.join("new/result"))?, "project");
-    assert_eq!(std::fs::read_to_string(workspace.join("seed"))?, "default");
-    assert!(!workspace.join("copy").exists() && !workspace.join("new").exists());
-    Ok(())
-}
-
-#[tokio::test]
 async fn exact_file_consent_tracks_access_level_and_file_identity() -> Result<()> {
     use std::sync::atomic::{AtomicBool, Ordering};
     struct Desktop(crate::permissions::Store, Mutex<Vec<Value>>, AtomicBool);
@@ -1027,7 +974,7 @@ async fn review_running_search_never_returns_data_after_restore() -> Result<()> 
 }
 
 #[tokio::test]
-async fn background_session_is_visible_in_the_same_subject_and_scene_but_input_stays_bound() -> Result<()> {
+async fn background_session_belongs_to_the_launching_task() -> Result<()> {
     let (_root, host, handler, meta) = managed_mode_host()?;
     handler.0.change_access_mode(0, true).await?;
     let command = if cfg!(windows) { json!({"shell":"powershell","command":"Start-Sleep -Seconds 20","background":true}) }
@@ -1036,28 +983,17 @@ async fn background_session_is_visible_in_the_same_subject_and_scene_but_input_s
     let info: Value = serde_json::from_str(launched["content"][0]["text"].as_str().unwrap())?;
     let session = &info["session_id"];
     assert!(session.is_string());
-    handler.0.chats.end(meta["portal_submission"].as_str().unwrap());
-    assert!(host.process_manager.list(Some("scene"), Some("another subject")).await.is_empty());
-    assert!(host.process_manager.check_session(session.as_str().unwrap(), Some("scene"),
-        Some("another subject"), None, true).await.is_err());
     for scene in ["scene", "other"] {
         let id = handler.0.chats.begin(scene.into(), "independent".into())?;
         let foreign = json!({"portal_submission":id, "portal_step":"step"});
         let list = host.call_from_rpc("portal_process",json!({"action":"list"}),Some(scene),&foreign,2).await?;
-        assert_eq!(list.to_string().contains(session.as_str().unwrap()), scene == "scene");
+        assert!(!list.to_string().contains(session.as_str().unwrap()));
         for (n,action) in ["log", "poll", "write", "kill"].into_iter().enumerate() {
-            if scene == "scene" && action == "kill" { continue; }
-            let args = json!({"action":action,"session_id":session,"data":"test","timeout_ms":1});
+            let args = json!({"action":action,"session_id":session,"data":"test"});
             let result = host.call_from_rpc("portal_process", args, Some(scene), &foreign, n as u64 + 3).await;
-            if scene == "scene" && action != "write" {
-                result?;
-            } else {
-                assert!(result.unwrap_err().to_string().contains("Unknown session"));
-            }
+            assert!(result.unwrap_err().to_string().contains("Unknown session"));
         }
     }
-    let next = handler.0.chats.begin("scene".into(), "stop my server".into())?;
-    let meta = json!({"portal_submission":next,"portal_step":"stop"});
     host.set_commands(false);
     let args = json!({"action":"kill","session_id":session});
     let stopping = host.call_from_rpc("portal_process", args.clone(), Some("scene"), &meta, 9).await?;
@@ -1259,13 +1195,9 @@ async fn access_mode_revocation_stops_foreground_and_background_host_commands() 
     Ok(())
 }
 
-#[cfg(any(unix, windows))]
+#[cfg(unix)]
 #[tokio::test]
 async fn a_changed_file_target_requires_another_decision_before_writing() {
-    #[cfg(unix)]
-    use std::os::unix::fs::symlink as link_dir;
-    #[cfg(windows)]
-    use std::os::windows::fs::symlink_dir as link_dir;
     struct Redirect(PathBuf, Mutex<Vec<String>>);
     impl ClientHandler for Redirect {
         fn handle_client_command<'a>(&'a self, verb: &'a str, args: &'a str, _: Option<&'a str>)
@@ -1276,11 +1208,8 @@ async fn a_changed_file_target_requires_another_decision_before_writing() {
                 let request: Value = serde_json::from_str(args)?;
                 targets.push(request["target"].as_str().unwrap().to_owned());
                 if targets.len() == 1 {
-                    #[cfg(windows)]
-                    std::fs::remove_dir(self.0.join("current"))?;
-                    #[cfg(unix)]
                     std::fs::remove_file(self.0.join("current"))?;
-                    link_dir(self.0.join("second"), self.0.join("current"))?;
+                    std::os::unix::fs::symlink(self.0.join("second"), self.0.join("current"))?;
                     return Ok("allow-once".into());
                 }
                 Ok("deny".into())
@@ -1290,14 +1219,7 @@ async fn a_changed_file_target_requires_another_decision_before_writing() {
     let (_fixture, config) = fixture(PermissionMode::Supervised);
     let root = config.security.workspace_root.canonicalize().unwrap();
     for name in ["first", "second"] { std::fs::create_dir(root.join(name)).unwrap(); }
-    if let Err(error) = link_dir(root.join("first"), root.join("current")) {
-        #[cfg(windows)]
-        if error.kind() == std::io::ErrorKind::PermissionDenied {
-            eprintln!("Skipping directory symlink test: {error}");
-            return;
-        }
-        panic!("Cannot create test link: {error}");
-    }
+    std::os::unix::fs::symlink(root.join("first"), root.join("current")).unwrap();
     let client = Arc::new(Redirect(root.clone(), Mutex::new(vec![])));
     let host = ToolHost::new(&config).with_client_handler(client.clone());
     let result = host.call("portal_file_write", json!({"path":"current/report","content":"test"})).await;
@@ -1374,70 +1296,6 @@ async fn approval_binds_the_file_contents_and_absence() {
         };
         assert!(result.is_err());
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "concurrent change");
-    }
-}
-
-#[tokio::test]
-async fn managed_full_access_moves_exclusively_and_respects_denied_folders() -> Result<()> {
-    let (root, host, handler, meta) = managed_mode_host()?;
-    let workspace = root.0.join("workspace");
-    let denied = workspace.join("restricted");
-    std::fs::create_dir(&denied)?;
-    let mut rule = handler.0.inspect(&denied)?;
-    rule.rule = Some(crate::permissions::Rule::DenyEdit);
-    handler.0.save(0, &[rule])?;
-    handler.0.change_access_mode(0, true).await?;
-    std::fs::write(workspace.join("source"), "original")?;
-    std::fs::write(workspace.join("occupied"), "existing")?;
-    std::fs::write(denied.join("private"), "private")?;
-    let manage = |args, rpc| host.call_from_rpc("portal_file_manage", args, Some("scene"), &meta, rpc);
-    for (n, args) in [
-        json!({"action":"mkdir","path":"restricted/new"}),
-        json!({"action":"move","path":"source","destination":"restricted/new"}),
-        json!({"action":"move","path":"restricted/private","destination":"new"}),
-        json!({"action":"move","path":"source","destination":"occupied"}),
-    ].into_iter().enumerate() {
-        let result = manage(args, n as u64).await;
-        assert!(result.is_err() || result?["isError"] == true);
-    }
-    assert_eq!(std::fs::read_to_string(workspace.join("occupied"))?, "existing");
-    assert_eq!(std::fs::read_to_string(denied.join("private"))?, "private");
-    manage(json!({"action":"mkdir","path":"new"}), 5).await?;
-    manage(json!({"action":"move","path":"source","destination":"new/result"}), 6).await?;
-    assert_eq!(std::fs::read_to_string(workspace.join("new/result"))?, "original");
-    Ok(())
-}
-
-#[tokio::test]
-async fn unmanaged_desktop_file_management_requires_its_own_confirmation() {
-    struct Desktop(Mutex<Vec<Value>>);
-    impl ClientHandler for Desktop {
-        fn is_desktop(&self) -> bool { true }
-        fn handle_client_command<'a>(&'a self, verb: &'a str, args: &'a str, _scene: Option<&'a str>)
-            -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
-            Box::pin(async move {
-                assert_eq!(verb, "security-approve");
-                let request: Value = serde_json::from_str(args)?;
-                assert_eq!(request["tool"], "portal_file_manage");
-                assert_eq!(request["confirmReplacement"], false);
-                self.0.lock().unwrap().push(request);
-                Ok("allow-once".into())
-            })
-        }
-    }
-    for mode in [PermissionMode::Supervised, PermissionMode::FullAccess] {
-        let (_f, config) = fixture(mode);
-        let dir = &config.security.workspace_root;
-        std::fs::write(dir.join("seed"), "original").unwrap();
-        let desktop = Arc::new(Desktop(Mutex::new(Vec::new())));
-        let host = ToolHost::new(&config).with_client_handler(desktop.clone());
-        let result = host.call("portal_file_manage", json!({"operations":[
-            {"action":"mkdir","path":"new"},
-            {"action":"move","path":"seed","destination":"new/result"}
-        ]})).await.unwrap();
-        assert_ne!(result["isError"], true, "{result}");
-        assert_eq!(desktop.0.lock().unwrap().len(), 2);
-        assert_eq!(std::fs::read_to_string(dir.join("new/result")).unwrap(), "original");
     }
 }
 

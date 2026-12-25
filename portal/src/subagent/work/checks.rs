@@ -106,14 +106,7 @@ pub(super) async fn publish(
     });
     let receipt = state
         .host
-        .deliver_work_result(
-            headers
-                .get("x-work-submission")
-                .and_then(|id| id.to_str().ok()),
-            check.event_id.clone(),
-            result,
-            check.summary(),
-        )
+        .deliver_work_result(check.event_id.clone(), result, check.summary())
         .await
         .map_err(failure)?;
     callback_response(receipt)

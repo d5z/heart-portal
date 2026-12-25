@@ -15,11 +15,6 @@ struct Entry {
     result: OnceLock<Value>,
 }
 
-enum Lookup {
-    New(Arc<Entry>),
-    Cached(Result<Value>),
-}
-
 impl Receipts {
     pub async fn run(
         &self,
@@ -27,7 +22,6 @@ impl Receipts {
         name: &str,
         args: &Value,
         execute: impl std::future::Future<Output = Result<Value>>,
-        verify_source: impl std::future::Future<Output = Result<()>>,
     ) -> Result<Value> {
         let id = args["request_id"].as_str().context("Missing request_id")?;
         ensure!(
@@ -45,50 +39,40 @@ impl Receipts {
         let entry = {
             let mut entries = self.0.lock().unwrap();
             if let Some(entry) = entries.iter().find(|e| e.key == key) {
-                if !query && entry.fingerprint != fingerprint {
-                    Lookup::Cached(Err(anyhow::anyhow!(
-                        "request_conflict: request_id was used for different arguments"
-                    )))
-                } else {
-                    // The executor owns the only other reference. A dropped future can have
-                    // reached the OS, so its missing response never authorizes another write.
-                    let mut result = entry.result.get().cloned().unwrap_or_else(|| {
-                        let status = if Arc::strong_count(entry) == 1 {
-                            "unknown"
-                        } else {
-                            "pending"
-                        };
-                        receipt(id, status, None)
-                    });
-                    result["replayed"] = true.into();
-                    Lookup::Cached(Ok(result))
-                }
-            } else if query {
-                Lookup::Cached(Ok(receipt(id, "unknown", None)))
-            } else {
-                if entries.len() == 1024 {
-                    let index = entries
-                        .iter()
-                        .position(|entry| Arc::strong_count(entry) == 1)
-                        .context("Too many pending file operations")?;
-                    entries.remove(index);
-                }
-                let entry = Arc::new(Entry {
-                    key,
-                    fingerprint,
-                    result: OnceLock::new(),
+                ensure!(
+                    query || entry.fingerprint == fingerprint,
+                    "request_conflict: request_id was used for different arguments"
+                );
+                // The executor owns the only other reference. A dropped future can have
+                // reached the OS, so its missing response never authorizes another write.
+                let mut result = entry.result.get().cloned().unwrap_or_else(|| {
+                    let status = if Arc::strong_count(entry) == 1 {
+                        "unknown"
+                    } else {
+                        "pending"
+                    };
+                    receipt(id, status, None)
                 });
-                entries.push_back(entry.clone());
-                Lookup::New(entry)
+                result["replayed"] = true.into();
+                return Ok(result);
             }
-        };
-        // Never hold the receipt mutex across an interactive confirmation.
-        let entry = match entry {
-            Lookup::New(entry) => entry,
-            Lookup::Cached(result) => {
-                verify_source.await?;
-                return result;
+            if query {
+                return Ok(receipt(id, "unknown", None));
             }
+            if entries.len() == 1024 {
+                let index = entries
+                    .iter()
+                    .position(|entry| Arc::strong_count(entry) == 1)
+                    .context("Too many pending file operations")?;
+                entries.remove(index);
+            }
+            let entry = Arc::new(Entry {
+                key,
+                fingerprint,
+                result: OnceLock::new(),
+            });
+            entries.push_back(entry.clone());
+            entry
         };
         let mut result = match execute.await {
             Ok(result) => result,

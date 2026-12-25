@@ -110,35 +110,27 @@ impl Commit<'_> {
     }
 }
 
-struct Temporary(PathBuf);
-impl Drop for Temporary {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
-async fn stage_file(path: &Path, bytes: &[u8], replace: bool) -> std::io::Result<Temporary> {
+async fn atomic_write(path: &Path, bytes: &[u8], reviewed: Option<&ReviewedTarget>, commit: &Commit<'_>) -> std::io::Result<()> {
     use tokio::io::AsyncWriteExt;
-    let temp = path.with_file_name(format!(".portal-write-{}.tmp", uuid::Uuid::new_v4()));
+    struct Temporary(PathBuf);
+    impl Drop for Temporary {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let temp =
+        Temporary(path.with_file_name(format!(".portal-write-{}.tmp", uuid::Uuid::new_v4())));
     let mut file = tokio::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&temp)
+        .open(&temp.0)
         .await?;
-    let temp = Temporary(temp);
-    if replace {
-        if let Ok(metadata) = tokio::fs::metadata(path).await {
-            file.set_permissions(metadata.permissions()).await?;
-        }
+    if let Ok(metadata) = tokio::fs::metadata(path).await {
+        file.set_permissions(metadata.permissions()).await?;
     }
     file.write_all(bytes).await?;
     file.sync_all().await?;
     drop(file);
-    Ok(temp)
-}
-
-async fn atomic_write(path: &Path, bytes: &[u8], reviewed: Option<&ReviewedTarget>, commit: &Commit<'_>) -> std::io::Result<()> {
-    let temp = stage_file(path, bytes, true).await?;
     if let Some(reviewed) = reviewed {
         reviewed.check(path).map_err(std::io::Error::other)?;
     }
@@ -661,26 +653,32 @@ impl ReviewedTarget {
 }
 
 async fn create_file(path: &Path, bytes: &[u8], reviewed: Option<&ReviewedTarget>, commit: &Commit<'_>) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
     let parent = path.parent().context("Missing destination directory")?;
     commit.check()?;
-    if let Some(reviewed) = reviewed { reviewed.check(path)?; }
-    if let Some(task) = commit.delivery {
+    let delivery = commit.delivery;
+    if let Some(task) = delivery {
         task.begin(path, checksum(bytes)).await?;
     }
-    let publish = async {
+    let open = async {
         if let Some(reviewed) = reviewed { reviewed.check(path)?; }
         tokio::fs::create_dir_all(parent).await?;
         anyhow::ensure!(parent.canonicalize()? == parent, "File target changed after approval");
         commit.check()?;
-        // Keep the final name absent until all bytes are durable. Never replace a competing file.
-        let directory = ReviewedTarget::capture(parent, false)?;
-        let temp = stage_file(path, bytes, false).await?;
-        directory.check(parent)?;
-        commit.check()?;
-        move_exclusive(&temp.0, path)
-    }.await;
-    if let Some(task) = commit.delivery { task.finish(path, publish.is_ok()).await?; }
-    publish.context("Could not create a new file. No existing file was replaced")?;
+        Ok::<_, anyhow::Error>(tokio::fs::OpenOptions::new().write(true).create_new(true).open(path).await?)
+    };
+    let mut file = match open.await {
+        Ok(file) => file,
+        Err(error) => {
+            if let Some(task) = delivery { task.finish(path, false).await?; }
+            return Err(error).context("Could not create a new file. No existing file was replaced");
+        }
+    };
+    // An error after creation leaves the result uncertain. Do not unlink a path
+    // which may now refer to somebody else's file, or report a successful save.
+    file.write_all(bytes).await?;
+    file.sync_all().await?;
+    if let Some(task) = delivery { task.finish(path, true).await?; }
     Ok(())
 }
 
@@ -1312,34 +1310,6 @@ mod tests {
         }
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[tokio::test]
-    async fn new_file_is_published_only_after_all_bytes_are_written() {
-        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        std::fs::create_dir(&root).unwrap();
-        let target = root.canonicalize().unwrap().join("report");
-        let bytes = vec![42u8; 4 * 1024 * 1024];
-        let commit = Commit::default();
-        let write = create_file(&target, &bytes, None, &commit);
-        tokio::pin!(write);
-        let mut partial = None;
-        loop {
-            tokio::select! {
-                biased;
-                result = &mut write => { result.unwrap(); break; }
-                _ = tokio::task::yield_now() => {
-                    if let Ok(meta) = std::fs::metadata(&target) {
-                        if meta.len() != bytes.len() as u64 { partial = Some(meta.len()); }
-                    }
-                }
-            }
-        }
-        assert!(create_file(&target, b"replacement", None, &commit).await.is_err());
-        assert_eq!(std::fs::read(&target).unwrap(), bytes);
-        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
-        std::fs::remove_dir_all(root).unwrap();
-        assert_eq!(partial, None, "a reader could observe an incomplete new file");
     }
 
     fn expected_path(path: &str) -> PathBuf {

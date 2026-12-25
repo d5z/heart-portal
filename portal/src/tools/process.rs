@@ -29,7 +29,7 @@ fn session_row(s: SessionInfo) -> Value {
     })
 }
 
-pub async fn handle(process_manager: &Arc<ProcessManager>, scene: Option<&str>, arguments: Value, subject: Option<&str>) -> Result<Value> {
+pub async fn handle(process_manager: &Arc<ProcessManager>, scene: Option<&str>, arguments: Value, submission: Option<&str>) -> Result<Value> {
     let action = arguments
         .get("action")
         .and_then(|v| v.as_str())
@@ -37,7 +37,7 @@ pub async fn handle(process_manager: &Arc<ProcessManager>, scene: Option<&str>, 
 
     match action {
         "list" => {
-            let sessions = process_manager.list(scene, subject).await;
+            let sessions = process_manager.list(scene, submission).await;
             let rows: Vec<Value> = sessions.into_iter().map(session_row).collect();
             Ok(serde_json::json!({
                 "content": [{
@@ -125,7 +125,7 @@ pub async fn handle(process_manager: &Arc<ProcessManager>, scene: Option<&str>, 
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow::anyhow!("Missing 'session_id' for kill"))?;
             process_manager.kill(session_id).await?;
-            let exited = process_manager.list(scene, subject).await.iter().any(|session| {
+            let exited = process_manager.list(scene, submission).await.iter().any(|session| {
                 session.session_id == session_id && matches!(session.status, ProcessStatus::Exited(_))
             });
             Ok(serde_json::json!({

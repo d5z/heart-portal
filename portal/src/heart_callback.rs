@@ -38,7 +38,6 @@ pub(crate) fn sbs_handoff(scene: Option<&str>, lookup: &str) -> String {
 /// Present only in `--connect` mode; `None` means standalone (no callback).
 #[derive(Clone)]
 pub struct CallbackConfig {
-    pub(crate) work_submission: Option<String>,
     pub url: String,
     pub token: String,
     pub portal_name: String,
@@ -98,7 +97,6 @@ impl HeartCallback {
         match self.config.lock() {
             Ok(mut guard) => {
                 *guard = Some(CallbackConfig {
-                    work_submission: None,
                     url,
                     token,
                     portal_name,
@@ -131,7 +129,7 @@ impl HeartCallback {
             return;
         };
         tokio::spawn(async move {
-            if cfg.submit(task_id.clone(), payload).await != Receipt::Accepted {
+            if cfg.submit(task_id.clone(), payload, false).await != Receipt::Accepted {
                 warn!(%task_id, "Background result notification was not confirmed");
             }
         });
@@ -210,11 +208,11 @@ pub(crate) enum Receipt {
 }
 
 impl CallbackConfig {
-    pub(crate) async fn submit(self, id: String, payload: Value) -> Receipt {
+    pub(crate) async fn submit(self, id: String, payload: Value, check_only: bool) -> Receipt {
         // Older desktop clients do not provide a managed permission subject.
         // Keep their desktop HTTP policy, and never bypass an existing store.
         if let Some(store) = self.desktop.as_ref().and_then(|handler| handler.permissions()) {
-            return store.callback(&self, &id, &payload).await.unwrap_or_else(|error| {
+            return store.callback(&self, &id, &payload, check_only).await.unwrap_or_else(|error| {
                 warn!(%error, "Could not record the managed callback");
                 Receipt::Unknown
             });
@@ -224,13 +222,10 @@ impl CallbackConfig {
 
     pub(crate) async fn post(&self, body: Vec<u8>) -> reqwest::Result<reqwest::Response> {
         // The existing Heart protocol authenticates this route via its query.
-        let mut request = self.client
+        self.client
             .post(format!("{}?token={}", self.url, self.token))
-            .header(reqwest::header::CONTENT_TYPE, "application/json");
-        if let Some(id) = &self.work_submission {
-            request = request.header("X-Portal-Submission", id);
-        }
-        request.body(body)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body)
             .send()
             .await
     }
@@ -247,10 +242,6 @@ async fn deliver_callback(cfg: CallbackConfig, task_id: String, payload: Value) 
             return Receipt::Rejected;
         }
     };
-    deliver_body(&cfg, &task_id, body).await
-}
-
-pub(crate) async fn deliver_body(cfg: &CallbackConfig, task_id: &str, body: Vec<u8>) -> Receipt {
     let mut outcome = Receipt::Unknown;
     let mut last_err = String::from("no attempt made");
     let started = time::Instant::now();
@@ -446,7 +437,7 @@ mod tests {
     #[tokio::test]
     async fn oversized_metadata_is_rejected_before_http_delivery() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let cfg = CallbackConfig { work_submission: None, url: format!("http://{}/api/callback", listener.local_addr().unwrap()),
+        let cfg = CallbackConfig { url: format!("http://{}/api/callback", listener.local_addr().unwrap()),
             token: "test".into(), portal_name: "p".into(), desktop: None, client: reqwest::Client::new() };
         let payload = fit_payload(|_| serde_json::json!({"metadata": "x".repeat(CALLBACK_PAYLOAD_MAX_BYTES)}));
         assert_eq!(deliver_callback(cfg, "test".into(), payload).await, Receipt::Rejected);
@@ -476,7 +467,7 @@ mod tests {
         ] {
             callback.configure(format!("{endpoint}/{path}"), "fixture".into(), "test".into(), Some(handler.clone()));
             let config = callback.config().unwrap();
-            let receipt = config.submit(path.into(), serde_json::json!({"task_id":path})).await;
+            let receipt = config.submit(path.into(), serde_json::json!({"task_id":path}), false).await;
             assert_eq!(receipt, expected, "{path}");
         }
         server.abort();

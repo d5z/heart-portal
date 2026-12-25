@@ -146,26 +146,6 @@ impl Store {
         ))
     }
 
-    // Desktop confirmed sharing this exact directory for the new subject.
-    // Keep the original registration and all rules tied to their original owners.
-    pub fn share_workspace(&mut self, path: &Path, pin: &str) -> Result<()> {
-        #[derive(serde::Deserialize)]
-        struct Pin { path: PathBuf, inode: String }
-        let pin: Pin = serde_json::from_str(pin)?;
-        let path = path.canonicalize()?;
-        let parent = self.profile.join("workspaces");
-        let name = path.strip_prefix(&parent)?.components().next().context("Missing workspace")?;
-        let root = parent.join(name);
-        let location = root.to_str().context("Invalid directory")?;
-        let object: String = self.db.lock().unwrap().query_row(
-            "SELECT object FROM dedicated_roots WHERE path=?", [location], |r| r.get(0)
-        )?;
-        ensure!(pin.path.canonicalize()? == path && path.is_dir() && inode(&path)?.to_string() == pin.inode
-            && (Dedicated {path:root, object}).verified(), "Shared workspace changed");
-        self.dedicated = Some(Dedicated {object: identity(&path)?, path});
-        Ok(())
-    }
-
     pub fn bind_workspace(self, path: &Path) -> Result<Self> {
         let path = path.canonicalize()?;
         if path.starts_with(self.profile.join("workspaces")) {
@@ -285,18 +265,6 @@ mod tests {
             .bind_workspace(&path)
             .unwrap();
         assert!(!pending.exists());
-        drop(store);
-        {
-            let mut other = Store::open(&file, "b".repeat(64)).unwrap();
-            let pin = json!({"path":path,"inode":inode(&path).unwrap().to_string()});
-            assert!(other.check_path(&path).is_err());
-            assert!(other.share_workspace(&path, &json!({"path":path,"inode":"bad"}).to_string()).is_err());
-            other.share_workspace(&path, &pin.to_string()).unwrap();
-            assert!(other.check_path(&path).is_ok());
-            assert!(other.check_path(&profile).is_err());
-            assert_eq!(other.workspace(&path).unwrap().1.rule, None);
-        }
-        let store = Store::open(&file, subject.clone()).unwrap().bind_workspace(&path).unwrap();
         assert_eq!(
             store.evaluate(&copy, Impact::Create).unwrap(),
             Some(Decision::Allow)
@@ -304,7 +272,6 @@ mod tests {
         let (req, ask) = store
             .prepare(
                 "task",
-                false,
                 Some("route"),
                 None,
                 None,

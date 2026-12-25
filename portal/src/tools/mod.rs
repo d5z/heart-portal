@@ -237,11 +237,8 @@ impl ToolHost {
         self.callback.configure(url, token, portal_name, desktop);
     }
 
-    pub(crate) async fn deliver_work_result(&self, submission: Option<&str>, id: String, mut result: Value, summary: String) -> Result<crate::heart_callback::Receipt> {
-        let mut config = self.callback.config().context("Heart callback is not configured")?;
-        if self.client_handler.permissions().is_some() {
-            config.work_submission = submission.and_then(|s| uuid::Uuid::parse_str(s).ok()).map(|id| id.to_string());
-        }
+    pub(crate) async fn deliver_work_result(&self, id: String, mut result: Value, summary: String) -> Result<crate::heart_callback::Receipt> {
+        let config = self.callback.config().context("Heart callback is not configured")?;
         result["portal_name"] = Value::String(config.portal_name.clone());
         let payload = serde_json::json!({
             "source": "portal",
@@ -250,7 +247,7 @@ impl ToolHost {
             "summary": summary,
             "result": result,
         });
-        Ok(config.submit(id, payload).await)
+        Ok(config.submit(id, payload, false).await)
     }
 
     // Local supervisor only. The supervisor clears its restart intent first.
@@ -884,17 +881,7 @@ impl ToolHost {
             || !name.starts_with("portal_");
         if !local_effect { return self.call_with_scene(name, args, scene).await; }
         anyhow::ensure!(self.authenticated_relay, "Managed chat operations require an authenticated Relay");
-        // The dedicated Work catalog, action help and planning instructions
-        // are static. Keep the normal parser and desktop validation in place.
-        if (meta.is_null() || meta.is_object())
-            && meta.get("portal_submission").is_none()
-            && meta.get("portal_step").is_none()
-            && client::static_work_request(name, &args)?
-        {
-            return self.call_with_scene(name, args, scene).await;
-        }
         let binding = store.chats.bind(scene, meta, rpc)?;
-        anyhow::ensure!(!binding.callback || name == "portal_work", "Work callback requires portal_work");
         // call_with_submission fills an omitted scene. Preserve an explicit
         // value so the spawn handler can reject conflicting routing.
         let mut host = self.clone();
@@ -1018,10 +1005,7 @@ impl ToolHost {
                 "File status takes only action and request_id"
             );
         }
-        // A replay returns file metadata without running the write or its approval.
-        // Verify the current source separately and never repeat the mutation.
-        self.receipts.run(caller, tool_name, &arguments, execute,
-            self.confirm_request("portal_file_read", &arguments, scene_id)).await
+        self.receipts.run(caller, tool_name, &arguments, execute).await
     }
 
     pub(crate) async fn call_with_submission(
@@ -1089,11 +1073,9 @@ impl ToolHost {
         let mut commands = self.commands.subscribe();
         let exec_enabled = *commands.borrow();
         let process_task = self.chat.as_ref().map(|chat| chat.id.as_str());
-        let process_subject = process_task.and_then(|_| store.map(|s| s.subject()));
         if tool_name == "portal_process" && arguments["action"] != "list" {
             if let Some(session) = arguments["session_id"].as_str() {
-                let existing_only = arguments["action"].as_str().is_some_and(|a| process::SESSION_ACTIONS.contains(&a));
-                self.process_manager.check_session(session, scene_id, process_subject, process_task, existing_only).await?;
+                self.process_manager.check_session(session, process_task).await?;
             }
         }
         let submits_command = tool_name == "portal_exec" || (tool_name == "portal_process" && arguments["action"] == "write");
@@ -1115,11 +1097,8 @@ impl ToolHost {
         } else {None};
         let managed = store.is_some() && (self.delivery.is_some() || self.chat.is_some());
         let mut invocation_config = self.config.clone();
-        let project_file = matches!(tool_name,
-            "portal_file_read" | "portal_search" | "portal_file_list" | "portal_file_write"
-            | "portal_file_edit" | "portal_file_copy" | "portal_file_manage");
         if let (Some(chat), Some(store)) = (&self.chat, store) {
-            if tool_name == "portal_exec" || project_file {
+            if matches!(tool_name, "portal_exec" | "portal_file_read" | "portal_search" | "portal_file_list" | "portal_file_write" | "portal_file_edit") {
                 if let Some(root) = chat.access.directory.current(store, None)? {
                     invocation_config.security.workspace_root = root.to_owned();
                 }
@@ -1132,7 +1111,7 @@ impl ToolHost {
                         invocation_config.security.workspace_root = project;
                     }
                 }
-            } else if project_file {
+            } else if matches!(tool_name, "portal_file_read" | "portal_search" | "portal_file_list" | "portal_file_write" | "portal_file_edit") {
                 if let Some(project) = delivery.project(store, None)? {
                     invocation_config.security.workspace_root = project;
                 }
@@ -1174,15 +1153,11 @@ impl ToolHost {
         // Only an authenticated local invocation can use this subject's mode.
         // Build the normal plan first so aliases and exact-impact confirmations
         // are never confused with an unrestricted shell.
-        let initial_mode = store.map(|s| s.access_mode());
-        // Management is exclusive-create or system trash. Only an already
-        // active managed full-access mode can waive its per-step prompt.
-        let manage = tool_name == "portal_file_manage";
         let mode_store = store.filter(|_| managed && self.client_handler.is_desktop()
             && invocation_config.security.permission_mode == crate::config::PermissionMode::Supervised
             && !restrict_task && (submits_command || plan.file.is_some())
-            && plan.decision != security::Decision::Deny
-            && (plan.decision != security::Decision::Confirm || (manage && initial_mode.is_some_and(|m| m.full))));
+            && !matches!(plan.decision, security::Decision::Deny | security::Decision::Confirm));
+        let initial_mode = store.map(|s| s.access_mode());
         let host_mode = initial_mode.filter(|m| mode_store.is_some() && m.full);
         if plan.create_only && !(store.is_some() && self.delivery.is_some()) {
             if let Some(path) = &plan.file {
@@ -1252,18 +1227,11 @@ impl ToolHost {
             && arguments["action"] == "retry" && plan.decision == security::Decision::Allow {
             plan.decision = security::Decision::Ask;
         }
-        if manage && arguments["action"] == "trash" && plan.decision != security::Decision::Deny {
+        if tool_name == "portal_file_manage" && arguments["action"] == "trash" && plan.decision != security::Decision::Deny {
             self.confirm_request(tool_name, &arguments, scene_id).await?;
-            if let (Some(store), Some(mode)) = (mode_store, host_mode) {
-                if let Some(delivery) = &self.delivery { delivery.check_workspace(store).await?; }
-                anyhow::ensure!(store.access_mode() == mode && Some(store.current_revision()?) == scoped_revision,
-                    "Permissions changed before trash");
-                plan.decision = security::Decision::Allow;
-            }
             anyhow::ensure!(self.client_handler.is_desktop(), "System trash requires Desktop");
             let path = arguments["path"].as_str().context("Missing path")?;
             let target = file::approval_target(&invocation_config, path, false)?;
-            anyhow::ensure!(plan.file.as_ref() == Some(&target), "Trash target changed");
             invocation_config.security.approved_file = Some(target.clone());
             file::authorize_write(&invocation_config, &target)?;
             let body = serde_json::json!({"tool":tool_name,"taskId":self.approval_task,"arguments":arguments,
@@ -1281,7 +1249,7 @@ impl ToolHost {
         let destination = plan.destination.clone();
         if let (Some(store), Some(target)) = (store, destination.as_deref()) {
             store.check_path(target)?;
-            anyhow::ensure!(store.evaluate_mode(target, crate::permissions::Impact::Create, !manage && host_mode.is_some())? != Some(security::Decision::Deny),
+            anyhow::ensure!(store.evaluate_mode(target, crate::permissions::Impact::Create, host_mode.is_some())? != Some(security::Decision::Deny),
                 "Destination is prohibited");
         }
         // Copying needs both the source read and the exclusive destination create.
@@ -1514,8 +1482,7 @@ impl ToolHost {
                         "kind": if op.kit { "kit" } else { "custom" },
                         "app": op.app, "operation": op.tool.name, "description": op.tool.description
                     })),
-                    "confirmReplacement": replacement && matches!(tool_name, "portal_file_write" | "portal_file_edit"),
-                    "managedFile":scoped_revision.is_some(),
+                    "confirmReplacement": replacement, "managedFile":scoped_revision.is_some(),
                     "managedTask": if managed { self.delivery.as_ref().map(|d|d.task_id()) } else {None},
                     "chatSource": self.chat.as_ref().map(|source|serde_json::json!({
                         "summary":source.summary,"manual":source.manual,
@@ -1573,27 +1540,6 @@ impl ToolHost {
                 } else {
                     prompt.await
                 };
-                // Resolve the original spelling again before saving any grant. A link can
-                // now select a different object even if the old object is still intact.
-                if plan.file.is_some() && matches!(approved.as_deref(), Ok("allow-once" | "allow-always")) {
-                    let current = security::plan(&invocation_config, tool_name, &arguments, self.client_handler.is_desktop())?;
-                    if current.file != plan.file || current.destination != destination {
-                        anyhow::ensure!(current.decision != security::Decision::Deny,
-                            "Operation scope changed while waiting for approval; operation denied");
-                        if let (Some(store), Some(mode)) = (store, initial_mode) {
-                            store.watch_access(mode)?;
-                            if let Some(revision) = scoped_revision {
-                                anyhow::ensure!(store.current_revision()? == revision,
-                                    "Permissions changed. Review this file operation again.");
-                            }
-                        }
-                        // Rebuild preview and policy under the same receipt, without carrying
-                        // the old decision or holding its review locks across the next prompt.
-                        drop(pending_source);
-                        drop(file_choice);
-                        return Box::pin(self.call_with_submission(tool_name, arguments, scene_id, submission)).await;
-                    }
-                }
                 match approved {
                     Ok(answer) if answer == "allow-once" => info!(tool = tool_name, allowed = true, outcome = "allowed", "tool approval resolved"),
                     Ok(answer) if file_choice.is_some() && answer == "allow-always" => remember_file = true,
@@ -1640,9 +1586,6 @@ impl ToolHost {
         if let (Some((mut choices, entry, mode, revision)), Some(store), None) =
             (file_choice, store, host_mode)
         {
-            // Explicit approval after elevation still applies only to this file.
-            // Validate the accepted mode without switching to a host-wide grant.
-            let mode = approved_mode.unwrap_or(mode);
             store.watch_access(mode)?;
             if let Some(reviewed) = &reviewed { reviewed.check(&entry.path)?; }
             if remember_file {
@@ -1793,9 +1736,9 @@ impl ToolHost {
                     if let Some(access) = &mut input_access { let _ = access.changed().await; }
                     else { std::future::pending::<()>().await; }
                 } => anyhow::bail!("Command input revoked. Delivery may be partial. Check the process before continuing. Do not replay."),
-                result = process::handle(&self.process_manager, scene_id, arguments, process_subject) => result,
+                result = process::handle(&self.process_manager, scene_id, arguments, process_task) => result,
             },
-            "portal_process" => process::handle(&self.process_manager, scene_id, arguments, process_subject).await,
+            "portal_process" => process::handle(&self.process_manager, scene_id, arguments, process_task).await,
             "portal_file_read" | "portal_file_list" | "portal_search" => {
                 let value = commit.read(&invocation_config, tool_name, arguments).await?;
                 if let (Some(_), Some(grant)) = (&self.chat, sandbox_grant) {

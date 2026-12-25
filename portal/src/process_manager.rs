@@ -43,7 +43,6 @@ pub struct ProcessManager {
 
 pub struct ManagedProcess {
     scene_id: Option<String>,
-    subject: Option<String>,
     submission: Option<String>,
     host_mode: Option<tokio::sync::watch::Receiver<bool>>,
     pub session_id: String,
@@ -401,7 +400,6 @@ impl ProcessManager {
         let scene_id = scene_id.map(str::to_owned);
         let proc = ManagedProcess {
             scene_id: scene_id.clone(),
-            subject: host.as_ref().filter(|run| run.submission.is_some()).map(|run| run.subject.clone()),
             submission: host.as_ref().and_then(|run| run.submission.clone()),
             host_mode: host.as_ref().map(|run| run.mode.clone()),
             session_id: session_id.clone(),
@@ -772,12 +770,10 @@ impl ProcessManager {
         Ok(())
     }
 
-    pub async fn check_session(&self, session: &str, scene: Option<&str>, subject: Option<&str>,
-        submission: Option<&str>, existing_only: bool) -> Result<()> {
+    pub async fn check_session(&self, session: &str, submission: Option<&str>) -> Result<()> {
         validate_session_id(session)?;
         let sessions = self.sessions.lock().await;
-        anyhow::ensure!(sessions.get(session).is_some_and(|p| p.scene_id.as_deref() == scene
-            && p.subject.as_deref() == subject && (existing_only || p.submission.as_deref() == submission)),
+        anyhow::ensure!(sessions.get(session).is_some_and(|p| p.submission.as_deref() == submission),
             "Unknown session: {session}");
         Ok(())
     }
@@ -786,10 +782,10 @@ impl ProcessManager {
         self.sessions.lock().await.get(id).is_some_and(|s|s.scene_id.as_deref() == scene)
     }
 
-    pub async fn list(&self, scene:Option<&str>, subject:Option<&str>) -> Vec<SessionInfo> {
+    pub async fn list(&self, scene:Option<&str>, submission:Option<&str>) -> Vec<SessionInfo> {
         let guard = self.sessions.lock().await;
         let mut out = Vec::new();
-        for s in guard.values().filter(|s|s.subject.as_deref() == subject && s.scene_id.as_deref() == scene) {
+        for s in guard.values().filter(|s|s.submission.as_deref() == submission && s.scene_id.as_deref() == scene) {
             let st = s.status.lock().await.clone();
             let uptime_s = match &st {
                 ProcessStatus::Running => s.started_at.elapsed().as_secs(),
