@@ -10,7 +10,7 @@ use tracing::debug;
 use walkdir::WalkDir;
 
 /// Search recursively under `workspace_root` for lines matching `pattern` (Rust regex syntax).
-pub async fn search(config: &PortalConfig, arguments: Value) -> Result<Value> {
+pub async fn search(config: &PortalConfig, arguments: Value, filter: Option<crate::permissions::ReadFilter>) -> Result<Value> {
     let pattern = arguments
         .get("pattern")
         .and_then(|v| v.as_str())
@@ -57,7 +57,7 @@ pub async fn search(config: &PortalConfig, arguments: Value) -> Result<Value> {
             max_matches,
             max_file,
             include_ignored,
-            Some(&policy),
+            Some(&policy), filter.as_ref(),
         )
     })
     .await
@@ -103,7 +103,7 @@ fn ignored_directory(name: &str) -> bool {
 #[cfg(test)]
 fn grep_workspace(workspace_root: &Path, search_root: &Path, re: &Regex, max_matches: usize,
     max_file_bytes: usize, include_ignored: bool) -> Result<SearchResults> {
-    grep_workspace_with_policy(workspace_root, search_root, re, max_matches, max_file_bytes, include_ignored, None)
+    grep_workspace_with_policy(workspace_root, search_root, re, max_matches, max_file_bytes, include_ignored, None, None)
 }
 
 fn grep_workspace_with_policy(
@@ -114,6 +114,7 @@ fn grep_workspace_with_policy(
     max_file_bytes: usize,
     include_ignored: bool,
     policy: Option<&PortalConfig>,
+    filter: Option<&crate::permissions::ReadFilter>,
 ) -> Result<SearchResults> {
     let mut result = SearchResults::default();
     let mut out = Vec::new();
@@ -127,6 +128,9 @@ fn grep_workspace_with_policy(
         .follow_links(false)
         .into_iter()
         .filter_entry(|entry| {
+            if entry.depth() > 0 && filter.is_some_and(|f| !f.includes(entry.path())) {
+                return false;
+            }
             let skip = !include_ignored
                 && entry.depth() > 0
                 && entry.file_type().is_dir()

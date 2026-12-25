@@ -1,5 +1,5 @@
 //! A check is an observation, never a completion receipt or permission decision.
-use super::{authorize, failure, WorkResult, WorkState};
+use super::{authorize, callback_response, failure, WorkResult, WorkState};
 use axum::{extract::State, http::HeaderMap, http::StatusCode, Json};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -104,12 +104,19 @@ pub(super) async fn publish(
         "kind":"work_check", "scene_id":check.scene_id, "item_id":check.item_id,
         "event_id":check.event_id, "check":check,
     });
-    state
+    let receipt = state
         .host
-        .deliver_work_result(check.event_id.clone(), result, check.summary())
+        .deliver_work_result(
+            headers
+                .get("x-work-submission")
+                .and_then(|id| id.to_str().ok()),
+            check.event_id.clone(),
+            result,
+            check.summary(),
+        )
         .await
         .map_err(failure)?;
-    Ok(Json(json!({"delivered":true})))
+    callback_response(receipt)
 }
 
 #[cfg(test)]

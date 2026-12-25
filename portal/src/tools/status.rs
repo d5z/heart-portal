@@ -162,6 +162,7 @@ impl ToolHost {
             .into_iter()
             .filter(|tool| !tool.name.replace('-', "_").starts_with("portal_"))
             .count();
+        let managed = self.client_handler.is_desktop() && self.client_handler.permissions().is_some();
         let status = json!({
             "schema_version": 1,
             "portal": {
@@ -234,7 +235,7 @@ impl ToolHost {
                     "max_process_generations": crate::mcp::limits::PROCESS_GENERATIONS,
                     "max_generations_per_kit": crate::mcp::limits::KIT_GENERATIONS,
                     "same_os_user": true,
-                    "exec_can_manage_host": config.tools.exec,
+                    "exec_can_manage_host": config.tools.exec && config.security.permission_mode == crate::config::PermissionMode::FullAccess,
                     "max_mcp_message_bytes": crate::mcp::limits::MESSAGE_BYTES,
                     "environment": "runtime-allowlist-plus-explicit-kit-credentials",
                     "malicious_code_sandbox": false,
@@ -243,24 +244,26 @@ impl ToolHost {
             "authorization": {
                 "task_environment": task_environment,
                 "permission_mode": format!("{:?}", config.security.permission_mode),
-                "os_sandbox": cfg!(any(windows, target_os = "macos")) && !matches!(config.security.permission_mode, crate::config::PermissionMode::FullAccess | crate::config::PermissionMode::ReadOnly),
-                "command_backend": if config.security.permission_mode == crate::config::PermissionMode::FullAccess { "host" }
+                "os_sandbox": config.tools.exec && cfg!(any(windows, target_os = "macos")) && !matches!(config.security.permission_mode, crate::config::PermissionMode::FullAccess | crate::config::PermissionMode::ReadOnly),
+                "command_backend": if !config.tools.exec { "disabled" } else if config.security.permission_mode == crate::config::PermissionMode::FullAccess { "host" }
                     else if config.security.permission_mode == crate::config::PermissionMode::ReadOnly { "disabled" }
                     else if cfg!(windows) { "windows-lpac" } else if cfg!(target_os = "macos") { "macos-seatbelt" } else { "unavailable" },
-                "command_network": match config.security.permission_mode {
+                "command_network": if !config.tools.exec { "disabled" } else { match config.security.permission_mode {
                     crate::config::PermissionMode::FullAccess => "host-policy",
                     crate::config::PermissionMode::ReadOnly => "disabled",
-                    _ => "explicit-host-execution-approval-required",
-                },
+                    _ if cfg!(any(windows, target_os="macos")) => "offline",
+                    _ => "unavailable",
+                } },
                 "file_access": match config.security.permission_mode {
                     crate::config::PermissionMode::FullAccess => "host-file-access",
                     crate::config::PermissionMode::ReadOnly => "legacy-workspace-read-only",
+                    _ if managed => "resource-rules-and-task-grants; confirm-replacement",
                     _ => "ordinary-reads; every-write-and-copy-requires-approval",
                 },
                 "approval_reviewer": "user",
                 "custom_mcp_startup": if self.config.security.permission_mode == crate::config::PermissionMode::FullAccess { "automatic" } else { "explicit-tools-reload-approval-required" },
-                "subagent_tools": "portal-broker-in-restricted-mode",
-                "approval_scope": "single-call",
+                "subagent_tools": if managed { "same-as-desktop-for-built-in-tasks" } else { "portal-broker-in-restricted-mode" },
+                "approval_scope": if config.security.permission_mode == crate::config::PermissionMode::FullAccess { "business-actions-still-require-confirmation" } else if managed { "resource-and-task" } else { "single-call" },
             },
             "tools": {
                 "exec": config.tools.exec,

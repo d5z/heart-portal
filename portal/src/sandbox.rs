@@ -3,6 +3,8 @@ use crate::{config::{PermissionMode, PortalConfig}, exec_policy::{configure_shel
 use anyhow::Result;
 use tokio::process::Command;
 
+pub(crate) const WINDOWS_FAILURE: &str = "Windows sandbox failed (no fallback):";
+
 pub fn shell_command(config: &PortalConfig, source: &str, workdir: &str, shell: ExecShell) -> Result<Command> {
     let path = std::path::Path::new(workdir);
     let directory = if path.is_absolute() { path.to_owned() } else { config.security.workspace_root.join(path) };
@@ -43,7 +45,8 @@ pub fn shell_command(config: &PortalConfig, source: &str, workdir: &str, shell: 
         anyhow::ensure!(encoded.len() < 28000, "Sandbox command is too large; use a workspace script");
         let mut command = Command::new(std::env::current_exe()?);
         command.args(["sandbox-run", &encoded]).env_clear();
-        for key in ["HEART_PORTAL_CLIENT_MANAGED", "HEART_PORTAL_RUNTIME_DIR", "SystemRoot", "WINDIR", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "TEMP", "TMP"] {
+        for key in ["HEART_PORTAL_CLIENT_MANAGED", "HEART_PORTAL_RUNTIME_DIR", "SystemRoot", "WINDIR", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "TEMP", "TMP"]
+            .into_iter().chain(crate::windows_sandbox::SYSTEM_ENV.iter().copied()) {
             if let Some(value) = std::env::var_os(key) { command.env(key, value); }
         }
         command.creation_flags(0x08000000);

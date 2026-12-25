@@ -18,6 +18,7 @@
 //! [`pi_daemon`] daemon lifecycle, [`ledger`] restart-surviving bookkeeping,
 //! [`transcript`] the pullable progress log.
 
+mod approval;
 pub mod ledger;
 mod activity;
 pub mod pi_client;
@@ -44,7 +45,7 @@ use crate::config::{
     SUBAGENT_THINKING_LEVELS,
 };
 use crate::heart_callback::{
-    clamp_str, clamp_str_tail, deliver_callback, fit_payload, CallbackConfig, HeartCallback, CALLBACK_COMMAND_MAX_BYTES,
+    clamp_str, clamp_str_tail, fit_payload, CallbackConfig, HeartCallback, CALLBACK_COMMAND_MAX_BYTES,
 };
 
 use ledger::{Ledger, LedgerCallbackState, LedgerTaskStatus, RecordedLaunch, TaskRecord};
@@ -127,7 +128,7 @@ work and the specific remaining gap.";
 // ── task and session state ──────────────────────────────────────────
 
 /// Per-task caps for one run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Budget {
     pub max_turns: u32,
     pub max_tokens: u64,
@@ -219,6 +220,7 @@ pub enum CallbackState {
     Pending,
     Sent,
     Failed,
+    Unconfirmed,
     Suppressed,
 }
 
@@ -227,6 +229,7 @@ impl CallbackState {
         match self {
             CallbackState::Pending => "pending",
             CallbackState::Sent => "sent",
+            CallbackState::Unconfirmed => "unconfirmed",
             CallbackState::Failed => "failed",
             CallbackState::Suppressed => "suppressed",
         }
@@ -1173,6 +1176,22 @@ impl SubagentManager {
         Ok(None)
     }
 
+    // A state directory is shared across credential changes. Apply this view
+    // before lookup, including ancestry, deduplication and Work recovery.
+    fn owned_tasks<'a>(&self, ledger: &'a Ledger) -> impl DoubleEndedIterator<Item = &'a TaskRecord> + 'a {
+        let handler = self.handler();
+        ledger.tasks.iter().filter(move |row| row.belongs_to(handler.permissions().map(|store| store.subject())))
+    }
+
+    fn owned_task<'a>(&self, ledger: &'a Ledger, id: &str) -> Option<&'a TaskRecord> {
+        self.owned_tasks(ledger).find(|row| row.task_id == id)
+    }
+
+    async fn work_task(&self, id: &str) -> Result<TaskRecord> {
+        let ledger = self.ledger.lock().await;
+        self.owned_task(&ledger, id).cloned().context("任务不存在或已过期")
+    }
+
     /// Delegate a task. Returns as soon as the prompt is in flight; the result
     /// is delivered to Heart's callback inbox (PRD §4.3).
     pub async fn spawn(self: &Arc<Self>, req: SpawnRequest) -> Result<SpawnReceipt> {
@@ -1189,10 +1208,10 @@ impl SubagentManager {
             let _guard = manager.keyed_spawn.lock().await;
             {
                 let ledger = manager.ledger.lock().await;
-                if let Some((task, launch)) = ledger.tasks.iter().filter(|task| task.scene_id == req.scene_id)
+                let existing = manager.owned_tasks(&ledger).filter(|task| task.scene_id == req.scene_id)
                     .filter_map(|task| task.launch.as_ref().map(|launch| (task, launch)))
-                    .find(|(_, launch)| launch.request_id == request_id)
-                {
+                    .find(|(_, launch)| launch.request_id == request_id);
+                if let Some((task, launch)) = existing {
                     anyhow::ensure!(launch.fingerprint == fingerprint, "同一聊天中的 request_id 已用于不同的任务参数");
                     let mut receipt = launch.receipt.clone();
                     receipt["status"] = json!(task.status());
@@ -1213,7 +1232,22 @@ impl SubagentManager {
     pub(crate) async fn continue_or_retry_task(self: &Arc<Self>, id: &str, message: &str, submission: WorkSubmission, original_brief: Option<&str>) -> Result<Value> {
         let retry = original_brief.is_some();
         if !retry { anyhow::ensure!(!message.trim().is_empty() && message.len() <= 16_000, "请输入 1–16000 字节的消息"); }
-        let parent = self.ledger.lock().await.task(id).context("任务不存在或已过期")?.clone();
+        let parent = self.work_task(id).await?;
+        if submission.relocation.is_some() {
+            anyhow::ensure!(!retry && parent.paused_for_move && parent.native_session
+                && parent.status() == LedgerTaskStatus::Interrupted && !parent.unverified_creation(),
+                "Pause the current run before changing folders");
+            // A new Pi session receives only the user's remaining instructions.
+            let receipt = self.spawn_run(SpawnRequest {
+                brief: message.to_owned(), session: format!("work-{}", uuid::Uuid::new_v4()),
+                workdir: None, scene_id: parent.scene_id.clone(), budget: self.default_budget(),
+                model: None, thinking: None,
+            }, Some((&parent, message)), submission, true, false, None).await?;
+            return Ok(receipt.to_json());
+        }
+        anyhow::ensure!(!retry || !parent.paused_for_move, "Review remaining steps before continuing");
+        // Both native resume and stateless replay can repeat the original write.
+        anyhow::ensure!(!retry || !parent.unverified_creation(), "{}", ledger::VERIFY_CREATION);
         let builtin = self.uses_task_bridge() && self.daemon().has_builtin_runner();
         if builtin
             && (parent.native_session || parent.parent_task_id.is_none())
@@ -1225,6 +1259,8 @@ impl SubagentManager {
             }, Some((&parent, message)), submission, true, retry, None).await?;
             return Ok(receipt.to_json());
         }
+        anyhow::ensure!(parent.moved_directory.is_none() && !parent.paused_for_move,
+            "Original session unavailable. Check the working folder and remaining steps");
         if let Some(brief) = original_brief {
             // The saved brief already contains any history needed by the stateless runner.
             let receipt = self.spawn_work(SpawnRequest {
@@ -1240,7 +1276,7 @@ impl SubagentManager {
         if let Some(thinking) = req.thinking.as_mut() {
             *thinking = thinking.to_ascii_lowercase();
         }
-        let WorkSubmission { images, defer_callback, model } = submission;
+        let WorkSubmission { access, images, defer_callback, model, relocation } = submission;
         let selection = model.resolve(continuation.and_then(|(parent, _)| parent.model_selection.as_ref()));
         let builtin = self.uses_task_bridge() && self.daemon().has_builtin_runner();
         anyhow::ensure!(selection.is_none() || builtin, "Model selection requires the built-in Desktop Pi runner");
@@ -1289,7 +1325,28 @@ impl SubagentManager {
         if builtin && req.session == DEFAULT_SESSION_KEY && continuation.is_none() {
             req.session = task_id.clone();
         }
-        let workdir = self.resolve_workdir(req.workdir.as_deref()).await?;
+        let parent = continuation.map(|(row,_)|row);
+        let handler = self.handler();
+        let permissions = handler.permissions();
+        let moved_directory = relocation.as_ref().map(|choice|choice.object.clone())
+            .or_else(||parent.and_then(|row|row.moved_directory.clone()));
+        let workdir = if let Some(object) = &moved_directory {
+            let store = permissions.context("Managed permissions required")?;
+            let previous = parent.context("Missing original task")?;
+            anyhow::ensure!(builtin && previous.permission_subject.as_deref()==Some(store.subject()), "Task owner changed");
+            let path = if let Some(choice) = &relocation {
+                anyhow::ensure!(choice.subject == store.subject() && choice.path != Path::new(&previous.workdir),
+                    "Select another working folder for this task");
+                store.cancel(&previous.task_id)?;
+                choice.path.clone()
+            } else {
+                PathBuf::from(&previous.workdir)
+            };
+            store.task_directory(&path, object, relocation.as_ref().map(|choice| choice.revision))?;
+            path
+        } else {
+            self.resolve_workdir(req.workdir.as_deref()).await?
+        };
 
         let key = &req.session;
         // Pi files already belong to a scene. Scope the busy slot and cwd binding
@@ -1299,15 +1356,25 @@ impl SubagentManager {
             _ => key.clone(),
         };
         // Serialize spawns per session key for the whole check-and-set window.
+        // Serialise a relocation with both ordinary follow-ups and another move.
+        let _parent_guard = if let Some(previous) = parent.filter(|_|relocation.is_some()) {
+            let key = previous.scene_id.as_ref().map(|scene|format!("{scene}/{}",previous.session))
+                .unwrap_or_else(||previous.session.clone());
+            Some(self.begin_spawn(&key)?)
+        } else { None };
         let _spawn_guard = self.begin_spawn(&runtime_key)?;
+        anyhow::ensure!(!self.owned_tasks(&*self.ledger.lock().await).any(|r|r.status()==LedgerTaskStatus::WaitingApproval
+            && r.session==*key && r.scene_id==req.scene_id), "This session is waiting for a decision");
 
         let builtin_session_file = if builtin && (continuation.is_none() || resume_native) {
             self.builtin_session_path(key, &workdir, req.scene_id.as_deref())
         } else { None };
         if let Some((parent, _)) = continuation.filter(|_| resume_native) {
-            anyhow::ensure!((retry_run && parent.native_session) || builtin_session_file.as_ref().is_some_and(|file| file.is_file()), "原任务的子代理会话已不可用");
+            anyhow::ensure!(relocation.is_some() || (retry_run && parent.native_session) || builtin_session_file.as_ref().is_some_and(|file| file.is_file()), "原任务的子代理会话已不可用");
             let ledger = self.ledger.lock().await;
-            let latest = ledger.tasks.iter().rev().find(|task| task.session == *key && task.scene_id == parent.scene_id
+            anyhow::ensure!(!self.owned_tasks(&ledger).any(|row|row.parent_task_id.as_deref()==Some(&parent.task_id)),
+                "This task already has a continuation");
+            let latest = self.owned_tasks(&ledger).rev().find(|task| task.session == parent.session && task.scene_id == parent.scene_id
                 && task.workdir == parent.workdir && (task.native_session || task.parent_task_id.is_none()))
                 .context("原任务的子代理会话已不可用")?;
             anyhow::ensure!(latest.task_id == parent.task_id, "该会话已有更新的任务，请从 {} 继续", latest.task_id);
@@ -1327,6 +1394,10 @@ impl SubagentManager {
             .ensure_session(&transport, &runtime_key, &workdir, &req)
             .await?;
 
+        if let Some(choice) = &relocation {
+            permissions.context("Managed permissions required")?.task_directory(
+                &workdir, &choice.object, Some(choice.revision))?;
+        }
         // Claim the session under one lock hold: checking `busy_task` and then
         // setting it in two steps would let two parallel spawns both pass.
         let (active_session_id, session_file, image_paths, attachments) = {
@@ -1386,6 +1457,10 @@ impl SubagentManager {
             }
             let record = ledger.tasks.last_mut().expect("task was just inserted");
             record.native_session = task.builtin_session_file.is_some();
+            record.permission_subject = permissions.map(|store| store.subject().to_owned());
+            if record.native_session {
+                record.moved_directory = moved_directory;
+            }
             record.model_selection = receipt.model_selection.clone();
             record.launch = launch.map(|(request_id, fingerprint)| RecordedLaunch { request_id, fingerprint, receipt: receipt.to_json() });
             let keyed = record.launch.is_some();
@@ -1394,8 +1469,8 @@ impl SubagentManager {
                 record.user_message = Some(message.to_string());
                 record.brief_head = parent.brief_head.clone();
             }
-            ledger.touch_session(&runtime_key);
-            if keyed {
+            ledger.touch_session(&self.session_storage_key(&runtime_key));
+            if keyed || relocation.is_some() {
                 let saved = ledger.save();
                 if saved.is_err() { ledger.tasks.pop(); }
                 saved
@@ -1426,7 +1501,7 @@ impl SubagentManager {
             }
             None => self.model_choice(&req),
         };
-        let message = render_prompt(&task, &brief);
+        let message = brief;
         tokio::spawn(async move {
             manager
                 .run_task(
@@ -1439,6 +1514,7 @@ impl SubagentManager {
                     image_paths,
                     input_rx,
                     permit,
+                    access,
                 )
                 .await;
         });
@@ -1571,7 +1647,7 @@ impl SubagentManager {
                     .ledger
                     .lock()
                     .await
-                    .session(key)
+                    .session(&self.session_storage_key(key))
                     .and_then(|s| s.session_file.clone()),
                 budget: None,
                 session_usage: None,
@@ -1675,7 +1751,7 @@ impl SubagentManager {
         {
             let mut ledger = self.ledger.lock().await;
             ledger.upsert_session(
-                &session.key,
+                &self.session_storage_key(&session.key),
                 &session.cwd.display().to_string(),
                 summary.session_file.as_deref(),
             );
@@ -1723,7 +1799,7 @@ impl SubagentManager {
         }
         {
             let mut ledger = self.ledger.lock().await;
-            ledger.upsert_session(&session.key, &session.cwd.display().to_string(), None);
+            ledger.upsert_session(&self.session_storage_key(&session.key), &session.cwd.display().to_string(), None);
             ledger.save_lossy();
         }
         info!(
@@ -1785,13 +1861,15 @@ impl SubagentManager {
         image_paths: Vec<PathBuf>,
         input: Option<mpsc::Receiver<TaskInput>>,
         permit: OwnedSemaphorePermit,
+        access: Option<Arc<crate::tools::exec::TaskAccess>>,
     ) {
         match transport {
             Transport::Daemon(client) => {
+                let message = render_prompt(&task, &message, None);
                 self.run_task_daemon(client, session, task, active_session_id, message, permit)
                     .await
             }
-            Transport::Stdio => self.run_task_stdio(session, task, message, choice, image_paths, input, permit).await,
+            Transport::Stdio => self.run_task_stdio(session, task, message, choice, image_paths, input, permit, None, access).await,
         }
     }
 
@@ -1808,6 +1886,8 @@ impl SubagentManager {
         image_paths: Vec<PathBuf>,
         input: Option<mpsc::Receiver<TaskInput>>,
         permit: OwnedSemaphorePermit,
+        recovery: Option<Value>,
+        access: Option<Arc<crate::tools::exec::TaskAccess>>,
     ) {
         // Rendered progress lines, drained into the session transcript so
         // `portal_subagent_log` keeps working without an event pump.
@@ -1819,6 +1899,20 @@ impl SubagentManager {
             }
         });
 
+        let route=approval::route_key(&choice,&self.model());
+        let suspend = Arc::new(Notify::new());
+        let mut delivery = ledger::Delivery::live(
+            self.clone(), task.clone(), suspend.clone(), route, choice.api_key.as_deref(),
+        );
+        if access.is_some() { delivery.access = access; }
+        let handler = self.approval_handler.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        // Resolve the same proposed directory as the tools. This is only a
+        // prompt hint. Neither the session cwd nor any access grant changes.
+        let message = if recovery.is_some() { message } else {
+            let project = handler.permissions().and_then(|store| delivery.project(store, None).ok().flatten())
+                .map(crate::config::workspace_path_from_canonical);
+            render_prompt(&task, &message, project.as_deref())
+        };
         let mut spec = StdioTask {
             max_turns: task.budget.max_turns,
             max_tokens: task.budget.max_tokens,
@@ -1840,12 +1934,11 @@ impl SubagentManager {
         let mut config = self.portal_config.clone();
         // Task tools use the selected project as their filesystem and execution root.
         config.security.workspace_root = task.workdir.clone();
-        let handler = self.approval_handler.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let scene = task.scene_id.clone();
         let task_id = task.task_id.clone();
         let research_id = scene.as_deref().and_then(|scene| self.session_scope(&task.session_key, &task.workdir, Some(scene)));
         let builtin = input.map(|input| BuiltinRun {
-            profile: choice.profile,
+            profile: choice.profile, recovery,
             task: task.clone(), input, session_file: task.builtin_session_file.clone(), retry: task.retry_run.clone(),
             model_idle_timeout: Duration::from_secs(self.config.model_idle_timeout_secs.get().into()),
         });
@@ -1862,6 +1955,7 @@ impl SubagentManager {
                 _ = pi_daemon::wait_for_deadline(spec.deadline) => return Ok(StdioRun { timed_out: true, ..Default::default() }),
                 bridge = tool_bridge::ToolBridge::start(
                     config, handler, scene, task_id, daemon.agent_dir().join("portal-tools"), research_id,
+                    Some(delivery),
                 ) => bridge?,
             };
             anyhow::ensure!(!starting_task.is_cancelled(), "The subagent was cancelled before startup");
@@ -1877,6 +1971,11 @@ impl SubagentManager {
         // dropping the run, which kills pi (`kill_on_drop`).
         let run = loop {
             tokio::select! {
+                _ = suspend.notified() => {
+                    handle.abort();
+                    let _ = handle.await;
+                    break Err(anyhow::anyhow!("Waiting for authorization"));
+                }
                 joined = &mut handle => {
                     break joined
                         .map_err(|e| anyhow::anyhow!("the subagent task panicked: {e}"))
@@ -1933,6 +2032,14 @@ impl SubagentManager {
             }
         };
 
+        if self.park_if_waiting(&task, &session).await { return; }
+        // A model's final response cannot confirm a missing file receipt.
+        let issue = self.ledger.lock().await.task(&task.task_id).and_then(TaskRecord::creation_error);
+        let (status, outcome) = match issue {
+            Some((failure, error)) if !task.is_cancelled() && (status == TaskStatus::Done || failure == TaskStatus::Interrupted) =>
+                (failure, TaskOutcome { error: Some(error.into()), text: None, ..outcome }),
+            _ => (status, outcome),
+        };
         self.finalize(&session, &task, status, outcome, permit).await;
     }
 
@@ -2219,7 +2326,9 @@ impl SubagentManager {
     ) {
         let mut inner = task.inner.lock().await;
         let cancelled = task.is_cancelled();
-        let status = if cancelled { TaskStatus::Cancelled } else { status };
+        let status = if cancelled && self.ledger.lock().await.task(&task.task_id).is_some_and(|r|r.paused_for_move) {
+            TaskStatus::Interrupted
+        } else if cancelled { TaskStatus::Cancelled } else { status };
         let ended = time::Instant::now();
         let elapsed = ended.saturating_duration_since(task.started_at).as_secs();
         let turns = inner.turns.max(outcome.turns);
@@ -2299,10 +2408,15 @@ impl SubagentManager {
             if suppress_callback {
                 ledger.set_callback_state(&task.task_id, LedgerCallbackState::Suppressed);
             }
-            ledger.prune();
+            ledger.prune(self.handler().permissions().map(|store| store.subject()));
             ledger.save_lossy();
         }
         drop(inner);
+        if let Some(store) = self.handler().permissions() {
+            if let Err(error) = store.cancel(&task.task_id) {
+                warn!(%error, "Cannot discard task permissions");
+            }
+        }
         self.task_finished.send_replace(());
 
         if let Some((callback, payload)) = delivery {
@@ -2322,16 +2436,21 @@ impl SubagentManager {
     fn deliver_result(self: &Arc<Self>, callback: CallbackConfig, task_id: String, payload: Value) {
         let manager = Arc::clone(self);
         tokio::spawn(async move {
-            let delivered = deliver_callback(callback, task_id.clone(), payload).await;
+            use crate::heart_callback::Receipt;
+            let receipt = callback.submit(task_id.clone(), payload).await;
+            let (state, live) = match receipt {
+                Receipt::Accepted => (LedgerCallbackState::Sent, CallbackState::Sent),
+                Receipt::Rejected => (LedgerCallbackState::Failed, CallbackState::Failed),
+                Receipt::Unknown => (LedgerCallbackState::Unconfirmed, CallbackState::Unconfirmed),
+            };
             let saved = {
                 let mut ledger = manager.ledger.lock().await;
-                let state = if delivered { LedgerCallbackState::Sent } else { LedgerCallbackState::Failed };
                 ledger.set_callback_state(&task_id, state);
                 ledger.save()
             };
             let task = manager.tasks.lock().await.get(&task_id).cloned();
             if let Some(task) = task {
-                task.inner.lock().await.callback = if delivered { CallbackState::Sent } else { CallbackState::Failed };
+                task.inner.lock().await.callback = live;
             }
             match saved {
                 Ok(()) => {
@@ -2419,6 +2538,7 @@ impl SubagentManager {
     }
 
     pub(crate) async fn steer_with_images(self: &Arc<Self>, task_id: &str, message: &str, follow_up: bool, images: Vec<work::WorkImage>) -> Result<()> {
+        anyhow::ensure!(self.config.enabled, "Sub-agent execution disabled");
         let message = message.trim();
         if message.is_empty() && images.is_empty() {
             anyhow::bail!("message is empty");
@@ -2467,6 +2587,9 @@ impl SubagentManager {
     /// End a task deliberately. Suppresses the callback (the being is already
     /// here) and hands back the partial result instead.
     pub async fn cancel(self: &Arc<Self>, task_id: &str) -> Result<Value> {
+        if self.cancel_waiting(task_id).await? {
+            return Ok(json!({"task_id":task_id,"status":"cancelled"}));
+        }
         let (task, session) = self.task_and_session(task_id).await?;
         {
             let inner = task.inner.lock().await;
@@ -2557,7 +2680,7 @@ impl SubagentManager {
             let timeout_ms = if task.status().await.is_finished() { 0 } else { timeout_ms };
             (task.transcript(&session).page(offset, limit, timeout_ms).await?, json!(task.status().await.as_str()))
         } else {
-            let status = self.ledger.lock().await.task(task_id).map(TaskRecord::status)
+            let status = self.owned_task(&*self.ledger.lock().await, task_id).map(TaskRecord::status)
                 .with_context(|| format!("unknown task: {task_id}"))?;
             let path = self.config.resolved_state_dir().join(format!("task-{task_id}.log"));
             (transcript::read_task_page(&path, offset, limit).await.context("No saved transcript for this task")?, json!(status))
@@ -2585,7 +2708,7 @@ impl SubagentManager {
                 let mut completed = Vec::new();
                 let mut pending = Vec::new();
                 for task_id in task_ids {
-                    let task = ledger.task(task_id)
+                    let task = self.owned_task(&ledger, task_id)
                         .filter(|task| scene.is_none() || scene == task.scene_id.as_deref())
                         .with_context(|| format!("unknown task in this chat: {task_id}"))?;
                     if task.status().is_open() {
@@ -2626,7 +2749,7 @@ impl SubagentManager {
     pub(crate) async fn read_saved_output(&self, task_id: &str, offset: u64, limit: usize, stream: &str) -> Result<Value> {
         let (status, callback) = {
             let ledger = self.ledger.lock().await;
-            let task = ledger.task(task_id).with_context(|| format!("unknown task: {task_id}"))?;
+            let task = self.owned_task(&ledger, task_id).with_context(|| format!("unknown task: {task_id}"))?;
             (task.status(), task.callback)
         };
         let extension = if stream == "result" {
@@ -2646,7 +2769,7 @@ impl SubagentManager {
     }
 
     pub(crate) async fn task_in_scene(&self, id: &str, scene: &str) -> bool {
-        self.ledger.lock().await.task(id).is_some_and(|task| task.scene_id.as_deref() == Some(scene))
+        self.owned_task(&*self.ledger.lock().await, id).is_some_and(|task| task.scene_id.as_deref() == Some(scene))
     }
 
     /// One task, or the whole picture (PRD §6.2).
@@ -2659,7 +2782,7 @@ impl SubagentManager {
                 }
             }
             let ledger = self.ledger.lock().await;
-            let record = ledger.task(task_id).ok_or_else(|| anyhow::anyhow!("unknown task: {task_id}"))?;
+            let record = self.owned_task(&ledger, task_id).ok_or_else(|| anyhow::anyhow!("unknown task: {task_id}"))?;
             return Ok(json!({
                 "task_id": record.task_id,
                 "session": record.session,
@@ -2835,14 +2958,23 @@ impl SubagentManager {
         }
 
         let state = self.config.resolved_state_dir();
+        let handler = self.handler();
+        let subject = handler.permissions().map(|store| store.subject());
+        self.restore_waiting().await;
         let (changed, pending) = {
             let mut ledger = self.ledger.lock().await;
-            let pending: Vec<_> = ledger.tasks.iter()
-                .filter(|t| !t.status().is_open() && t.callback == Some(LedgerCallbackState::Pending))
+            let pending: Vec<_> = self.owned_tasks(&ledger)
+                .filter(|t| !t.status().is_open()
+                    && t.callback == Some(LedgerCallbackState::Pending))
                 .map(|t| t.task_id.clone()).collect();
             let mut changed = Vec::new();
-            for record in ledger.interrupt_open_tasks("Portal restarted while the task was running")
+            for record in ledger.interrupt_open_tasks("Portal restarted while the task was running", subject)
             {
+                if record.unverified_creation() {
+                    record.result_head = None;
+                    changed.push((record.clone(), String::new(), false));
+                    continue;
+                }
                 // finalize writes the result before committing the ledger. Keep
                 // that file intact even when a restart split the two writes.
                 let path = state.join(format!("task-{}.result", record.task_id));
@@ -2876,11 +3008,14 @@ impl SubagentManager {
                     (!text.is_empty()).then(|| clamp_str(&text, RESULT_HEAD_BYTES));
                 changed.push((record.clone(), text, truncated));
             }
-            if changed.is_empty() && pending.is_empty() { return; }
-            ledger.prune();
-            ledger.save_lossy();
+            if !changed.is_empty() || !pending.is_empty() {
+                ledger.prune(subject);
+                ledger.save_lossy();
+            }
             (changed, pending)
         };
+        self.resume_ready().await;
+        if changed.is_empty() && pending.is_empty() { return; }
         self.task_finished.send_replace(());
 
         for (record, _, _) in &changed {
@@ -2894,7 +3029,7 @@ impl SubagentManager {
             let path = state.join(format!("task-{id}.callback"));
             let entry = tokio::fs::read(path).await.ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
             if let Some(mut entry) = entry.filter(|e| e["destination"] == callback.url && e["payload"]["task_id"] == id) {
-                // Heart deduplicates by source + task_id even if the first ACK was lost.
+                // Retry the original envelope only for the same owner and destination.
                 self.deliver_result(callback.clone(), id, entry["payload"].take());
             } else {
                 let mut ledger = self.ledger.lock().await;
@@ -3060,7 +3195,7 @@ impl SubagentManager {
         {
             let mut ledger = self.ledger.lock().await;
             // Open rows are genuinely interrupted; the next start reconciles them.
-            ledger.prune();
+            ledger.prune(self.handler().permissions().map(|store| store.subject()));
             ledger.save_lossy();
         }
 
@@ -3102,10 +3237,20 @@ impl SubagentManager {
             })
     }
 
+    // Never open a pre-partition session file for a managed account. Its
+    // transcript may contain turns from more than one earlier credential.
+    fn session_storage_key(&self, key: &str) -> String {
+        use sha2::{Digest, Sha256};
+        match self.handler().permissions() {
+            Some(store) => format!("managed/{:x}", Sha256::digest(json!([store.subject(), key]).to_string())),
+            None => key.to_owned(),
+        }
+    }
+
     fn session_scope(&self, key: &str, workdir: &Path, scene: Option<&str>) -> Option<String> {
         use sha2::{Digest, Sha256};
         if key == DEFAULT_SESSION_KEY { return None; }
-        let scope = json!([self.config.resolved_state_dir(), workdir, key, scene.unwrap_or("")]);
+        let scope = json!([self.config.resolved_state_dir(), workdir, self.session_storage_key(key), scene.unwrap_or("")]);
         Some(format!("{:x}", Sha256::digest(scope.to_string())))
     }
 
@@ -3186,17 +3331,18 @@ async fn classify(task: &Arc<TaskState>, outcome: &TaskOutcome, value: &Value) -
 }
 
 /// The prompt a task becomes inside its session (PRD §7.1).
-fn render_prompt(task: &TaskState, brief: &str) -> String {
+fn render_prompt(task: &TaskState, brief: &str, project: Option<&std::path::Path>) -> String {
     let mut limits = Vec::new();
     if task.budget.max_turns > 0 { limits.push(format!("≤{} turns", task.budget.max_turns)); }
     if task.budget.max_tokens > 0 { limits.push(format!("≤{} tokens", task.budget.max_tokens)); }
     if task.budget.timeout_secs > 0 { limits.push(format!("≤{} seconds", task.budget.timeout_secs)); }
     let budget = if limits.is_empty() { String::new() } else { format!("\nBudget: {}", limits.join(", ")) };
     format!(
-        "# Task {} (session {})\nWorking directory: {}{}\n\n{}",
+        "# Task {} (session {})\n{}: {}{}\n\n{}",
         task.task_id,
         task.session_key,
-        task.workdir.display(),
+        if project.is_some() { "Proposed tool working directory (subject to approval)" } else { "Working directory" },
+        project.unwrap_or(&task.workdir).display(),
         budget,
         brief
     )
@@ -3323,7 +3469,7 @@ exit /b 0
             let task = manager.register_task("policy-task".into(), &request.session, &request.brief, &workspace, &request, false, None, None, None).await;
             let permit = manager.running.clone().try_acquire_owned().unwrap();
             let run = time::timeout(Duration::from_secs(20), manager.clone().run_task_stdio(
-                session, task.clone(), request.brief.clone(), manager.model_choice(&request), Vec::new(), None, permit)).await;
+                session, task.clone(), request.brief.clone(), manager.model_choice(&request), Vec::new(), None, permit,None,None)).await;
             let (status, error, turns, total) = {
                 let inner = task.inner.lock().await;
                 (inner.status, inner.error.clone(), inner.turns, inner.usage.total)
@@ -3368,6 +3514,30 @@ exit /b 0
             c.model = SubagentModelConfig::default();
             c.env_passthrough = vec!["PATH".to_string(), "HOME".to_string()];
         })
+    }
+
+    #[tokio::test]
+    async fn stateless_retry_stops_before_replaying_an_unverified_delivery() {
+        let workspace = temp_workspace("unknown-receipt");
+        let manager = unconfigured_manager(&workspace);
+        let id = "sub_unverified";
+        let directory = workspace.join("proj").canonicalize().unwrap();
+        let brief = "create a new report";
+        {
+            let mut ledger = manager.ledger.lock().await;
+            ledger.start_task(id, "scene-42", brief, directory.to_str().unwrap(), Some("scene-main"));
+            ledger.tasks.iter_mut().find(|row| row.task_id == id).unwrap().creations.insert(
+                directory.join("report.txt"), ledger::Creation { sha256: "digest".into(), created: None });
+            ledger.interrupt_open_tasks("restart", None);
+        }
+        let state = manager.config.resolved_state_dir();
+        std::fs::create_dir_all(&state).unwrap();
+        activity::append(&state.join(format!("task-{id}.jsonl")), json!({"kind":"started","input":brief}));
+        let error = manager.retry_work(id, WorkSubmission::default()).await.unwrap_err();
+        assert_eq!(error.to_string(), ledger::VERIFY_CREATION);
+        assert_eq!(manager.ledger.lock().await.tasks.len(), 1);
+        manager.shutdown().await;
+        std::fs::remove_dir_all(workspace).unwrap();
     }
 
     fn write_config(workspace: &Path, body: &str) -> PathBuf {
@@ -3704,12 +3874,15 @@ exit /b 0
                 callback: CallbackState::Pending,
             }),
         };
-        let prompt = render_prompt(&task, "Refactor the auth module");
+        let prompt = render_prompt(&task, "Refactor the auth module", None);
         assert!(prompt.starts_with("# Task sub_1 (session scene-42)"), "{prompt}");
         assert!(prompt.contains("Working directory: /ws/proj"));
         assert!(prompt.contains("≤40 turns"));
         assert!(prompt.contains("≤1800 seconds"));
         assert!(prompt.ends_with("Refactor the auth module"));
+        let external = render_prompt(&task, "Build", Some(std::path::Path::new("/other dir")));
+        assert!(external.contains("subject to approval): /other dir"));
+        assert!(!external.contains("/ws/proj"));
     }
 
     #[test]
@@ -3946,6 +4119,173 @@ exit /b 0
         assert!(!m.status_summary().await["daemon"]["running"]
             .as_bool()
             .unwrap());
+        let _ = std::fs::remove_dir_all(ws);
+    }
+
+    fn scoped_manager(ws: &Path, subject: &str) -> Arc<SubagentManager> {
+        let m = manager_for(ws, |c| c.command = Some(test_shell_command()));
+        let file = ws.join("client");
+        m.set_approval_handler(Arc::new(crate::tools::client::DesktopClientHandler {
+            permissions: Some(crate::permissions::Store::open(&file, subject.to_owned()).unwrap()),
+            endpoint: String::new(),
+            file,
+        }));
+        m
+    }
+
+    #[tokio::test]
+    async fn subject_boundary_covers_queries_wait_and_stored_output() {
+        let ws = temp_workspace("subject-query");
+        let owner = "a".repeat(64);
+        let a = scoped_manager(&ws, &owner);
+        let id = "sub_saved";
+        {
+            let mut ledger = a.ledger.lock().await;
+            ledger.start_task(id, "session", "private", "cwd", Some("room"));
+            ledger.tasks[0].permission_subject = Some(owner.clone());
+            ledger.finish_task(id, LedgerTaskStatus::Done, 1, 1, None);
+            ledger.save().unwrap();
+        }
+        transcript::save_task_text(&ws.join("state/task-sub_saved.result"), "original").await.unwrap();
+        std::fs::write(ws.join("state/task-sub_saved.log"), "log").unwrap();
+        drop(a);
+        for (subject, allowed) in [("b".repeat(64), false), (owner, true)] {
+            let m = scoped_manager(&ws, &subject);
+            let access = [
+                m.task_in_scene(id, "room").await,
+                m.status(Some(id), None, None).await.is_ok(),
+                m.log(id, 0, 32, 0).await.is_ok(),
+                m.read_saved_output(id, 0, 32, "result").await.is_ok(),
+                m.wait(&[id], Duration::ZERO, true, Some("room")).await.is_ok(),
+            ];
+            assert_eq!(access, [allowed; 5]);
+        }
+        let _ = std::fs::remove_dir_all(ws);
+    }
+
+    #[tokio::test]
+    async fn subject_boundary_separates_pi_and_request_receipts() {
+        let ws = temp_workspace("subject-session");
+        let a = scoped_manager(&ws, &"a".repeat(64));
+        let path = |m: &SubagentManager| m.builtin_session_path("common", &ws, Some("room")).unwrap();
+        let original = path(&a);
+        let budget = a.default_budget();
+        drop(a);
+        let b = scoped_manager(&ws, &"b".repeat(64));
+        let other = path(&b);
+        let req = SpawnRequest { brief: String::new(), session: "common".into(), workdir: None,
+            scene_id: Some("room".into()), budget, model: None, thinking: None };
+        {
+            let mut book = b.ledger.lock().await;
+            book.start_task("sub_old", "common", "private", "cwd", Some("room"));
+            book.tasks[0].permission_subject = Some("a".repeat(64));
+            book.tasks[0].launch = Some(RecordedLaunch {
+                request_id: "dispatch".into(), fingerprint: "same".into(), receipt: json!({"task_id":"sub_old"}),
+            });
+            book.save().unwrap();
+        }
+        // Empty brief prevents an actual launch on a cache miss.
+        let launch = || Some(("dispatch".to_owned(), "same".to_owned()));
+        let foreign = b.spawn_submission(req.clone(), Default::default(), launch()).await;
+        drop(b);
+        let restored = scoped_manager(&ws, &"a".repeat(64));
+        let own = restored.spawn_submission(req, Default::default(), launch()).await.unwrap();
+        assert_eq!(own["task_id"], "sub_old");
+        assert_eq!(path(&restored), original);
+        assert_eq!((original == other, foreign.is_ok()), (false, false));
+        drop(restored);
+        let _ = std::fs::remove_dir_all(ws);
+    }
+
+    #[tokio::test]
+    async fn subject_boundary_never_adopts_unowned_legacy_rows() {
+        let ws = temp_workspace("subject-legacy");
+        let m = scoped_manager(&ws, &"b".repeat(64));
+        {
+            let mut ledger = m.ledger.lock().await;
+            ledger.start_task("old", "session", "private", "cwd", Some("room"));
+            ledger.save().unwrap();
+        }
+        m.reconcile().await;
+        let after = Ledger::load(ws.join("state/ledger.json"));
+        assert_eq!(after.task("old").unwrap().status(), LedgerTaskStatus::Running);
+        assert!(m.status(Some("old"), None, None).await.is_err());
+        assert!(!ws.join("state/task-old.result").exists());
+        assert!(!ws.join("state/task-old.callback").exists());
+        drop(m);
+        let _ = std::fs::remove_dir_all(ws);
+    }
+
+    #[tokio::test]
+    async fn callback_recovery_only_consumes_the_original_subjects_receipt() {
+        use std::sync::atomic::AtomicUsize;
+        let ws = temp_workspace("callback-owner");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = calls.clone();
+        let app = axum::Router::new().route("/", axum::routing::post(move || {
+            observed.fetch_add(1, Ordering::SeqCst);
+            async { axum::http::StatusCode::ACCEPTED }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let open = |subject: &str| {
+            let m = manager_for(&ws, |c| c.command = Some(test_shell_command()));
+            let file = ws.join("client");
+            let handler = Arc::new(crate::tools::client::DesktopClientHandler {
+                permissions: Some(crate::permissions::Store::open(&file, subject.to_owned()).unwrap()),
+                endpoint: address.clone(),
+                file,
+            });
+            m.set_approval_handler(handler.clone());
+            m.callback.configure(address.clone(), "fixture".into(), "test".into(), Some(handler));
+            m
+        };
+        let owner = "a".repeat(64);
+        let id = "sub_result";
+        let path = ws.join(format!("state/task-{id}.callback"));
+        let payload = json!({"task_id":id,"result":"ready"});
+        {
+            let m = open(&owner);
+            let mut ledger = m.ledger.lock().await;
+            ledger.start_task(id, "scene", "report", &ws.display().to_string(), None);
+            ledger.tasks.last_mut().unwrap().permission_subject = Some(owner.clone());
+            ledger.finish_task(id, LedgerTaskStatus::Done, 1, 1, None);
+            ledger.start_task("sub_active", "scene", "progress", &ws.display().to_string(), None);
+            let active = ledger.tasks.last_mut().unwrap();
+            active.permission_subject = Some(owner.clone());
+            active.callback = Some(LedgerCallbackState::Suppressed);
+            ledger.save().unwrap();
+            let cfg = m.callback.config().unwrap();
+            m.save_pending_callback(&cfg, id, &payload).await;
+            assert_eq!(cfg.submit(id.into(), payload).await, crate::heart_callback::Receipt::Accepted);
+        }
+        let saved = std::fs::read(&path).unwrap();
+        for (subject, expected) in [("b".repeat(64), LedgerCallbackState::Pending), (owner, LedgerCallbackState::Sent)] {
+            let m = open(&subject);
+            m.reconcile().await;
+            // A detached callback retains the manager until both disk updates finish.
+            let worker = Arc::downgrade(&m);
+            drop(m);
+            time::timeout(Duration::from_secs(5), async {
+                while worker.upgrade().is_some() {
+                    time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+            let restored = Ledger::load(ws.join("state/ledger.json"));
+            assert_eq!(restored.task(id).unwrap().callback, Some(expected));
+            let active = restored.task("sub_active").unwrap();
+            assert_eq!(active.status(), if expected == LedgerCallbackState::Pending {
+                LedgerTaskStatus::Running
+            } else {
+                LedgerTaskStatus::Interrupted
+            });
+            if expected == LedgerCallbackState::Pending {
+                assert_eq!(std::fs::read(&path).unwrap(), saved);
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
+        server.abort();
         let _ = std::fs::remove_dir_all(ws);
     }
 

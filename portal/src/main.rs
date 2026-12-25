@@ -31,6 +31,7 @@ mod protocol;
 mod relay_client;
 mod single_instance;
 mod subagent;
+mod permissions;
 mod tools;
 mod upgrade;
 #[cfg(any(windows, target_os = "macos"))]
@@ -252,7 +253,7 @@ async fn run() -> Result<()> {
     if let Some(Commands::SandboxRun { payload }) = &cli.command {
         match windows_sandbox::run_payload(payload) {
             Ok(code) => std::process::exit(code as i32),
-            Err(error) => { eprintln!("Windows sandbox failed (no fallback): {error:#}"); std::process::exit(126); }
+            Err(error) => { eprintln!("{} {error:#}", sandbox::WINDOWS_FAILURE); std::process::exit(126); }
         }
     }
     if std::env::var_os("HEART_PORTAL_EXTERNAL_TOOL").is_some() {
@@ -568,7 +569,16 @@ async fn run() -> Result<()> {
     let _single_instance =
         single_instance::acquire(Some(&instance_identity)).map_err(|e| anyhow::anyhow!(e))?;
 
-    config.prepare_workspace()?;
+    // A Desktop workspace override leaves an imported configuration intact.
+    let managed_workspace=std::env::var("HEART_PORTAL_CLIENT_MANAGED").as_deref() == Ok("1");
+    if managed_workspace {
+        if let Some(root) = std::env::var_os("HEART_PORTAL_WORKSPACE") {
+            let path = std::path::PathBuf::from(root);
+            anyhow::ensure!(path.is_absolute() && path.is_dir(), "Invalid Desktop workspace");
+            config.security.workspace_root = path;
+        }
+    }
+    if managed_workspace { config.resolve_workspace()?; } else { config.prepare_workspace()?; }
     info!(
         "Workspace ready: {}",
         config.security.workspace_root.display()
@@ -621,25 +631,32 @@ async fn run() -> Result<()> {
         connect_link.as_deref(),
     ) {
         if let Ok(mut endpoint) = url::Url::parse(link) {
-            let policy_key = if std::env::var("HEART_PORTAL_CLIENT_MANAGED").as_deref() == Ok("1") {
-                endpoint.query_pairs().find(|(key, token)| key == "token" && !token.is_empty())
-                    .map(|(_, token)| ring::hmac::Key::new(ring::hmac::HMAC_SHA256, token.as_bytes()))
-            } else { None };
             endpoint.set_query(None);
             endpoint.set_fragment(None);
             tool_host = tool_host.with_client_handler(std::sync::Arc::new(
                 tools::client::DesktopClientHandler {
+                    permissions: if std::env::var("HEART_PORTAL_CLIENT_MANAGED").as_deref() == Ok("1") {
+                        std::env::var("HEART_PORTAL_PERMISSION_SUBJECT").ok()
+                            .map(|subject| {
+                                let mut store = permissions::Store::open(std::path::Path::new(&file), subject)?;
+                                if let Ok(pin) = std::env::var("HEART_PORTAL_SHARED_WORKSPACE") {
+                                    if !pin.is_empty() { store.share_workspace(&config.security.workspace_root, &pin)?; }
+                                }
+                                store.device_place = effective_name.clone();
+                                store.bind_workspace(&config.security.workspace_root)
+                            }).transpose()?
+                    } else { None },
                     file: file.into(),
-                    policy_key,
                     endpoint: endpoint.as_str().trim_end_matches('/').to_string(),
                 },
             ));
         }
     }
 
+    let refresh_kits = tool_host.initialize_local_tools().await;
     let _work_server = subagent::work::start(tool_host.clone()).await?;
 
-    if config.kits_enabled {
+    if refresh_kits {
         tool_host.start_kit_refresh_task();
         info!("Kit manifest and .env hot-reload started (every 5s)");
     }
@@ -1331,7 +1348,7 @@ async fn handle_request(
             info!("⚡ {} called", tool_name);
 
             let result = tool_host
-                .call_with_scene(tool_name, arguments, scene_id)
+                .call_from_rpc(tool_name, arguments, scene_id, &request.params["_meta"], id.unwrap_or_default())
                 .await;
             let elapsed = start.elapsed();
 
@@ -1346,7 +1363,9 @@ async fn handle_request(
                         false
                     });
                     if is_error {
-                        warn!("⚡ {} → error ({:?})", tool_name, elapsed);
+                        warn!(tool=tool_name, rpc=?id, exit_code=?value["exit_code"].as_i64(),
+                            reason=tools::failure_kind(value["content"][0]["text"].as_str().unwrap_or_default()),
+                            ?elapsed, "Relay tool returned an error");
                     } else {
                         info!("⚡ {} → ok ({:?})", tool_name, elapsed);
                     }
@@ -1359,6 +1378,7 @@ async fn handle_request(
                 }
                 Err(e) => {
                     warn!(
+                        rpc=?id, reason=tools::failure_kind(&e.to_string()),
                         "⚡ {} → fail ({:?}); details returned to caller",
                         tool_name, elapsed
                     );

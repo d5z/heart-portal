@@ -68,7 +68,14 @@ pub(super) fn read(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
 
 /// A path check cannot establish which other names refer to a hard-linked object.
 pub(super) fn read_single_link(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+    read_single_link_checked(path, limit, |_| Ok(()))
+}
+
+pub(super) fn read_single_link_checked(
+    path: &Path, limit: usize, check: impl FnOnce(&File) -> io::Result<()>,
+) -> io::Result<Vec<u8>> {
     let file = open(path)?;
+    check(&file)?;
     #[cfg(unix)]
     let links = {
         use std::os::unix::fs::MetadataExt;

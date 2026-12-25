@@ -95,9 +95,22 @@ impl KitJob {
         Ok((child, job))
     }
 
+    pub fn empty(&self) -> bool {
+        use windows_sys::Win32::System::JobObjects::{
+            QueryInformationJobObject, JobObjectBasicAccountingInformation, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        };
+        let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        let ok = unsafe {
+            QueryInformationJobObject(self.0.as_raw_handle(), JobObjectBasicAccountingInformation,
+                (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                std::mem::size_of_val(&info) as u32, std::ptr::null_mut())
+        };
+        ok != 0 && info.ActiveProcesses == 0
+    }
+
     pub fn terminate(&self) {
-        unsafe {
-            TerminateJobObject(self.0.as_raw_handle(), 1);
+        if unsafe { TerminateJobObject(self.0.as_raw_handle(), 1) } == 0 {
+            tracing::warn!(error=%std::io::Error::last_os_error(), "Job termination failed");
         }
     }
 }

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{ffi::c_void, os::windows::{ffi::OsStrExt, io::{AsRawHandle, FromRawHandle, OwnedHandle}}, path::{Path, PathBuf}, ptr::{null, null_mut}};
 use windows_sys::Win32::{Foundation::*, Security::{*, Authorization::*, Isolation::*},
-    Storage::FileSystem::*, System::{Console::*, JobObjects::*, SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE}, Threading::*}};
+    Storage::FileSystem::*, System::{Console::*, JobObjects::*, SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, SECURITY_DESCRIPTOR_REVISION}, Threading::*}};
 
 struct AclLock(OwnedHandle);
 impl AclLock {
@@ -58,6 +58,15 @@ pub async fn cancel(pid: u32) -> bool {
     }
 }
 
+// OS facts used by installers and native build tools. The helper and its
+// isolated child both start with an empty environment. Never forward host
+// PATH, profile, application data or credentials to the child.
+pub(crate) const SYSTEM_ENV: &[&str] = &[
+    "PROCESSOR_ARCHITECTURE", "PROCESSOR_ARCHITEW6432", "SystemDrive",
+    "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432",
+    "CommonProgramFiles", "CommonProgramFiles(x86)", "CommonProgramW6432",
+];
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request { pub root: PathBuf, pub cwd: PathBuf, pub source: String, pub powershell: bool,
@@ -67,7 +76,7 @@ fn check(ok: i32, label: &str) -> Result<()> {
     if ok == 0 { return Err(std::io::Error::last_os_error()).context(label.to_owned()); } Ok(())
 }
 
-struct Profile { sid: *mut c_void, acls: Vec<SavedAcl>, modified: bool, standing: bool }
+struct Profile { sid: *mut c_void, acls: Vec<SavedAcl>, modified: bool, standing: bool, launched: Option<PathBuf> }
 struct Capability(*mut c_void);
 impl Capability {
     fn named(name: &str) -> Result<Self> {
@@ -103,22 +112,36 @@ impl Profile {
             anyhow::ensure!(derive >= 0 && !sid.is_null(), "CreateAppContainerProfile failed: {hr:#x}");
         }
         anyhow::ensure!(!sid.is_null(), "CreateAppContainerProfile returned no SID");
-        Ok(Self { sid, acls: vec![], modified: false, standing: false })
+        Ok(Self { sid, acls: vec![], modified: false, standing: false, launched: None })
     }
-    fn capture(&mut self, path: &Path) -> Result<()> {
-        self.acls.push(SavedAcl::open(path)?);
+    fn prepare_entry(&mut self, mut acl: SavedAcl, directory: bool, access: u32) -> Result<()> {
+        // A shared file's DACL belongs to every alias. Do not touch it, even
+        // through parent inheritance. Never run with a pre-existing grant on it.
+        if acl.shared {
+            anyhow::ensure!(!acl_has_grant(acl.dacl, self.sid, 0), "Shared file already has sandbox access");
+            return Ok(());
+        }
+        let root = self.acls[0].handle.as_ref().unwrap().as_raw_handle();
+        drop(acl.reopen(root).context("Sandbox requires file-ID based ACL restoration")?);
+        if access == 0 { acl.restrict(self.sid, true)?; }
+        else { acl.grant(self.sid, access, directory)?; }
+        // Keep the rollback descriptor and NTFS ID, not one open handle per file.
+        acl.handle = None;
+        self.acls.push(acl);
         Ok(())
     }
 }
 impl Drop for Profile {
     fn drop(&mut self) {
-        // Parents first: remove inheritable grants from new descendants before
-        // restoring existing children's original inheritance settings. File IDs
-        // keep cleanup valid when an ordinary file/directory has been renamed.
         let root = self.acls.first().and_then(|acl| acl.handle.as_ref()).map(|h| h.as_raw_handle());
         if self.modified && !self.standing {
+            // Restore by ID only. Parent ACL propagation could change unrelated
+            // hard links or follow directory links added while the command ran.
             for acl in &self.acls {
                 if let Err(error) = acl.restore(root) { eprintln!("Sandbox ACL cleanup failed: {error:#}"); }
+            }
+            if let Some(path) = &self.launched {
+                if let Err(error) = remove_inherited(path, self.sid) { eprintln!("Sandbox ACL cleanup failed: {error:#}"); }
             }
         }
         // The profile is deliberately retained with its workspace capability
@@ -128,7 +151,7 @@ impl Drop for Profile {
     }
 }
 
-struct SavedAcl { handle: Option<OwnedHandle>, id: i64, descriptor: *mut c_void, dacl: *mut ACL, protected: bool, auto_inherited: bool, reparse: bool }
+struct SavedAcl { handle: Option<OwnedHandle>, id: i64, descriptor: *mut c_void, dacl: *mut ACL, protected: bool, auto_inherited: bool, reparse: bool, shared: bool }
 impl SavedAcl {
     fn open(path: &Path) -> Result<Self> {
         // Never follow reparse points while changing security descriptors.
@@ -141,11 +164,12 @@ impl SavedAcl {
         let code = unsafe { GetSecurityInfo(handle.as_raw_handle(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
             null_mut(), null_mut(), &mut dacl, null_mut(), &mut descriptor) };
         anyhow::ensure!(code == 0, "Read sandbox ACL failed: {code}");
-        let mut saved = Self { handle: Some(handle), id: 0, descriptor, dacl, protected: false, auto_inherited: false, reparse: false };
+        let mut saved = Self { handle: Some(handle), id: 0, descriptor, dacl, protected: false, auto_inherited: false, reparse: false, shared: false };
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         check(unsafe { GetFileInformationByHandle(saved.handle.as_ref().unwrap().as_raw_handle(), &mut info) }, "Read sandbox file identity")?;
         saved.id = (((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64) as i64;
         saved.reparse = info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+        saved.shared = info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 && info.nNumberOfLinks > 1;
         anyhow::ensure!(!dacl.is_null(), "Refusing workspace with a NULL DACL");
         let mut control = 0; let mut revision = 0;
         check(unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) }, "Read ACL inheritance")?;
@@ -153,22 +177,16 @@ impl SavedAcl {
         saved.auto_inherited = control & SE_DACL_AUTO_INHERITED != 0;
         Ok(saved)
     }
-    fn apply(&self, dacl: *mut ACL, flags: u32) -> Result<()> {
-        if self.reparse {
-            return self.apply_kernel(self.handle.as_ref().unwrap().as_raw_handle(), true);
-        }
-        Self::apply_handle(self.handle.as_ref().unwrap().as_raw_handle(), dacl, flags)
-    }
-    fn apply_handle(handle: HANDLE, dacl: *mut ACL, flags: u32) -> Result<()> {
-        // Pass a scratch ACL to the propagation API, keeping the captured
-        // descriptor immutable for exact restoration.
-        let size = unsafe { (*dacl).AclSize as usize };
-        let mut copy = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
-        unsafe { std::ptr::copy_nonoverlapping(dacl.cast::<u8>(), copy.as_mut_ptr().cast::<u8>(), size); }
-        let code = unsafe { SetSecurityInfo(handle, SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION | flags, null_mut(), null_mut(), copy.as_mut_ptr().cast(), null_mut()) };
-        anyhow::ensure!(code == 0, "Apply sandbox ACL failed: {code}");
-        Ok(())
+    fn apply(&self, dacl: *mut ACL, protected: bool) -> Result<()> {
+        // SetSecurityInfo recursively rewrites descendants, including hard links
+        // to files outside the project. Set only this open object. Inheritable
+        // ACEs still apply when the command creates new children.
+        let mut sd = SECURITY_DESCRIPTOR::default();
+        let descriptor = (&mut sd as *mut SECURITY_DESCRIPTOR).cast();
+        check(unsafe { InitializeSecurityDescriptor(descriptor, SECURITY_DESCRIPTOR_REVISION) }, "Initialize sandbox ACL")?;
+        check(unsafe { SetSecurityDescriptorDacl(descriptor, 1, dacl, 0) }, "Build sandbox descriptor")?;
+        check(unsafe { SetSecurityDescriptorControl(descriptor, SE_DACL_PROTECTED, if protected { SE_DACL_PROTECTED } else { 0 }) }, "Protect sandbox descriptor")?;
+        check(unsafe { SetKernelObjectSecurity(self.handle.as_ref().unwrap().as_raw_handle(), DACL_SECURITY_INFORMATION, descriptor) }, "Apply sandbox ACL")
     }
     fn grant(&self, sid: *mut c_void, access: u32, inherit: bool) -> Result<()> {
         // Stable workspace SIDs make preparation idempotent after a deleted
@@ -191,11 +209,11 @@ impl SavedAcl {
         let mut new = null_mut();
         let code = unsafe { SetEntriesInAclW(entries.len() as u32, entries.as_ptr(), self.dacl, &mut new) };
         anyhow::ensure!(code == 0, "Build sandbox ACL failed: {code}");
-        let result = self.apply(new, PROTECTED_DACL_SECURITY_INFORMATION);
+        let result = self.apply(new, true);
         unsafe { LocalFree(new.cast()); }
         result
     }
-    fn deny(&self, sid: *mut c_void) -> Result<()> {
+    fn restrict(&self, sid: *mut c_void, deny_access: bool) -> Result<()> {
         // A stable workspace SID may already have arrived through an
         // inheritable grant before this path was created. Build a filtered ACL
         // so inherited allow entries for that SID cannot survive alongside the
@@ -215,6 +233,7 @@ impl SavedAcl {
             };
             if !same_sid { check(unsafe { AddAce(acl, ACL_REVISION, u32::MAX, ace, header.AceSize as u32) }, "Copy boundary ACL entry")?; }
         }
+        if !deny_access { return self.apply(acl, self.protected); }
         let deny = EXPLICIT_ACCESS_W {
             grfAccessPermissions: FILE_ALL_ACCESS,
             grfAccessMode: DENY_ACCESS,
@@ -225,7 +244,7 @@ impl SavedAcl {
         let mut denied = null_mut();
         let code = unsafe { SetEntriesInAclW(1, &deny, acl, &mut denied) };
         anyhow::ensure!(code == 0, "Add sandbox boundary deny failed: {code}");
-        let result = self.apply(denied, PROTECTED_DACL_SECURITY_INFORMATION);
+        let result = self.apply(denied, true);
         unsafe { LocalFree(denied.cast()); }
         result
     }
@@ -242,14 +261,7 @@ impl SavedAcl {
         check(unsafe { SetKernelObjectSecurity(handle, DACL_SECURITY_INFORMATION, descriptor) }, "Restore original sandbox ACL")
     }
     fn restore(&self, root: Option<HANDLE>) -> Result<()> {
-        let flags = if self.protected { PROTECTED_DACL_SECURITY_INFORMATION } else { UNPROTECTED_DACL_SECURITY_INFORMATION };
-        let restore = |handle| -> Result<()> {
-            // First propagate removal to new descendants. Then restore the
-            // captured descriptor verbatim without rebuilding inherited ACEs
-            // from a possibly renamed parent.
-            if !self.reparse { Self::apply_handle(handle, self.dacl, flags)?; }
-            self.apply_kernel(handle, self.protected)
-        };
+        let restore = |handle| self.apply_kernel(handle, self.protected);
         if let Some(handle) = &self.handle { return restore(handle.as_raw_handle()); }
         let handle = match self.reopen(root.context("Missing sandbox root handle")?) {
             Ok(handle) => handle,
@@ -275,8 +287,69 @@ impl SavedAcl {
 }
 impl Drop for SavedAcl { fn drop(&mut self) { unsafe { LocalFree(self.descriptor); } } }
 
+// Newly created objects have no rollback record. Remove just the package
+// ACEs, never rewrite shared files or descend through a reparse point.
+fn remove_inherited(root: &Path, sid: *mut c_void) -> Result<()> {
+    let mut pending = vec![root.to_owned()];
+    while let Some(folder) = pending.pop() {
+        for entry in std::fs::read_dir(folder)? {
+            let entry = entry?;
+            let path = entry.path();
+            let acl = SavedAcl::open(&path)?;
+            if !acl.shared && acl_has_grant(acl.dacl, sid, 0) { acl.restrict(sid, false)?; }
+            if !acl.reparse && entry.file_type()?.is_dir() { pending.push(path); }
+        }
+    }
+    Ok(())
+}
+
 const WORKSPACE_GRANT: u32 = 0x001201bf;
+const WRITABLE: u32 = WORKSPACE_GRANT | DELETE;
 const RUNTIME_GRANT: u32 = 0x001200a9;
+
+// Visit directories bottom-up, keeping handles only for the ancestors of
+// the current entry. Do not allow moving a directory containing a boundary.
+fn prepare_workspace(profile: &mut Profile, root: &Path, protected: &[PathBuf], cancel: HANDLE) -> Result<()> {
+    struct Folder {
+        entries: std::fs::ReadDir,
+        acl: Option<SavedAcl>,
+        children: u32,
+        boundary: bool,
+    }
+    profile.acls.push(SavedAcl::open(root)?);
+    profile.modified = true;
+    let mut stack = vec![Folder {
+        entries: std::fs::read_dir(root)?, acl: None, children: WRITABLE, boundary: true,
+    }];
+    while let Some(parent) = stack.last_mut() {
+        anyhow::ensure!(unsafe { WaitForSingleObject(cancel, 0) } != WAIT_OBJECT_0, "Sandbox cancelled before execution");
+        let Some(entry) = parent.entries.next() else {
+            let folder = stack.pop().unwrap();
+            if let Some(acl) = folder.acl {
+                let access = if folder.boundary { folder.children & !DELETE } else { folder.children };
+                profile.prepare_entry(acl, true, access)?;
+                if folder.boundary { stack.last_mut().unwrap().boundary = true; }
+            }
+            continue;
+        };
+        let entry = entry?;
+        let path = entry.path();
+        let acl = SavedAcl::open(&path).context("Inspect workspace entry")?;
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        let access = if acl.shared || acl.reparse || parent.children == 0 || protected.contains(&path)
+            || crate::sensitive_paths::is_secret_name(&name) { 0 }
+            else if matches!(name.as_str(), ".git" | ".codex" | ".agents" | "portal.toml" | "desktop-portal.toml" | "mcp.toml") { RUNTIME_GRANT }
+            else { parent.children };
+        let boundary = access != WRITABLE;
+        if boundary { parent.boundary = true; }
+        if !acl.reparse && entry.file_type()?.is_dir() {
+            stack.push(Folder { entries: std::fs::read_dir(path)?, acl: Some(acl), children: access, boundary });
+        } else {
+            profile.prepare_entry(acl, false, access)?;
+        }
+    }
+    profile.acls[0].grant(profile.sid, WORKSPACE_GRANT, true)
+}
 
 fn acl_has_grant(dacl: *mut ACL, sid: *mut c_void, required: u32) -> bool {
     if dacl.is_null() { return false; }
@@ -327,12 +400,14 @@ fn boundary_paths(root: &Path, protected_paths: &[PathBuf], sid: *mut c_void) ->
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
             let sensitive = crate::sensitive_paths::is_secret_name(&name) || protected_paths.contains(&path);
-            let metadata = std::fs::symlink_metadata(&path)?;
-            if sensitive {
+            use std::os::windows::fs::MetadataExt;
+            let metadata = entry.metadata()?;
+            let reparse = metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+            if sensitive || reparse {
                 let acl = SavedAcl::open(&path)?;
-                if acl_has_grant(acl.dacl, sid, WORKSPACE_GRANT) { result.push(path.clone()); }
+                if acl_has_grant(acl.dacl, sid, 0) { result.push(path.clone()); }
             }
-            if metadata.is_dir() && !matches!(name.as_str(), ".portal-runtime" | "node_modules" | ".venv" | "__pycache__") {
+            if metadata.is_dir() && !reparse {
                 directories.push(path);
             }
         }
@@ -403,82 +478,36 @@ pub fn run(request: &Request) -> Result<u32> {
         // otherwise a newly-created secret path could bypass the deny pass.
         if cache_ready && !boundary_paths(&root, &protected_paths, profile.sid)?.is_empty() { cache_ready = false; }
     }
-    let mut objects = vec![(root.clone(), true, WORKSPACE_GRANT)]; // root cannot be moved
-    let mut boundaries = protected_paths.clone();
-    let mut secret_boundaries = Vec::new();
     if !cache_ready {
-      let mut directories = vec![(root.clone(), false)];
-      while let Some((directory, protected)) = directories.pop() {
-        for entry in std::fs::read_dir(directory)? {
-            let entry = entry?; let path = entry.path();
-            use std::os::windows::fs::MetadataExt;
-            let metadata = std::fs::symlink_metadata(&path)?;
-            anyhow::ensure!(objects.len() < 20000, "Workspace exceeds sandbox ACL budget; select a smaller workspace");
-            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            let secret_name = crate::sensitive_paths::is_secret_name(&name);
-            let hidden = secret_name || protected_paths.contains(&path);
-            let reparse = metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
-            if metadata.is_file() && !reparse {
-                let file = std::fs::File::open(&path)?;
-                let mut info = BY_HANDLE_FILE_INFORMATION::default();
-                check(unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) }, "Inspect sandbox file links")?;
-                // A hard link shares its security descriptor with paths outside
-                // the workspace. Do not change even its inheritance flags.
-                anyhow::ensure!(info.nNumberOfLinks == 1, "Sandbox workspace contains a hardlinked file; remove the alias before running commands");
+        prepare_workspace(&mut profile, &root, &protected_paths, cancel.as_raw_handle())?;
+        if let Some(runtime) = &task_environment.runtime {
+            anyhow::ensure!(!runtime.root.starts_with(&root), "Bundled runtime must be outside the writable workspace");
+            // As in the workspace, snapshot and apply children before their parent.
+            // The runtime may live on another volume, so retain its own handles.
+            for entry in walkdir::WalkDir::new(&runtime.root).follow_links(false).contents_first(true) {
+                if unsafe { WaitForSingleObject(cancel.as_raw_handle(), 0) } == WAIT_OBJECT_0 { return Ok(137); }
+                let entry = entry.context("Inspect bundled runtime")?;
+                let acl = SavedAcl::open(entry.path())?;
+                anyhow::ensure!(!acl.reparse, "Bundled runtime must contain ordinary files");
+                acl.grant(profile.sid, RUNTIME_GRANT, entry.file_type().is_dir())?;
+                profile.acls.push(acl);
             }
-            let protected = protected || protected_paths.contains(&path)
-                || matches!(name.as_str(), ".git" | ".codex" | ".agents" | "portal.toml" | "desktop-portal.toml" | "mcp.toml");
-            if secret_name { secret_boundaries.push(path.clone()); }
-            let secret_tree = secret_boundaries.iter().any(|boundary| path.starts_with(boundary));
-            let access = if hidden || reparse || secret_tree { 0 } else if protected { 0x001200a9 } else { 0x001301bf };
-            if protected || access == 0 { boundaries.push(path.clone()); }
-            objects.push((path.clone(), metadata.is_dir(), access));
-            if metadata.is_dir() && !reparse { directories.push((path, protected || hidden)); }
         }
-      }
-      let workspace_objects = objects.len();
-      if let Some(runtime) = &task_environment.runtime {
-          anyhow::ensure!(!runtime.root.starts_with(&root), "Bundled runtime must be outside the writable workspace");
-          // Grant this invocation read/execute only. Keep handles for this separate
-          // tree so cleanup also works when it lives on another volume.
-          for entry in walkdir::WalkDir::new(&runtime.root).follow_links(false) {
-              let entry = entry.context("Inspect bundled runtime")?;
-              let metadata = entry.metadata()?;
-              anyhow::ensure!(!metadata.file_type().is_symlink(), "Bundled runtime must contain ordinary files");
-              objects.push((entry.path().to_owned(), metadata.is_dir(), RUNTIME_GRANT));
-          }
-      }
-      // Protect every existing child from inheritance BEFORE granting inheritable
-      // access on ordinary directories. New objects can inherit the package SID,
-      // while metadata, secrets and junctions never receive that grant.
-      // Capture all descriptors before changing any inheritance settings.
-      for (path, _, _) in &objects { profile.capture(path)?; }
-      let root_handle = profile.acls[0].handle.as_ref().unwrap().as_raw_handle();
-      for acl in profile.acls.iter().take(workspace_objects) { drop(acl.reopen(root_handle).context("Sandbox requires file-ID based ACL restoration")?); }
-      if unsafe { WaitForSingleObject(cancel.as_raw_handle(), 0) } == WAIT_OBJECT_0 { return Ok(137); }
-      profile.modified = true;
-      for acl in &profile.acls { acl.apply(acl.dacl, PROTECTED_DACL_SECURITY_INFORMATION)?; }
-      for ((path, directory, access), acl) in objects.iter().zip(&profile.acls) {
-          let mut access = *access;
-          // DELETE on an ancestor can move protected contents without opening them.
-          if *directory && boundaries.iter().any(|p| p.starts_with(path)) { access &= !DELETE; }
-          if access != 0 { acl.grant(profile.sid, access, *directory)?; }
-          else { acl.deny(profile.sid)?; }
-      }
-      // Open descendant handles can block directory renames on Windows even with
-      // FILE_SHARE_DELETE. Retain only the immovable root and restore by file ID.
-      for acl in profile.acls.iter_mut().take(workspace_objects).skip(1) { acl.handle = None; }
-      if unsafe { WaitForSingleObject(cancel.as_raw_handle(), 0) } == WAIT_OBJECT_0 { return Ok(137); }
-      std::fs::write(cache_marker(&root), runtime_root.map(|path| path.to_string_lossy().into_owned()).unwrap_or_default())
-          .context("Write sandbox ACL cache marker")?;
-      profile.standing = true;
     }
-    drop(acl_lock);
     let system = PathBuf::from(std::env::var_os("SystemRoot").context("SystemRoot unavailable")?);
     let exe = if request.powershell { system.join(r"System32\WindowsPowerShell\v1.0\powershell.exe") } else { system.join(r"System32\cmd.exe") };
     let source = if request.powershell {
-        let script = format!("try {{ Import-Module Microsoft.PowerShell.Management,Microsoft.PowerShell.Utility -ErrorAction Stop; New-PSDrive -Name Workspace -PSProvider FileSystem -Root '{}' -ErrorAction Stop | Out-Null; Set-Location Workspace:\\ -ErrorAction Stop }} catch {{ [Console]::Error.WriteLine($_.ToString()); exit 126 }};\n{}", cwd_native.replace('\'', "''"), request.source);
-        format!("\"{}\" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {}", exe.display(),
+        // Match the approved root and actual process cwd. Mounting cwd itself
+        // at the drive root makes PowerShell clamp ".." to the subdirectory.
+        let drive = crate::config::workspace_path_from_canonical(root.clone());
+        let literal = |path: &Path| -> Result<String> {
+            Ok(path.to_str().context("Invalid PowerShell path")?.replace('\'', "''"))
+        };
+        let script = format!("try {{ Import-Module Microsoft.PowerShell.Management,Microsoft.PowerShell.Utility -ErrorAction Stop; New-PSDrive -Name Workspace -PSProvider FileSystem -Root '{}' -ErrorAction Stop | Out-Null; Set-Location -LiteralPath 'Workspace:\\{}' -ErrorAction Stop }} catch {{ [Console]::Error.WriteLine($_.ToString()); exit 126 }};\n{}", literal(&drive)?, literal(cwd.strip_prefix(&root)?)?, request.source);
+        // Windows PowerShell forces CLIXML on redirected stderr for
+        // -EncodedCommand even with -OutputFormat Text. Transport the same
+        // UTF-16 payload as data and dot-source it to preserve explicit exits.
+        format!("\"{}\" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \". ([ScriptBlock]::Create([Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('{}'))))\"", exe.display(),
             crate::exec_policy::powershell_encoded_command(&script))
     } else { format!("\"{}\" /D /S /C \"{}\"", exe.display(), request.source) };
     let mut command = wide(source);
@@ -507,6 +536,11 @@ pub fn run(request: &Request) -> Result<u32> {
     // No credentials, client capability paths, proxy configuration or host PATH.
     let mut environment = std::collections::BTreeMap::new();
     for (key, value) in task_environment.variables { environment.insert(key.to_uppercase(), value); }
+    for &key in SYSTEM_ENV {
+        if let Ok(value) = std::env::var(key) {
+            environment.insert(key.to_ascii_uppercase(), value);
+        }
+    }
     environment.insert("SYSTEMROOT".into(), system.display().to_string());
     environment.insert("WINDIR".into(), system.display().to_string());
     environment.insert("COMSPEC".into(), system.join(r"System32\cmd.exe").display().to_string());
@@ -541,10 +575,19 @@ pub fn run(request: &Request) -> Result<u32> {
         check(unsafe { GetTokenInformation(token.as_raw_handle(), TokenIsAppContainer,
             (&mut is_container as *mut u32).cast(), 4, &mut size) }, "Verify AppContainer token")?;
         anyhow::ensure!(is_container == 1, "Process is not an AppContainer");
+        if !cache_ready {
+            if let Some(runtime) = runtime_root {
+                std::fs::write(cache_marker(&root), runtime.to_string_lossy().as_bytes())
+                    .context("Write sandbox ACL cache marker")?;
+            }
+        }
         anyhow::ensure!(unsafe { ResumeThread(thread.as_raw_handle()) } == 1, "Cannot resume sandbox process");
+        profile.launched = Some(root.clone());
+        profile.standing = runtime_root.is_some();
         Ok(())
     })();
     if let Err(error) = initialized { unsafe { TerminateProcess(process.as_raw_handle(), 126); } return Err(error); }
+    if profile.standing { drop(acl_lock); }
     let handles = [cancel.as_raw_handle(), process.as_raw_handle()];
     let completed = unsafe { WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, INFINITE) };
     if completed == WAIT_OBJECT_0 {

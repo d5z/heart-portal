@@ -49,6 +49,10 @@ impl McpClient {
         Ok(Self { connections })
     }
 
+    pub(crate) fn abort_server(&self, name:&str) {
+        if let Some(connection)=self.connections.get(name) { connection.abort(); }
+    }
+
     pub fn abort(&self) {
         for connection in self.connections.values() {
             connection.abort();
@@ -99,6 +103,7 @@ impl McpClient {
         server_name: &str,
         tool_name: &str,
         arguments: Value,
+        can_submit: impl FnOnce() -> bool + Send,
     ) -> Result<Value> {
         let connection = self
             .connections
@@ -111,7 +116,7 @@ impl McpClient {
         );
 
         connection
-            .call_tool(tool_name, arguments)
+            .call_tool(tool_name, arguments, can_submit)
             .await
             .with_context(|| {
                 format!(
