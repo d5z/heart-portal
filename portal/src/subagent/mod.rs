@@ -4360,7 +4360,13 @@ exit /b 0
             }
             if let Some(task) = &task { assert_eq!(task.inner.lock().await.callback, CallbackState::Pending); }
             respond.notify_one();
-            let expected = if code.is_success() { LedgerCallbackState::Sent } else { LedgerCallbackState::Failed };
+            let (expected, live, attempts) = match code {
+                StatusCode::OK => (LedgerCallbackState::Sent, CallbackState::Sent, 1),
+                StatusCode::UNAUTHORIZED => (LedgerCallbackState::Failed, CallbackState::Failed, 1),
+                // Exhausting retries does not establish whether Heart accepted the result.
+                StatusCode::SERVICE_UNAVAILABLE => (LedgerCallbackState::Unconfirmed, CallbackState::Unconfirmed, 3),
+                _ => unreachable!(),
+            };
             time::timeout(Duration::from_secs(10), async {
                 loop {
                     if m.ledger.lock().await.task("sub_result").unwrap().callback == Some(expected)
@@ -4370,10 +4376,10 @@ exit /b 0
             }).await.unwrap();
             assert_eq!(Ledger::load(ledger_path).task("sub_result").unwrap().callback, Some(expected));
             if let Some(task) = task {
-                assert_eq!(task.inner.lock().await.callback, if code.is_success() { CallbackState::Sent } else { CallbackState::Failed });
+                assert_eq!(task.inner.lock().await.callback, live);
                 assert_eq!(task.inner.lock().await.status, TaskStatus::Done);
             }
-            assert_eq!(calls.load(Ordering::SeqCst), if code.is_server_error() { 3 } else { 1 });
+            assert_eq!(calls.load(Ordering::SeqCst), attempts);
             server.abort();
             std::fs::remove_dir_all(ws).unwrap();
         }
