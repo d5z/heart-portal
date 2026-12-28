@@ -310,9 +310,8 @@ pub(crate) fn resolve_write_path(config: &PortalConfig, path_str: &str) -> Resul
 }
 
 fn path_authorized(config: &PortalConfig, path: &Path, root: &Path) -> bool {
-    if config.security.permission_mode == crate::config::PermissionMode::FullAccess { return true; }
     if let Some(approved) = &config.security.approved_file { return path == approved; }
-    path.starts_with(root)
+    config.security.permission_mode == crate::config::PermissionMode::FullAccess || path.starts_with(root)
 }
 
 /// Resolve an approval target without granting access or performing any writes.
@@ -343,7 +342,6 @@ pub(crate) fn validate_write_components(relative: &Path) -> Result<()> {
 
 pub(crate) fn authorize_write(config: &PortalConfig, path: &Path) -> Result<()> {
     use crate::config::PermissionMode;
-    if config.security.permission_mode == PermissionMode::FullAccess { return Ok(()); }
     anyhow::ensure!(config.security.permission_mode != PermissionMode::ReadOnly, "Read-only permission mode");
     if config.security.approved_file.as_deref() == Some(path) {
         // A single-file consent must not replace Desktop's policy, including
@@ -360,6 +358,7 @@ pub(crate) fn authorize_write(config: &PortalConfig, path: &Path) -> Result<()> 
         }
         return Ok(());
     }
+    if config.security.permission_mode == PermissionMode::FullAccess { return Ok(()); }
     let root = canonical_workspace_root(config)?;
     let relative = path.strip_prefix(&root)?;
     validate_write_components(relative)?;

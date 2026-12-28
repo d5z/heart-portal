@@ -1274,6 +1274,20 @@ async fn a_changed_file_target_requires_another_decision_before_writing() {
     assert!(result.unwrap_err().to_string().contains("denied by user"));
     assert_eq!(*client.1.lock().unwrap(), ["first/report", "second/report"].map(|name| root.join(name).display().to_string()));
     assert!(!root.join("first/report").exists() && !root.join("second/report").exists());
+
+    std::fs::write(root.join("source"), "unchanged").unwrap();
+    for tool in ["portal_file_copy", "portal_file_manage"] {
+        std::fs::remove_file(root.join("current")).unwrap();
+        std::os::unix::fs::symlink(root.join("first"), root.join("current")).unwrap();
+        let client = Arc::new(Redirect(root.clone(), Mutex::new(vec![])));
+        let host = ToolHost::new(&config).with_client_handler(client);
+        let mut args = json!({"path":"source","destination":"current/report"});
+        if tool == "portal_file_manage" { args["action"] = "move".into(); }
+        let error = host.call(tool, args).await.unwrap_err();
+        assert!(error.to_string().contains("file_conflict"), "{tool}: {error:#}");
+        assert_eq!(std::fs::read_to_string(root.join("source")).unwrap(), "unchanged");
+        assert!(!root.join("first/report").exists() && !root.join("second/report").exists());
+    }
 }
 
 #[tokio::test]

@@ -1136,10 +1136,10 @@ impl ToolHost {
         }
         let mut plan = security::plan(&invocation_config, tool_name, &arguments, self.client_handler.is_desktop())?;
         // Desktop's single-call protocol has no scoped Store. Only the live client
-        // can authorize host execution, never the launch flag or a one-shot approval.
+        // can authorize full access, never the launch flag or a one-shot approval.
         // Validate the normal plan first, including shell aliases and execution scope.
         if store.is_none() && self.client_handler.is_desktop()
-            && (submits_command || tool_name == "portal_status")
+            && (submits_command || tool_name == "portal_status" || plan.file.is_some())
             && invocation_config.security.permission_mode == crate::config::PermissionMode::Supervised
         {
             if !restrict_task && (self.authenticated_relay || self.approval_task.is_some()) {
@@ -1148,7 +1148,11 @@ impl ToolHost {
                     anyhow::ensure!(!submits_command || invocation_config.tools.exec, "Execution tools are disabled");
                     if policy.full_access && plan.decision != security::Decision::Deny {
                         invocation_config.security.permission_mode = crate::config::PermissionMode::FullAccess;
-                        plan.decision = security::Decision::Allow;
+                        // Keep mutation review so the client still binds the write to
+                        // the proposed file, version and destination, even on auto-approval.
+                        if plan.file.is_none() || plan.impact == crate::permissions::Impact::Read {
+                            plan.decision = security::Decision::Allow;
+                        }
                     }
                 }
             }
@@ -1686,8 +1690,10 @@ impl ToolHost {
                     "file_conflict: file target changed during approval");
             }
         }
-        if let (Some(reviewed), Some(path)) = (&reviewed_destination, &destination) {
+        if let (Some(reviewed), Some(path), Some(source)) = (&reviewed_destination, &destination, &plan.file) {
             reviewed.check(path)?;
+            anyhow::ensure!(file::destination(&invocation_config, source, &arguments, tool_name == "portal_file_copy")? == *path,
+                "file_conflict: destination changed during approval");
         }
         if let Some(path) = &destination { arguments["destination"] = serde_json::to_value(path)?; }
         if let Some(target) = plan.file {
