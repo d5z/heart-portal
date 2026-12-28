@@ -262,7 +262,9 @@ impl ToolHost {
                 },
                 "approval_reviewer": "user",
                 "custom_mcp_startup": if self.config.security.permission_mode == crate::config::PermissionMode::FullAccess { "automatic" } else { "explicit-tools-reload-approval-required" },
-                "subagent_tools": if managed { "same-as-desktop-for-built-in-tasks" } else { "portal-broker-in-restricted-mode" },
+                "subagent_tools": if managed { "same-as-desktop-for-built-in-tasks" }
+                    else if self.client_handler.is_desktop() && config.security.permission_mode == crate::config::PermissionMode::FullAccess { "desktop-policy-with-executor-restrictions" }
+                    else { "portal-broker-in-restricted-mode" },
                 "approval_scope": if config.security.permission_mode == crate::config::PermissionMode::FullAccess { "business-actions-still-require-confirmation" } else if managed { "resource-and-task" } else { "single-call" },
             },
             "tools": {

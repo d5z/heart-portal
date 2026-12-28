@@ -34,7 +34,7 @@ pub fn parse_command(command: &str) -> Option<(&str, Cow<'_, str>)> {
         .unwrap_or((command, ""));
     matches!(
         verb,
-        "context" | "scenes" | "work" | "plugins" | "security-approve"
+        "context" | "scenes" | "work" | "plugins" | "security-approve" | "security-mode"
     )
     .then_some((verb, Cow::Borrowed(args.trim())))
 }
@@ -46,7 +46,7 @@ fn command_call(command: &str) -> Result<Option<serde_json::Value>> {
         return Ok(None);
     };
     Ok(Some(match name {
-        "security-approve" => anyhow::bail!("Reserved client command"),
+        "security-approve" | "security-mode" => anyhow::bail!("Reserved client command"),
         "context" if !args.is_empty() => {
             serde_json::json!({"capability":"context","operation":"context.read","input":{"scene_id":args}})
         }
@@ -418,6 +418,13 @@ fn computer_response(text: &str) -> Result<Value> {
     Ok(serde_json::json!({"content":content}))
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExecutionPolicy {
+    pub full_access: bool,
+    pub allow_exec: bool,
+}
+
 pub trait ClientHandler: Send + Sync {
     fn permissions(&self) -> Option<&crate::permissions::Store> { None }
     fn is_desktop(&self) -> bool {
@@ -432,9 +439,9 @@ pub trait ClientHandler: Send + Sync {
         Box::pin(async { false })
     }
 
-    fn live_permission_mode(
-        &self,
-    ) -> Pin<Box<dyn Future<Output = Option<PermissionMode>> + Send + '_>> {
+    fn execution_policy<'a>(
+        &'a self, _task: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = Option<ExecutionPolicy>> + Send + 'a>> {
         Box::pin(async { None })
     }
     fn handle_chat_work<'a>(
@@ -499,7 +506,7 @@ fn subagent_allows_full_access(file: &std::path::Path) -> bool {
     permissions.is_object()
         && permissions
             .get("internal")
-            .is_none_or(|mode| mode == "full-access")
+            .is_none_or(|mode| mode == "follow" || mode == "full-access")
 }
 
 impl ClientHandler for DesktopClientHandler {
@@ -523,6 +530,15 @@ impl ClientHandler for DesktopClientHandler {
             !tokio::task::spawn_blocking(move || subagent_allows_full_access(&file))
                 .await
                 .unwrap_or(false)
+        })
+    }
+
+    fn execution_policy<'a>(
+        &'a self, task: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = Option<ExecutionPolicy>> + Send + 'a>> {
+        Box::pin(async move {
+            let reply = self.handle_client_command("security-mode", task.unwrap_or_default(), None).await.ok()?;
+            serde_json::from_str(&reply).ok()
         })
     }
 
@@ -567,6 +583,9 @@ impl DesktopClientHandler {
                 .context("Desktop client unavailable")?;
             anyhow::ensure!(bytes.len() < 4096, "Invalid Desktop client registration");
             let registration: serde_json::Value = serde_json::from_slice(&bytes)?;
+            if verb == "security-mode" {
+                anyhow::ensure!(registration["permissionProtocol"] == 1, "Desktop execution policy unavailable");
+            }
             let port = registration["port"]
                 .as_u64()
                 .filter(|p| *p > 0 && *p <= 65535)

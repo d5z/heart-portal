@@ -57,7 +57,6 @@ pub struct ManagedProcess {
     pub output: Arc<AsyncMutex<OutputBuffer>>,
     pub status: Arc<AsyncMutex<ProcessStatus>>,
     pub output_encoding: OutputEncoding,
-    #[cfg(windows)]
     sandboxed: bool,
     /// Set before we signal the process; suppresses the exit callback so
     /// `portal_process kill` and Portal shutdown never wake the being.
@@ -395,7 +394,6 @@ impl ProcessManager {
         let killed = Arc::new(AtomicBool::new(false));
 
         // Register before the exit watcher runs, even for very short commands.
-        #[cfg(windows)]
         let sandboxed = config.security.permission_mode != crate::config::PermissionMode::FullAccess;
         let scene_id = scene_id.map(str::to_owned);
         let proc = ManagedProcess {
@@ -411,7 +409,6 @@ impl ProcessManager {
             output: Arc::clone(&output),
             status: Arc::clone(&status),
             output_encoding,
-            #[cfg(windows)]
             sandboxed,
             killed: Arc::clone(&killed),
             notify: Arc::clone(&notify),
@@ -770,12 +767,12 @@ impl ProcessManager {
         Ok(())
     }
 
-    pub async fn check_session(&self, session: &str, submission: Option<&str>) -> Result<()> {
+    pub async fn session_sandboxed(&self, session: &str, submission: Option<&str>) -> Result<bool> {
         validate_session_id(session)?;
         let sessions = self.sessions.lock().await;
-        anyhow::ensure!(sessions.get(session).is_some_and(|p| p.submission.as_deref() == submission),
-            "Unknown session: {session}");
-        Ok(())
+        let process = sessions.get(session).filter(|p| p.submission.as_deref() == submission)
+            .ok_or_else(|| anyhow::anyhow!("Unknown session: {session}"))?;
+        Ok(process.sandboxed)
     }
 
     pub async fn belongs_to_scene(&self, id:&str, scene:Option<&str>) -> bool {

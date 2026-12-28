@@ -28,29 +28,72 @@ impl ClientHandler for Approver {
 }
 
 #[tokio::test]
-async fn changing_mode_never_releases_an_already_requested_approval() {
-    struct Queued(std::sync::atomic::AtomicBool, bool);
-    impl ClientHandler for Queued {
-        fn live_permission_mode(&self) -> Pin<Box<dyn Future<Output = Option<PermissionMode>> + Send + '_>> {
+async fn desktop_execution_uses_only_the_current_authenticated_policy() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct Desktop {
+        full: AtomicBool,
+        enabled: AtomicBool,
+        restrict: AtomicBool,
+    }
+    impl ClientHandler for Desktop {
+        fn is_desktop(&self) -> bool { true }
+        fn supervise_subagent(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+            Box::pin(async { self.restrict.load(Ordering::Relaxed) })
+        }
+        fn execution_policy<'a>(&'a self, task: Option<&'a str>)
+            -> Pin<Box<dyn Future<Output = Option<crate::tools::client::ExecutionPolicy>> + Send + 'a>> {
             Box::pin(async move {
-                let changed = self.0.load(std::sync::atomic::Ordering::Relaxed) && self.1;
-                Some(if changed { PermissionMode::FullAccess } else { PermissionMode::Supervised })
+                assert!(task.is_none() || task == Some("sub_test"));
+                Some(crate::tools::client::ExecutionPolicy {
+                    full_access: self.full.load(Ordering::Relaxed),
+                    allow_exec: self.enabled.load(Ordering::Relaxed),
+                })
             })
         }
         fn handle_client_command<'a>(&'a self, verb: &'a str, _: &'a str, _: Option<&'a str>)
             -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
             assert_eq!(verb, "security-approve");
-            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.full.store(true, Ordering::Relaxed);
             Box::pin(async { Ok("use-current-mode".into()) })
         }
     }
-    for verified in [false, true] {
-        let (_root, config) = fixture(PermissionMode::Supervised);
-        let host = ToolHost::new(&config).with_client_handler(Arc::new(Queued(false.into(), verified)));
-        let write = host.call("portal_file_write", json!({"path":"report.txt","content":"ready"})).await;
-        assert!(write.is_err());
-        assert!(!config.security.workspace_root.join("report.txt").exists());
+    async fn mode(host: &ToolHost) -> Result<Value> {
+        let reply = host.call("portal_status", json!({})).await?;
+        let status: Value = serde_json::from_str(reply["content"][0]["text"].as_str().unwrap())?;
+        Ok(status["authorization"].clone())
     }
+    for initial in [PermissionMode::Supervised, PermissionMode::FullAccess, PermissionMode::ReadOnly] {
+        let (_root, config) = fixture(initial);
+        let desktop = Arc::new(Desktop { full: true.into(), enabled: true.into(), restrict: false.into() });
+        let mut host = ToolHost::new(&config).with_client_handler(desktop.clone());
+        let command = json!({"command":"echo ok"});
+        if initial == PermissionMode::ReadOnly {
+            host.authenticated_relay = true;
+            assert_eq!(mode(&host).await?["command_backend"], "disabled");
+            assert!(host.call("portal_exec", command).await.is_err());
+            continue;
+        }
+        assert_eq!(mode(&host).await?["permission_mode"], "Supervised");
+        host.authenticated_relay = true;
+        assert_eq!(mode(&host).await?["command_backend"], "host");
+        assert!(host.call("portal_exec", json!({"command":"echo ok","sandbox_permissions":"require_escalated"})).await.is_err());
+        assert!(host.call("portal_exec", json!({"command":"@security-mode"})).await.is_err());
+        desktop.enabled.store(false, Ordering::Relaxed);
+        assert_eq!(mode(&host).await?["command_backend"], "disabled");
+        assert!(host.call("portal_exec", command.clone()).await.is_err());
+        desktop.enabled.store(true, Ordering::Relaxed);
+        desktop.full.store(false, Ordering::Relaxed);
+        assert_eq!(mode(&host).await?["permission_mode"], "Supervised");
+        // A permission change during review cannot upgrade the pending command.
+        assert!(host.call("portal_exec", command).await.is_err());
+        assert_eq!(mode(&host).await?["command_backend"], "host");
+        host.authenticated_relay = false;
+        host.approval_task = Some("sub_test".into());
+        assert_eq!(mode(&host).await?["command_backend"], "host");
+        desktop.restrict.store(true, Ordering::Relaxed);
+        assert_eq!(mode(&host).await?["permission_mode"], "Supervised");
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -1222,7 +1265,12 @@ async fn a_changed_file_target_requires_another_decision_before_writing() {
     std::os::unix::fs::symlink(root.join("first"), root.join("current")).unwrap();
     let client = Arc::new(Redirect(root.clone(), Mutex::new(vec![])));
     let host = ToolHost::new(&config).with_client_handler(client.clone());
-    let result = host.call("portal_file_write", json!({"path":"current/report","content":"test"})).await;
+    let args = json!({"path":"current/report","content":"test"});
+    let result = host.call("portal_file_write", args.clone()).await;
+    assert!(result.unwrap_err().to_string().contains("file_conflict"));
+    assert!(!root.join("first/report").exists() && !root.join("second/report").exists());
+    // The caller must request a new decision. Never replay a write automatically.
+    let result = host.call("portal_file_write", args).await;
     assert!(result.unwrap_err().to_string().contains("denied by user"));
     assert_eq!(*client.1.lock().unwrap(), ["first/report", "second/report"].map(|name| root.join(name).display().to_string()));
     assert!(!root.join("first/report").exists() && !root.join("second/report").exists());

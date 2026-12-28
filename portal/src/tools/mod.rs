@@ -1073,9 +1073,11 @@ impl ToolHost {
         let mut commands = self.commands.subscribe();
         let exec_enabled = *commands.borrow();
         let process_task = self.chat.as_ref().map(|chat| chat.id.as_str());
+        let mut host_input = false;
         if tool_name == "portal_process" && arguments["action"] != "list" {
             if let Some(session) = arguments["session_id"].as_str() {
-                self.process_manager.check_session(session, process_task).await?;
+                let sandboxed = self.process_manager.session_sandboxed(session, process_task).await?;
+                host_input = !sandboxed && arguments["action"] == "write";
             }
         }
         let submits_command = tool_name == "portal_exec" || (tool_name == "portal_process" && arguments["action"] == "write");
@@ -1117,17 +1119,9 @@ impl ToolHost {
                 }
             }
         }
-        let mut live_permission_mode = false;
-        if invocation_config.security.permission_mode == crate::config::PermissionMode::Supervised {
-            if let Some(mode) = self.client_handler.live_permission_mode().await {
-                invocation_config.security.permission_mode = mode;
-                live_permission_mode = true;
-            }
-        }
         let restrict_task = self.approval_task.is_some() && self.client_handler.supervise_subagent().await;
         if restrict_task && invocation_config.security.permission_mode == crate::config::PermissionMode::FullAccess {
             invocation_config.security.permission_mode = crate::config::PermissionMode::Supervised;
-            live_permission_mode = true;
         }
         invocation_config.tools.exec = exec_enabled;
         let capability_mode = if managed && !restrict_task && store.is_some_and(|s| s.access_mode().full)
@@ -1141,6 +1135,26 @@ impl ToolHost {
             invocation_config.security.permission_mode = crate::config::PermissionMode::Supervised;
         }
         let mut plan = security::plan(&invocation_config, tool_name, &arguments, self.client_handler.is_desktop())?;
+        // Desktop's single-call protocol has no scoped Store. Only the live client
+        // can authorize host execution, never the launch flag or a one-shot approval.
+        // Validate the normal plan first, including shell aliases and execution scope.
+        if store.is_none() && self.client_handler.is_desktop()
+            && (submits_command || tool_name == "portal_status")
+            && invocation_config.security.permission_mode == crate::config::PermissionMode::Supervised
+        {
+            if !restrict_task && (self.authenticated_relay || self.approval_task.is_some()) {
+                if let Some(policy) = self.client_handler.execution_policy(self.approval_task.as_deref()).await {
+                    invocation_config.tools.exec &= policy.allow_exec;
+                    anyhow::ensure!(!submits_command || invocation_config.tools.exec, "Execution tools are disabled");
+                    if policy.full_access && plan.decision != security::Decision::Deny {
+                        invocation_config.security.permission_mode = crate::config::PermissionMode::FullAccess;
+                        plan.decision = security::Decision::Allow;
+                    }
+                }
+            }
+            anyhow::ensure!(!host_input || invocation_config.security.permission_mode == crate::config::PermissionMode::FullAccess,
+                "Full access is required to send input to a host process");
+        }
         let site_review = if tool_name == "portal_web_fetch" && plan.decision != security::Decision::Deny {
             anyhow::ensure!(arguments["url"].as_str().is_some_and(web::is_safe_url), "URL is not allowed");
             self.review_public_read(&arguments["url"], scene_id).await?
@@ -1236,7 +1250,7 @@ impl ToolHost {
             file::authorize_write(&invocation_config, &target)?;
             let body = serde_json::json!({"tool":tool_name,"taskId":self.approval_task,"arguments":arguments,
                 "workspace":invocation_config.security.workspace_root,"target":target,"isolation":"file-scope",
-                "supervised": plan.decision != security::Decision::Allow,"livePermissionMode":live_permission_mode});
+                "supervised": plan.decision != security::Decision::Allow});
             let text = self.client_handler.handle_client_command("file-trash", &body.to_string(), scene_id).await?;
             let receipt: Value = serde_json::from_str(&text)?;
             return Ok(serde_json::json!({"receipt":receipt,"content":[{"type":"text","text":text}]}));
@@ -1662,12 +1676,21 @@ impl ToolHost {
         }
         // Capabilities are local to this invocation and never mutate the shared host.
         let mut arguments = guarded_arguments.unwrap_or(arguments);
+        // Re-resolve the original path before replacing it with the reviewed target.
+        // A changed link must not write either the previous or the new file.
+        if let (Some(reviewed), Some(target)) = (&reviewed, &plan.file) {
+            reviewed.check(target)?;
+            if let Some(path) = arguments["path"].as_str() {
+                let create = tool_name == "portal_file_write" || arguments["action"] == "mkdir";
+                anyhow::ensure!(file::approval_target(&invocation_config, path, create)? == *target,
+                    "file_conflict: file target changed during approval");
+            }
+        }
         if let (Some(reviewed), Some(path)) = (&reviewed_destination, &destination) {
             reviewed.check(path)?;
         }
         if let Some(path) = &destination { arguments["destination"] = serde_json::to_value(path)?; }
         if let Some(target) = plan.file {
-            if let Some(reviewed) = &reviewed { reviewed.check(&target)?; }
             arguments["path"] = serde_json::to_value(&target)?;
             invocation_config.security.approved_file = Some(target);
         }

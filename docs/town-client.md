@@ -12,7 +12,7 @@ also explicitly selects `full-access`. File access can leave the workspace and
 commands run on the host without a desktop approval service. Tool enable flags,
 an explicitly configured exec allowlist, and OS permissions still apply.
 
-Town-Client passes `--permission-mode supervised` at launch. Desktop no longer reads global access proofs or accepts a mode change as an approval. Each queued request needs a decision scoped to that operation. Commands have no host escalation fallback. Legacy desktop capture is unavailable without user selection of a target.
+Town-Client passes its saved mode in `--permission-mode`. For Desktop connections without a scoped permission store, a client advertising `permissionProtocol: 1` answers the private `security-mode` request. Its argument is the Portal-owned task ID or an empty string for chat. The authenticated response contains `fullAccess` and `allowExec` booleans. Portal checks it per command, stdin submission and `portal_status` on the authenticated Relay or built-in task bridge. With Full access, commands may run outside the workspace and use the host network. An executor override may restrict this. A missing or incompatible client, a launch flag, a saved proof or a single-call approval cannot grant host execution. There is no retry on the host after a sandbox failure. Legacy desktop capture requires user selection of a target.
 
 For managed installations, one local approval covers starting a permitted Kit if needed and calling the displayed operation. The prompt uses the installed manifest and normalized arguments. A registered custom tool uses the owning MCP server and its live tool definition. The engine rechecks the installation and the enabled choice before dispatch. A decision neither changes the application switch nor persists a grant. Registration of unknown custom tools still requires explicit reload. The approval metadata stays on the desktop command channel.
 
@@ -51,9 +51,8 @@ An absent override follows the desktop setting. A stored full-access value
 cannot grant access beyond the desktop policy. Existing requests stay pending.
 
 Each approval travels on its own cancellable local request. Desktop may park a
-dialog while the original invocation stays pending. A permission change cannot
-release an existing request. Only an explicit `allow-once` permits execution,
-and Portal checks the resolved file target again before applying consent.
+dialog while the original invocation stays pending. An approval card can release its own request when the user chooses Full access.
+The pending operation keeps its original scope. Portal rechecks file targets and rejects changes without replaying the operation.
 Closing the caller's transport or stopping the task cancels the request.
 Task budgets and deadlines set by external callers still apply.
 

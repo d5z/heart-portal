@@ -232,7 +232,7 @@ async fn run() -> Result<()> {
     let runtime_started = std::time::Instant::now();
     let cli = Cli::parse();
     if cli.desktop_protocols {
-        let mut protocols = serde_json::json!({"capabilityProtocol": 2, "computerProtocol": 1});
+        let mut protocols = serde_json::json!({"capabilityProtocol": 2, "computerProtocol": 1, "permissionProtocol": 1});
         if cfg!(target_os = "macos") {
             protocols["nativeComputerProtocol"] = 1.into();
         }
