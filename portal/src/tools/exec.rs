@@ -8,7 +8,6 @@ use crate::process_manager::ProcessManager;
 use crate::tools::text::{OutputDecoder, OutputEncoding};
 use anyhow::{Context, Result};
 use serde_json::Value;
-use std::process::Stdio;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tracing::debug;
@@ -348,14 +347,9 @@ pub async fn execute(
     let mut cmd = crate::sandbox::shell_command(config, command, &workdir, shell)?;
 
     // Drain both pipes concurrently, retaining bounded UTF-8 output while counting all bytes.
-    // kill_on_drop also covers cancellation of the tool call or its timeout future.
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
     anyhow::ensure!(!commands.has_changed()? && *commands.borrow(), "Command permission changed before launch");
     if let Some(run) = &host { run.check()?; }
-    let (mut child, owner) = crate::mcp::ProcessOwner::spawn_tool(&mut cmd)
+    let (mut child, owner) = crate::mcp::ProcessOwner::spawn_tool(&mut cmd, false, config, shell)
         .map_err(|e| anyhow::anyhow!("Failed to execute: {}", e))?;
     let stdout_pipe = child.stdout.take().expect("piped stdout");
     let stderr_pipe = child.stderr.take().expect("piped stderr");

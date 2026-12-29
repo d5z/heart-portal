@@ -217,7 +217,7 @@ fn prepare_environment(
                 *path = PathBuf::from(native);
             }
         }
-        env.insert("PATHEXT".into(), ".COM;.EXE;.BAT;.CMD".into());
+        env.insert("PATHEXT".into(), crate::windows_process::DEFAULT_PATHEXT.into());
         // Module realpath probes otherwise inspect ancestors outside the LPAC
         // grants. This preserves module path identity; the OS still restricts
         // reparse points, so it grants no access outside the sandbox.

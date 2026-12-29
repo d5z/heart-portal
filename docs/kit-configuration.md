@@ -253,16 +253,21 @@ and reject special files. The inventory supports at most 128 manifests, each
 256 KiB, 128 tools, 256 declared env entries, 16 auth methods and 16 credential
 file references. A scan exceeding inventory limits retains the prior inventory.
 
-Windows launches each kit suspended, assigns it to a non-breakaway Job Object
-with a 32-process limit, then resumes it. This owns descendants even if the kit
+For an explicit Windows path such as `bin\server.1`, kit discovery also
+checks `bin\server.1.exe` if the original file is missing and the kit's
+`PATHEXT` includes `.EXE`. Existing script paths take precedence and
+preserve literal carets and percent signs, including variable-like names.
+
+Windows creates each kit inside a non-breakaway Job Object with a 32-process
+limit. Creation fails if Windows cannot apply the job at launch. The job
+terminates its processes when Portal closes its last handle, even if the kit
 launcher exits or Portal is forcibly terminated. macOS/Linux use a dedicated
 process group for ordinary descendants and kill the group during managed
 cleanup. This Unix cleanup is best-effort. Unix groups do not contain children that deliberately detach, and
 SIGKILL of Portal does not execute cleanup. Retired connections stay owned
 through shutdown; cleanup does not search for arbitrary matching process names.
 Portal keeps the group leader unreaped until the one-time group signal, preventing
-PGID reuse during managed cleanup. Windows enumerates all captured thread handles
-before resuming, so an auxiliary thread cannot hide the suspended primary thread.
+PGID reuse during managed cleanup.
 
 An async tool returning a job ID has finished its MCP request, even if a child
 job is still running. On Windows that child remains in the kit's Job Object

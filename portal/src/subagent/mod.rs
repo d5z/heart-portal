@@ -1968,7 +1968,7 @@ impl SubagentManager {
         });
 
         // There is no socket to abort over: cancelling a stdio task means
-        // dropping the run, which kills pi (`kill_on_drop`).
+        // dropping the run, which releases the process owner.
         let run = loop {
             tokio::select! {
                 _ = suspend.notified() => {

@@ -1,214 +1,528 @@
-//! Each stdio Kit owns a job; Portal itself and lifecycle workers are not members.
-//! Closing Portal (including TerminateProcess) closes the non-inherited job handle
-//! and kills the Kit tree, even while MCP initialization is still pending.
-
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-
+//! Stable Rust/Tokio cannot pass a job list to Command::spawn. Keep the
+//! command's explicit argv, cwd and environment and adapt only the OS launch.
+use super::Launch;
+use crate::{exec_policy::ExecShell, windows_process};
 use anyhow::{Context, Result};
-use tokio::process::{Child, Command};
-use windows_sys::Win32::{
-    Foundation::INVALID_HANDLE_VALUE,
-    System::{
-        Diagnostics::ToolHelp::{
-            CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
-        },
-        JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-            SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-            JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        },
-        Threading::{
-            GetProcessIdOfThread, OpenThread, ResumeThread, CREATE_NO_WINDOW, CREATE_SUSPENDED,
-            THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME,
-        },
+use std::{
+    ffi::OsStr,
+    fs::File,
+    io,
+    os::windows::{
+        ffi::OsStrExt,
+        io::{AsRawHandle, OwnedHandle},
+        process::ExitStatusExt,
     },
+    path::{Path, PathBuf},
+    process::{Command, ExitStatus},
+};
+use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
+use windows_sys::Win32::{
+    Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
+    System::{JobObjects::*, Threading::*},
 };
 
-pub struct KitJob(OwnedHandle);
+pub(super) struct KitJob(OwnedHandle);
 
 impl KitJob {
-    pub fn spawn(command: &mut Command) -> Result<(Child, Self)> {
-        Self::spawn_owned(command, true)
-    }
-
-    pub(crate) fn spawn_exec(command: &mut Command) -> Result<(Child, Self)> {
-        Self::spawn_owned(command, false)
-    }
-
-    fn spawn_owned(command: &mut Command, kit: bool) -> Result<(Child, Self)> {
-        // NULL security attributes make the handle non-inheritable. Otherwise a
-        // Kit could keep its own job alive after Portal has been terminated.
-        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-        anyhow::ensure!(
-            !handle.is_null(),
-            "Creating Kit job: {}",
-            std::io::Error::last_os_error()
-        );
-        let job = Self(unsafe { OwnedHandle::from_raw_handle(handle) });
-        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        // Kit descendants cannot detach from ownership. Portal lifecycle work
-        // belongs to the host management channel, never a kit process.
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        if kit {
-            limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
-            limits.BasicLimitInformation.ActiveProcessLimit = 32;
-        }
-        if unsafe {
-            SetInformationJobObject(
-                handle,
-                JobObjectExtendedLimitInformation,
-                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-                std::mem::size_of_val(&limits) as u32,
-            )
-        } == 0
-        {
-            return Err(std::io::Error::last_os_error()).context("Configuring Kit job");
-        }
-
-        // Suspend before user code executes so launchers cannot create children
-        // between spawn and job assignment. Keep Rust's command quoting, PATH,
-        // environment and .cmd support instead of rebuilding CreateProcess args.
+    pub(super) fn spawn(
+        command: &mut tokio::process::Command,
+        launch: Launch,
+    ) -> Result<(Child, Self)> {
+        let kit = matches!(launch, Launch::Kit);
         if kit {
             command.env("HEART_PORTAL_KIT_JOB", "1");
         }
-        let sandboxed = !kit && command.as_std().get_args().next().is_some_and(|arg| arg == "sandbox-run");
-        let mut child = command
-            .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
-            // The owner cooperatively cancels before closing the sandbox job.
-            // Child::drop must not race it by killing the ACL-owning wrapper.
-            .kill_on_drop(!sandboxed)
-            .spawn()
-            .context("Spawning suspended Kit")?;
-        let attach = (|| {
-            let process = child.raw_handle().context("Kit has no process handle")?;
-            if unsafe { AssignProcessToJobObject(job.0.as_raw_handle(), process) } == 0 {
-                return Err(std::io::Error::last_os_error()).context("Assigning Kit to job");
-            }
-            resume_initial_thread(child.id().context("Kit has no PID")?)
-        })();
-        if let Err(error) = attach {
-            // Fail closed: do not run a Kit without ownership. Drop also closes
-            // the job if assignment succeeded but resuming the thread failed.
-            let _ = child.start_kill();
-            return Err(error);
-        }
-        Ok((child, job))
+        let command = command.as_std();
+        let (application, line) = command_line(command, launch)?;
+        let env = environment(command, launch)?;
+        let job = Self(windows_process::job(kit)?);
+
+        let (input, stdin) = if launch.pipe_stdin() {
+            let (read, write) = io::pipe()?;
+            (
+                OwnedHandle::from(read),
+                Some(ChildStdin::from_std(OwnedHandle::from(write).into())?),
+            )
+        } else {
+            (File::open("NUL")?.into(), None)
+        };
+        let (output, stdout) = if matches!(launch, Launch::Installer) {
+            (File::options().write(true).open("NUL")?.into(), None)
+        } else {
+            let (read, write) = io::pipe()?;
+            (
+                OwnedHandle::from(write),
+                Some(ChildStdout::from_std(OwnedHandle::from(read).into())?),
+            )
+        };
+        let (read, error) = io::pipe()?;
+        let stderr = Some(ChildStderr::from_std(OwnedHandle::from(read).into())?);
+        // cmd rejects verbatim drive paths and silently runs in the Windows directory.
+        let cwd = command
+            .get_current_dir()
+            .map(|dir| crate::config::workspace_path_from_canonical(dir.to_owned()));
+        let process = windows_process::create(
+            &application,
+            line,
+            cwd.as_deref(),
+            &env,
+            [input, output, error.into()],
+            &job.0,
+            None,
+        )?;
+        Ok((
+            Child {
+                process: process.handle,
+                pid: process.id,
+                stdin,
+                stdout,
+                stderr,
+            },
+            job,
+        ))
     }
 
-    pub fn empty(&self) -> bool {
-        use windows_sys::Win32::System::JobObjects::{
-            QueryInformationJobObject, JobObjectBasicAccountingInformation, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
-        };
+    pub(super) fn empty(&self) -> bool {
         let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
         let ok = unsafe {
-            QueryInformationJobObject(self.0.as_raw_handle(), JobObjectBasicAccountingInformation,
+            QueryInformationJobObject(
+                self.0.as_raw_handle(),
+                JobObjectBasicAccountingInformation,
                 (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
-                std::mem::size_of_val(&info) as u32, std::ptr::null_mut())
+                size_of_val(&info) as u32,
+                std::ptr::null_mut(),
+            )
         };
         ok != 0 && info.ActiveProcesses == 0
     }
 
-    pub fn terminate(&self) {
+    pub(super) fn terminate(&self) {
         if unsafe { TerminateJobObject(self.0.as_raw_handle(), 1) } == 0 {
-            tracing::warn!(error=%std::io::Error::last_os_error(), "Job termination failed");
+            tracing::warn!(error=%io::Error::last_os_error(), "Job termination failed");
         }
     }
 }
 
-fn resume_initial_thread(process_id: u32) -> Result<()> {
-    // Tokio does not expose the primary thread handle. Capture every matching
-    // handle before resuming: an injected runtime/AV thread may precede the
-    // suspended primary thread in the snapshot. Never rely on enumeration order.
-    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
-    if snapshot == INVALID_HANDLE_VALUE {
-        return Err(std::io::Error::last_os_error()).context("Finding suspended Kit thread");
+// ProcessOwner owns tree cancellation, including cooperative sandbox cleanup.
+// Waiting only holds a process handle, never a job handle or a reusable PID.
+pub(crate) struct Child {
+    process: OwnedHandle,
+    pid: u32,
+    pub stdin: Option<ChildStdin>,
+    pub stdout: Option<ChildStdout>,
+    pub stderr: Option<ChildStderr>,
+}
+
+impl Child {
+    pub fn id(&self) -> Option<u32> {
+        Some(self.pid)
     }
-    let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
-    let mut entry = THREADENTRY32 {
-        dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
-        ..Default::default()
-    };
-    let mut found = unsafe { Thread32First(snapshot.as_raw_handle(), &mut entry) };
-    let mut threads = Vec::new();
-    while found != 0 {
-        if entry.th32OwnerProcessID == process_id {
-            let thread = unsafe {
-                OpenThread(
-                    THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION,
-                    0,
-                    entry.th32ThreadID,
-                )
-            };
-            if thread.is_null() {
-                return Err(std::io::Error::last_os_error())
-                    .context("Opening suspended Kit thread");
+
+    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        let mut code = 0;
+        unsafe {
+            match WaitForSingleObject(self.process.as_raw_handle(), 0) {
+                WAIT_TIMEOUT => Ok(None),
+                WAIT_OBJECT_0
+                    if GetExitCodeProcess(self.process.as_raw_handle(), &mut code) != 0 =>
+                {
+                    Ok(Some(ExitStatus::from_raw(code)))
+                }
+                _ => Err(io::Error::last_os_error()),
             }
-            let thread = unsafe { OwnedHandle::from_raw_handle(thread) };
-            anyhow::ensure!(
-                unsafe { GetProcessIdOfThread(thread.as_raw_handle()) } == process_id,
-                "Kit thread ownership changed during snapshot"
-            );
-            threads.push(thread);
         }
-        entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
-        found = unsafe { Thread32Next(snapshot.as_raw_handle(), &mut entry) };
     }
-    resume_threads(threads, |thread| {
-        let count = unsafe { ResumeThread(thread.as_raw_handle()) };
-        if count == u32::MAX {
-            return Err(std::io::Error::last_os_error()).context("Resuming Kit thread");
+
+    pub async fn wait(&mut self) -> io::Result<ExitStatus> {
+        drop(self.stdin.take());
+        if let Some(status) = self.try_wait()? {
+            return Ok(status);
         }
-        Ok(count)
-    })
+        let process = self.process.try_clone()?;
+        tokio::task::spawn_blocking(move || {
+            let mut code = 0;
+            unsafe {
+                if WaitForSingleObject(process.as_raw_handle(), INFINITE) != WAIT_OBJECT_0
+                    || GetExitCodeProcess(process.as_raw_handle(), &mut code) == 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(ExitStatus::from_raw(code))
+        })
+        .await?
+    }
+
+    pub fn start_kill(&mut self) -> io::Result<()> {
+        if unsafe { TerminateProcess(self.process.as_raw_handle(), 1) } == 0 {
+            let error = io::Error::last_os_error();
+            if self.try_wait()?.is_none() {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn kill(&mut self) -> io::Result<()> {
+        self.start_kill()?;
+        self.wait().await.map(|_| ())
+    }
 }
 
-fn resume_threads<T>(
-    threads: impl IntoIterator<Item = T>,
-    mut resume: impl FnMut(T) -> Result<u32>,
-) -> Result<()> {
-    let mut resumed = false;
-    for thread in threads {
-        let count = resume(thread)?;
-        anyhow::ensure!(count <= 1, "Kit thread remains suspended");
-        resumed |= count == 1;
+// The caller explicitly supplies any inherited variables. Command handles
+// case-insensitive keys and removals before we serialize its Windows block.
+fn environment(command: &Command, launch: Launch) -> Result<Vec<u16>> {
+    let mut block = Vec::new();
+    for (name, value) in command.get_envs() {
+        let Some(value) = value else { continue };
+        // Windows keeps per-drive working directories in hidden entries such
+        // as "=X:=...". Only pass through unchanged entries from the parent
+        // on launches that inherit its environment. Kit and sandbox inputs
+        // must never be able to supply a hidden key.
+        let key = name.as_encoded_bytes();
+        if key.contains(&b'=') {
+            anyhow::ensure!(
+                key.starts_with(b"=")
+                    && matches!(
+                        launch,
+                        Launch::Installer
+                            | Launch::Tool {
+                                host_shell: Some(_),
+                                ..
+                            }
+                    )
+                    && std::env::vars_os().any(|(k, v)| k == name && v == value),
+                "Invalid environment key"
+            );
+        }
+        anyhow::ensure!(!key.is_empty(), "Invalid environment key");
+        let start = block.len();
+        block.extend(name.encode_wide());
+        block.push(b'=' as u16);
+        block.extend(value.encode_wide());
+        anyhow::ensure!(!block[start..].contains(&0), "NUL in environment");
+        block.push(0);
     }
-    // Zero is acceptable only for auxiliary threads. CREATE_SUSPENDED must
-    // contribute at least one 1 -> 0 transition or this spawn fails closed.
-    anyhow::ensure!(resumed, "Suspended Kit initial thread was not found");
+    if block.is_empty() {
+        block.push(0);
+    }
+    block.push(0);
+    Ok(block)
+}
+
+fn executable(command: &Command) -> Result<PathBuf> {
+    let path = Path::new(command.get_program());
+    anyhow::ensure!(!path.as_os_str().is_empty(), "Empty executable");
+    if path.components().count() > 1 {
+        let fallback = windows_process::exe_fallback(path, windows_process::DEFAULT_PATHEXT);
+        return Ok(std::path::absolute(fallback.as_deref().unwrap_or(path))?);
+    }
+    let name = if path.extension().is_none() {
+        path.with_extension("exe")
+    } else {
+        path.to_owned()
+    };
+    // Match Command's search order. Never search the task cwd implicitly.
+    let override_path = command
+        .get_envs()
+        .find(|(name, _)| name.eq_ignore_ascii_case("PATH"))
+        .and_then(|(_, value)| value);
+    let mut dirs = Vec::new();
+    if let Some(value) = override_path {
+        dirs.extend(std::env::split_paths(value));
+    }
+    dirs.push(
+        std::env::current_exe()?
+            .parent()
+            .context("No application directory")?
+            .to_owned(),
+    );
+    if let Some(windows) = std::env::var_os("SystemRoot") {
+        dirs.push(Path::new(&windows).join("System32"));
+        dirs.push(windows.into());
+    }
+    if let Some(value) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&value));
+    }
+    let resolved = dirs
+        .into_iter()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| dir.join(&name))
+        .find(|file| file.is_file())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Executable not found"))?;
+    Ok(std::path::absolute(resolved)?)
+}
+
+fn command_line(command: &Command, launch: Launch) -> Result<(PathBuf, Vec<u16>)> {
+    let exe = crate::config::workspace_path_from_canonical(executable(command)?);
+    let batch = exe
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd"));
+    let raw = matches!(
+        launch,
+        Launch::Tool {
+            host_shell: Some(ExecShell::Default),
+            ..
+        }
+    );
+    let mut line = Vec::new();
+    if batch {
+        anyhow::ensure!(
+            !exe.as_os_str()
+                .as_encoded_bytes()
+                .iter()
+                .any(|c| matches!(c, b'\r' | b'\n' | b'"')),
+            "Invalid batch script path"
+        );
+        line.extend("cmd.exe /d /e:on /v:off /c \"".encode_utf16());
+    }
+    // The script path is also parsed by cmd. Keep carets inside quotes
+    // and protect literal percent signs just like those in arguments.
+    line.push(b'"' as u16);
+    for unit in exe.as_os_str().encode_wide() {
+        append_literal(&mut line, unit, batch);
+    }
+    line.push(b'"' as u16);
+    for arg in command.get_args() {
+        line.push(b' ' as u16);
+        if raw {
+            // configure_shell_command already supplied the raw /S /C quoting.
+            line.extend(arg.encode_wide());
+        } else {
+            append_argument(&mut line, arg, batch)?;
+        }
+    }
+    if batch {
+        line.push(b'"' as u16);
+        let system = std::env::var_os("SystemRoot").context("Missing SystemRoot")?;
+        return Ok((PathBuf::from(system).join(r"System32\cmd.exe"), line));
+    }
+    Ok((exe, line))
+}
+
+fn append_literal(line: &mut Vec<u16>, unit: u16, batch: bool) {
+    if batch && unit == b'%' as u16 {
+        line.extend("%%cd:~,".encode_utf16());
+    }
+    line.push(unit);
+}
+
+// Native argv follows the CRT backslash rules. Batch shims have a second
+// parser: quote metacharacters and prevent percent expansion, as in Rust's
+// std/sys/args/windows.rs. Never apply cmd syntax to native executables.
+fn append_argument(line: &mut Vec<u16>, arg: &OsStr, batch: bool) -> Result<()> {
+    let bytes = arg.as_encoded_bytes();
+    if batch {
+        anyhow::ensure!(
+            !bytes.iter().any(|c| matches!(c, b'\r' | b'\n')),
+            "Line break in batch argument"
+        );
+    }
+    let quoted = arg.is_empty()
+        || if batch {
+            bytes.ends_with(b"\\")
+                || bytes
+                    .iter()
+                    .any(|c| !(c.is_ascii_alphanumeric() || br"#$*+-./:?@\_".contains(c)))
+        } else {
+            bytes.iter().any(|c| matches!(c, b' ' | b'\t'))
+        };
+    const SLASH: u16 = b'\\' as u16;
+    const QUOTE: u16 = b'"' as u16;
+    if quoted {
+        line.push(QUOTE);
+    }
+    let mut slashes = 0;
+    for unit in arg.encode_wide() {
+        if unit == QUOTE {
+            line.extend(std::iter::repeat_n(SLASH, slashes));
+            line.push(if batch { QUOTE } else { SLASH });
+        }
+        append_literal(line, unit, batch);
+        slashes = if unit == SLASH { slashes + 1 } else { 0 };
+    }
+    if quoted {
+        line.extend(std::iter::repeat_n(SLASH, slashes));
+        line.push(QUOTE);
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
-    #[test]
-    fn auxiliary_threads_do_not_hide_the_suspended_primary_thread() {
-        for counts in [[0, 1, 0], [1, 0, 1]] {
-            let mut visited = Vec::new();
-            resume_threads(counts, |count| {
-                visited.push(count);
-                Ok(count)
-            })
-            .unwrap();
-            assert_eq!(visited, counts);
-        }
-        for counts in [vec![], vec![0, 0], vec![1, 2]] {
-            assert!(resume_threads(counts, Ok).is_err());
+    #[tokio::test]
+    async fn explicit_dotted_program_can_omit_exe() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let _fixture_dir = crate::kits::tests::TestKits(dir.clone());
+        let exe = dir.join("runner.1.exe");
+        std::fs::copy(std::env::var_os("COMSPEC").unwrap(), &exe).unwrap();
+        for program in [dir.join("runner.1"), exe] {
+            let mut cmd = tokio::process::Command::new(program);
+            cmd.env("SystemRoot", std::env::var_os("SystemRoot").unwrap())
+                .args(["/d", "/c", "exit 17"]);
+            let (mut child, _job) = KitJob::spawn(&mut cmd, Launch::Task).unwrap();
+            assert_eq!(child.wait().await.unwrap().code(), Some(17));
         }
     }
 
     #[tokio::test]
-    async fn suspended_process_runs_only_after_job_assignment_and_resume() {
-        let mut command = Command::new("cmd.exe");
-        command.args(["/C", "exit", "0"]);
-        let (mut child, _job) = KitJob::spawn(&mut command).unwrap();
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_secs(10), child.wait())
+    async fn drive_directories_are_only_passed_through_from_the_parent() {
+        const MARKER: &str = "HEART_PORTAL_ENV_TEST_EXE";
+        if std::env::var_os(MARKER).is_none() {
+            // cd creates a real hidden drive entry even if the test runner
+            // itself wasn't started from cmd. Never mutate its environment.
+            use std::os::windows::process::CommandExt;
+            let result = Command::new(std::env::var_os("COMSPEC").unwrap())
+                .env(MARKER, std::env::current_exe().unwrap())
+                .args(["/D", "/C"])
+                .raw_arg(format!(r#"cd /d . && "%{MARKER}%" drive_directories_are_only_passed_through_from_the_parent"#))
+                .output().unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stdout)
+            );
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+            return;
+        }
+        let (key, value) = std::env::vars_os()
+            .find(|(k, _)| matches!(k.as_encoded_bytes(), [b'=', _, b':']))
+            .expect("cmd drive directory");
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.env_clear().env(&key, &value);
+        let mut entry = key.clone();
+        entry.push("=");
+        entry.push(&value);
+        let expected = entry.encode_wide().chain([0, 0]).collect::<Vec<_>>();
+        assert_eq!(environment(&command, Launch::Installer).unwrap(), expected);
+        assert!(environment(&command, Launch::Kit).is_err());
+        command.env(&key, "changed");
+        assert!(environment(&command, Launch::Installer).is_err());
+        command.env_clear().env("a=b", "invalid");
+        assert!(environment(&command, Launch::Installer).is_err());
+
+        for background in [false, true] {
+            let mut cmd = tokio::process::Command::new(std::env::var_os("COMSPEC").unwrap());
+            crate::exec_policy::configure_shell_command(
+                &mut cmd,
+                &format!("if defined {MARKER} exit /b 1"),
+                &crate::config::PortalConfig::default(),
+                ".",
+                ExecShell::Default,
+            );
+            let (mut child, _owner) = KitJob::spawn(
+                &mut cmd,
+                Launch::Tool {
+                    background,
+                    host_shell: Some(ExecShell::Default),
+                },
+            )
+            .unwrap();
+            assert!(child.wait().await.unwrap().success());
+        }
+    }
+
+    #[test]
+    fn invalid_job_cannot_fall_back_to_an_unowned_process() {
+        let mut command = Command::new(std::env::var_os("COMSPEC").unwrap());
+        command.args(["/D", "/C", "exit"]).env_clear();
+        command.env("SystemRoot", std::env::var_os("SystemRoot").unwrap());
+        let (exe, line) = command_line(&command, Launch::Task).unwrap();
+        let input = File::open("NUL").unwrap();
+        let output = File::options().write(true).open("NUL").unwrap();
+        let error = output.try_clone().unwrap();
+        // A real, open handle of the wrong type exercises the Windows launch
+        // failure without invalidating any handle the process owns.
+        let not_a_job = OwnedHandle::from(input.try_clone().unwrap());
+        let result = windows_process::create(
+            &exe,
+            line,
+            None,
+            &environment(&command, Launch::Task).unwrap(),
+            [input.into(), output.into(), error.into()],
+            &not_a_job,
+            None,
+        );
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn closing_the_job_stops_the_waiting_runner_without_closing_stdin() {
+        let mut cmd = tokio::process::Command::new(std::env::var_os("COMSPEC").unwrap());
+        cmd.args(["/D", "/Q"]).env_clear();
+        for key in ["SystemRoot", "COMSPEC"] {
+            cmd.env(key, std::env::var_os(key).unwrap());
+        }
+        let (mut child, job) = KitJob::spawn(&mut cmd, Launch::Runner).unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).split(b'\n');
+        let mut member = 0;
+        assert_ne!(
+            unsafe {
+                IsProcessInJob(
+                    child.process.as_raw_handle(),
+                    job.0.as_raw_handle(),
+                    &mut member,
+                )
+            },
+            0
+        );
+        assert_eq!(member, 1);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            use tokio::io::AsyncWriteExt;
+            stdin.write_all(b"echo running\r\n").await.unwrap();
+            stdin.flush().await.unwrap();
+            while !lines
+                .next_segment()
                 .await
                 .unwrap()
                 .unwrap()
-                .success()
-        );
+                .ends_with(b"running\r")
+            {}
+            assert!(child.try_wait().unwrap().is_none());
+            drop(job);
+            child.wait().await.unwrap();
+            drop(stdin);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_arguments_reach_the_child_unchanged() {
+        let args = ["", "目录 a", r#"a b\"#, r#"one\"two"#, "a&b", "100%"];
+        let marker = "PORTAL_TEST_JOB_ARGUMENTS";
+        if std::env::var_os(marker).is_some() {
+            assert!(std::env::args()
+                .collect::<Vec<_>>()
+                .ends_with(&args.map(String::from)));
+            println!("{marker}");
+            return;
+        }
+        let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
+        cmd.env_clear()
+            .env(marker, "1")
+            .env("SystemRoot", std::env::var_os("SystemRoot").unwrap())
+            .args([
+                "--exact",
+                "--nocapture",
+                "mcp::windows_job::tests::native_arguments_reach_the_child_unchanged",
+            ])
+            .args(args);
+        let (mut child, _job) = KitJob::spawn(&mut cmd, Launch::Task).unwrap();
+        let mut output = String::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut output)
+            .await
+            .unwrap();
+        assert!(child.wait().await.unwrap().success());
+        assert!(output.contains(marker));
     }
 }

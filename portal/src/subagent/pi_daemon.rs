@@ -43,11 +43,12 @@ use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, Command as TokioCommand};
+use tokio::process::{ChildStdin, Command as TokioCommand};
 use tokio::sync::mpsc;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::time;
@@ -190,11 +191,17 @@ impl DaemonHealth {
     }
 }
 
+struct DaemonChild {
+    process: crate::mcp::Child,
+    // Keep ownership through the RPC greeting, normal use and shutdown.
+    #[cfg(windows)]
+    _owner: crate::mcp::ProcessOwner,
+}
+
 #[derive(Default)]
 struct DaemonState {
-    child: Option<Child>,
-    /// Held open for pi change P1: stdin EOF is the daemon's exit signal, so
-    /// a SIGKILLed Portal cannot leave a daemon behind.
+    child: Option<DaemonChild>,
+    /// Closing stdin requests a cooperative exit from a compatible daemon.
     child_stdin: Option<ChildStdin>,
     client: Option<Arc<PiClient>>,
     adopted: bool,
@@ -204,7 +211,7 @@ struct DaemonState {
 }
 
 struct WarmBuiltin {
-    child: Child,
+    child: crate::mcp::Child,
     owner: crate::mcp::ProcessOwner,
     stdin: ChildStdin,
     stdout: tokio::process::ChildStdout,
@@ -409,6 +416,7 @@ impl PiDaemon {
             anyhow::bail!("no subagent runtime configured; set [subagent].command in portal.toml");
         }
 
+        #[cfg(unix)]
         let socket = self.socket_path();
         let mut cmd = TokioCommand::new(&argv[0]);
         cmd.args(&argv[1..]);
@@ -450,7 +458,9 @@ impl PiDaemon {
             // pi change P1: exit gracefully when Portal's stdin pipe closes.
             .env("PRIME_AGENT_DAEMON_EXIT_ON_STDIN_CLOSE", "1")
             .env("PRIME_AGENT_HEADLESS", "1")
-            .current_dir(&self.config.workspace_root)
+            .current_dir(&self.config.workspace_root);
+        #[cfg(not(windows))]
+        cmd
             .stdin(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -459,10 +469,14 @@ impl PiDaemon {
         // stdio fallback it *is* the protocol.
         #[cfg(unix)]
         cmd.stdout(Stdio::null());
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         cmd.stdout(Stdio::piped());
 
+        #[cfg(not(windows))]
         let mut child = cmd.spawn().context("starting the subagent runtime")?;
+        #[cfg(windows)]
+        let (mut child, owner) = crate::mcp::ProcessOwner::spawn(&mut cmd, crate::mcp::Launch::Runner)
+            .context("starting the subagent runtime")?;
         let pid = child.id();
         // Kept for the lifetime of the daemon; dropping it asks pi to exit.
         let child_stdin = child.stdin.take();
@@ -480,7 +494,11 @@ impl PiDaemon {
             self.sessions_dir().display()
         );
 
-        state.child = Some(child);
+        state.child = Some(DaemonChild {
+            process: child,
+            #[cfg(windows)]
+            _owner: owner,
+        });
         state.child_stdin = child_stdin;
         state.adopted = false;
         state.pid = pid;
@@ -498,7 +516,7 @@ impl PiDaemon {
             Err(e) => {
                 // A failed start must not leave a half-live child around.
                 if let Some(mut child) = state.child.take() {
-                    let _ = child.start_kill();
+                    let _ = child.process.start_kill();
                 }
                 state.child_stdin = None;
                 state.pid = None;
@@ -528,7 +546,7 @@ impl PiDaemon {
         let mut last_err;
         loop {
             if let Some(child) = state.child.as_mut() {
-                if let Ok(Some(status)) = child.try_wait() {
+                if let Ok(Some(status)) = child.process.try_wait() {
                     state.mode = TransportMode::Stdio;
                     anyhow::bail!(
                         "subagent runtime exited during startup ({status}){}",
@@ -617,7 +635,7 @@ impl PiDaemon {
             return;
         };
 
-        match time::timeout(grace, child.wait()).await {
+        match time::timeout(grace, child.process.wait()).await {
             Ok(Ok(status)) => {
                 debug!("pi daemon exited cleanly ({status})");
                 state.pid = None;
@@ -627,10 +645,10 @@ impl PiDaemon {
             Err(_) => warn!("pi daemon ignored shutdown after {grace:?}; terminating"),
         }
 
-        let _ = child.start_kill();
-        if time::timeout(SIGKILL_GRACE, child.wait()).await.is_err() {
+        let _ = child.process.start_kill();
+        if time::timeout(SIGKILL_GRACE, child.process.wait()).await.is_err() {
             warn!("pi daemon survived termination; killing");
-            let _ = child.kill().await;
+            let _ = child.process.kill().await;
         }
         state.pid = None;
     }
@@ -645,7 +663,7 @@ impl PiDaemon {
     /// is folded into a [`StdioResult`] as it streams, and its human-readable
     /// noise on stderr is appended to the same `daemon.log`.
     ///
-    /// Cancellation is by drop: the child is `kill_on_drop`, so aborting the
+    /// Cancellation is by drop: releasing the process owner when aborting the
     /// future kills pi. Reported turns and tokens stop the process at the
     /// budget limit. An explicit whole-task deadline also stops the process.
     pub async fn run_stdio_task(&self, task: StdioTask) -> Result<StdioRun> {
@@ -688,12 +706,8 @@ impl PiDaemon {
             .env("PRIME_AGENT_CODING_AGENT_DIR", self.agent_dir())
             .env("PRIME_AGENT_SESSION_DIR", self.sessions_dir())
             .env("PRIME_AGENT_HEADLESS", "1")
-            .current_dir(self.pi_dir())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        let (mut child, owner) = crate::mcp::ProcessOwner::spawn_exec(&mut cmd)
+            .current_dir(self.pi_dir());
+        let (mut child, owner) = crate::mcp::ProcessOwner::spawn(&mut cmd, crate::mcp::Launch::Runner)
             .context("starting the subagent task")?;
         let stdin = child.stdin.take().ok_or_else(|| anyhow::anyhow!("subagent stdin was not piped"))?;
         let stdout = child.stdout.take().ok_or_else(|| anyhow::anyhow!("subagent stdout was not piped"))?;
@@ -778,13 +792,8 @@ impl PiDaemon {
                 .env("PRIME_AGENT_CODING_AGENT_DIR", self.agent_dir())
                 .env("PRIME_AGENT_SESSION_DIR", self.sessions_dir())
                 .env("PRIME_AGENT_HEADLESS", "1")
-                .current_dir(&task.workdir)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
-
-            let (mut child, owner) = crate::mcp::ProcessOwner::spawn_exec(&mut cmd)
+                .current_dir(&task.workdir);
+            let (mut child, owner) = crate::mcp::ProcessOwner::spawn(&mut cmd, crate::mcp::Launch::Task)
                 .context("starting the subagent task")?;
             let stdout = child.stdout.take().ok_or_else(|| anyhow::anyhow!("subagent stdout was not piped"))?;
             let stderr = child.stderr.take().ok_or_else(|| anyhow::anyhow!("subagent stderr was not piped"))?;
@@ -1239,17 +1248,24 @@ pub async fn provision_pi_into(root: &Path, npm: Option<&Path>, force: bool) -> 
 /// [`NPM_INSTALL_TIMEOUT`]. `Err` carries a one-line reason.
 async fn run_npm_install(npm: &Path, root: &Path) -> std::result::Result<(), String> {
     let spec = format!("{PI_NPM_PACKAGE}@{PI_PINNED_VERSION}");
+    let installer = |program: &Path| {
+        let mut command = TokioCommand::new(program);
+        if cfg!(windows) {
+            command.envs(std::env::vars_os());
+        }
+        command
+    };
     let mut command = if npm.extension().is_some_and(|ext| ext == "js") {
         let runtime = crate::task_environment::bundled_runtime().map_err(|e| e.to_string())?
             .ok_or_else(|| "Bundled Node runtime is missing".to_string())?;
         let node = runtime.root.join(runtime.node.path);
-        let mut command = TokioCommand::new(&node);
+        let mut command = installer(&node);
         command.arg(npm);
         let mut paths = vec![node.parent().unwrap().to_path_buf()];
         if let Some(path) = std::env::var_os("PATH") { paths.extend(std::env::split_paths(&path)); }
         command.env("PATH", std::env::join_paths(paths).map_err(|e| e.to_string())?);
         command
-    } else { TokioCommand::new(npm) };
+    } else { installer(npm) };
     command.arg("install")
         .arg("--prefix")
         .arg(root)
@@ -1257,14 +1273,10 @@ async fn run_npm_install(npm: &Path, root: &Path) -> std::result::Result<(), Str
         .arg("--no-audit")
         .arg("--loglevel=error")
         .arg(&spec)
-        .current_dir(root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .current_dir(root);
     // Dropping this future (shutdown/cancellation) terminates the entire
     // installer tree through the same ownership used by shell and pi tasks.
-    let (mut child, owner) = crate::mcp::ProcessOwner::spawn_exec(&mut command)
+    let (mut child, owner) = crate::mcp::ProcessOwner::spawn(&mut command, crate::mcp::Launch::Installer)
         .map_err(|e| format!("spawning {}: {e}", npm.display()))?;
     let stderr = child.stderr.take().expect("piped installer stderr");
     let (status, stderr_tail) = time::timeout(NPM_INSTALL_TIMEOUT, async {

@@ -19,7 +19,7 @@ pub fn shell_command(config: &PortalConfig, source: &str, workdir: &str, shell: 
             paths.extend(runtime.bin_paths());
             // Preserve the platform paths configure_shell_command already supplied.
             let configured_path = command.as_std().get_envs()
-                .find_map(|(key, value)| (key == "PATH").then_some(value).flatten())
+                .find_map(|(key, value)| key.eq_ignore_ascii_case("PATH").then_some(value).flatten())
                 .unwrap_or_default();
             paths.extend(std::env::split_paths(configured_path));
             #[cfg(windows)]
@@ -49,7 +49,6 @@ pub fn shell_command(config: &PortalConfig, source: &str, workdir: &str, shell: 
             .into_iter().chain(crate::windows_sandbox::SYSTEM_ENV.iter().copied()) {
             if let Some(value) = std::env::var_os(key) { command.env(key, value); }
         }
-        command.creation_flags(0x08000000);
         return Ok(command);
     }
     #[cfg(target_os = "macos")]

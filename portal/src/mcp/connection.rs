@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as SyncMutex, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
-use tokio::process::Child;
+use super::{Child, Launch};
 use tokio::sync::{oneshot, Mutex};
 use tracing::{debug, error, warn};
 
@@ -185,8 +185,6 @@ impl McpConnection {
                 command.env(name, value);
             }
         }
-        #[cfg(windows)]
-        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
         command
             .args(&config.command[1..])
             .envs(&config.env)
@@ -195,17 +193,13 @@ impl McpConnection {
             .env_remove("PORTAL_CONNECT_LINK")
             .env_remove("PORTAL_MCP_TOKEN")
             .env_remove("HEART_PORTAL_READY_FILE")
-            .env_remove("HEART_PORTAL_READY_NONCE")
-            .kill_on_drop(true)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
+            .env_remove("HEART_PORTAL_READY_NONCE");
 
         if let Some(cwd) = &config.cwd {
             command.current_dir(cwd);
         }
 
-        let (mut child, owner) = ProcessOwner::spawn(&mut command)
+        let (mut child, owner) = ProcessOwner::spawn(&mut command, Launch::Kit)
             .with_context(|| format!("Failed to spawn MCP server '{}'", config.name))?;
 
         let stdin = child.stdin.take().ok_or_else(|| {
@@ -994,7 +988,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("portal kit ({})", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let _fixture_dir = crate::kits::tests::TestKits(dir.clone());
-        let script = dir.join("kit shim.cmd");
+        let script = dir.join("kit ^ %SystemRoot% & 50% shim.cmd");
+        // An exact script path must not be shadowed by an appended .exe.
+        std::fs::write(script.with_extension("cmd.exe"), []).unwrap();
         std::fs::write(
             &script,
             concat!(
