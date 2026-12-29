@@ -434,6 +434,10 @@ pub fn run(request: &Request) -> Result<u32> {
     let cwd_text = cwd.to_string_lossy();
     let cwd_native = cwd_text.strip_prefix(r"\\?\").unwrap_or(&cwd_text);
     anyhow::ensure!(!cwd_native.starts_with("UNC\\"), "Network workspaces are not supported by the offline sandbox");
+    // Concurrent helpers use the same AppContainer profile even on an ACL
+    // cache hit. Protect profile setup through CreateProcessW and resume,
+    // then let commands with standing grants run concurrently.
+    let acl_lock = AclLock::acquire(cancel.as_raw_handle(), &root)?;
     let mut profile = Profile::create(&root)?;
     let mut config = crate::config::PortalConfig::default();
     config.security.workspace_root = root.clone();
@@ -445,22 +449,9 @@ pub fn run(request: &Request) -> Result<u32> {
     let protected_paths = request.protected_paths.iter().map(|p| p.canonicalize()
         .context("Resolve protected sandbox configuration")).collect::<Result<Vec<_>>>()?;
     let runtime_root = task_environment.runtime.as_ref().map(|runtime| runtime.root.as_path());
-    let mut cache_ready = cache_matches(&root, runtime_root, profile.sid)?;
-    // Name-based secret/config exclusions need a fresh boundary pass. Keep the
-    // fast standing-grant path for ordinary projects; once a boundary object
-    // exists, use the original full preparation so every descendant is checked.
-    if cache_ready && !boundary_paths(&root, &protected_paths, profile.sid)?.is_empty() { cache_ready = false; }
-    // Only the first preparation (or an invalidated cache) needs the global
-    // ACL mutex. Commands using an already materialized grant do not wait for
-    // another command to finish.
-    let acl_lock = if cache_ready { None } else { Some(AclLock::acquire(cancel.as_raw_handle(), &root)?) };
-    if acl_lock.is_some() {
-        cache_ready = cache_matches(&root, runtime_root, profile.sid)?;
-        // Another invocation may have materialized the standing grant while
-        // this call waited. Recheck boundaries after the lock handoff too;
-        // otherwise a newly-created secret path could bypass the deny pass.
-        if cache_ready && !boundary_paths(&root, &protected_paths, profile.sid)?.is_empty() { cache_ready = false; }
-    }
+    // Verify current workspace boundaries after acquiring the workspace lock.
+    let cache_ready = cache_matches(&root, runtime_root, profile.sid)?
+        && boundary_paths(&root, &protected_paths, profile.sid)?.is_empty();
     if !cache_ready {
         prepare_workspace(&mut profile, &root, &protected_paths, cancel.as_raw_handle())?;
         if let Some(runtime) = &task_environment.runtime {
