@@ -186,6 +186,9 @@ pub(crate) fn configure_shell_command(
     // Keep raw_arg: C-runtime escaping would break cmd's quotes and operators.
     #[cfg(windows)]
     {
+        // The native job launcher forwards only explicitly selected variables.
+        // Capture the full-access environment before the removals below.
+        cmd.envs(std::env::vars_os());
         match shell {
             ExecShell::Default => {
                 cmd.raw_arg("/D /S /C").raw_arg(format!("\"{}\"", command));
@@ -201,7 +204,6 @@ pub(crate) fn configure_shell_command(
             }
         }
         cmd.current_dir(workdir);
-        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW for foreground/background exec
     }
     #[cfg(not(windows))]
     {

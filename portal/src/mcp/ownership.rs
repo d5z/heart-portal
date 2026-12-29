@@ -1,8 +1,57 @@
 //! Own only this MCP server's process tree. This is lifecycle containment,
 //! not a filesystem/network sandbox or a boundary against hostile same-user code.
+#[cfg(windows)]
+pub(crate) use super::windows_job::Child;
 use anyhow::Result;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::process::{Child, Command};
+#[cfg(not(windows))]
+pub(crate) use tokio::process::Child;
+use tokio::process::Command;
+
+#[derive(Clone, Copy)]
+pub(crate) enum Launch {
+    Kit,
+    Runner,
+    Task,
+    Installer,
+    Tool {
+        background: bool,
+        #[cfg(windows)]
+        host_shell: Option<crate::exec_policy::ExecShell>,
+    },
+}
+
+impl Launch {
+    pub(super) fn pipe_stdin(self) -> bool {
+        matches!(
+            self,
+            Self::Kit
+                | Self::Runner
+                | Self::Tool {
+                    background: true,
+                    ..
+                }
+        )
+    }
+
+    #[cfg(unix)]
+    fn configure_io(self, command: &mut Command) {
+        use std::process::Stdio;
+        command
+            .stdin(if self.pipe_stdin() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(if matches!(self, Self::Installer) {
+                Stdio::null()
+            } else {
+                Stdio::piped()
+            })
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+    }
+}
 
 pub(crate) struct ProcessOwner {
     stopped: AtomicBool,
@@ -47,17 +96,21 @@ impl ProcessOwner {
         Ok(())
     }
 
-    pub fn spawn(command: &mut Command) -> Result<(Child, Self)> {
-        Self::spawn_owned(command, true)
-    }
-
-    pub(crate) fn spawn_exec(command: &mut Command) -> Result<(Child, Self)> {
-        Self::spawn_owned(command, false)
-    }
-
-    pub(crate) fn spawn_tool(command: &mut Command) -> Result<(Child, Self)> {
+    pub(crate) fn spawn_tool(
+        command: &mut Command,
+        background: bool,
+        _config: &crate::config::PortalConfig,
+        _shell: crate::exec_policy::ExecShell,
+    ) -> Result<(Child, Self)> {
+        let launch = Launch::Tool {
+            background,
+            #[cfg(windows)]
+            host_shell: (_config.security.permission_mode
+                == crate::config::PermissionMode::FullAccess)
+                .then_some(_shell),
+        };
         #[cfg(not(unix))]
-        return Self::spawn_exec(command);
+        return Self::spawn(command, launch);
 
         #[cfg(unix)]
         {
@@ -74,7 +127,8 @@ impl ProcessOwner {
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
-            let (mut leader, mut owner) = Self::spawn_exec(&mut guard)?;
+            let (mut leader, mut owner) = Self::spawn_group(&mut guard)?;
+            launch.configure_io(command);
             let child = command.process_group(owner.group).spawn()?;
             owner.command_pid = child.id().expect("newly spawned tool") as i32;
             // Child::wait closes stdin unless we take it first. Reap the leader
@@ -88,16 +142,16 @@ impl ProcessOwner {
         }
     }
 
-    fn spawn_owned(command: &mut Command, _kit: bool) -> Result<(Child, Self)> {
+    pub(crate) fn spawn(command: &mut Command, launch: Launch) -> Result<(Child, Self)> {
         #[cfg(windows)]
         {
-            let sandboxed = !_kit && command.as_std().get_args().next().is_some_and(|arg| arg == "sandbox-run");
-            let (child, job) = if _kit {
-                super::windows_job::KitJob::spawn(command)?
-            } else {
-                super::windows_job::KitJob::spawn_exec(command)?
+            let (child, job) = super::windows_job::KitJob::spawn(command, launch)?;
+            let sandbox_pid = match launch {
+                Launch::Tool {
+                    host_shell: None, ..
+                } => child.id(),
+                _ => None,
             };
-            let sandbox_pid = if sandboxed { child.id() } else { None };
             Ok((
                 child,
                 Self {
@@ -109,24 +163,29 @@ impl ProcessOwner {
         }
         #[cfg(unix)]
         {
-            // A dedicated group keeps ordinary launcher descendants together.
-            command.process_group(0);
-            let child = command.spawn()?;
-            let group = child
-                .id()
-                .ok_or_else(|| anyhow::anyhow!("MCP process has no PID"))?
-                as i32;
-            Ok((
-                child,
-                Self {
-                    stopped: AtomicBool::new(false),
-                    group,
-                    command_pid: group,
-                },
-            ))
+            launch.configure_io(command);
+            Self::spawn_group(command)
         }
         #[cfg(not(any(windows, unix)))]
         anyhow::bail!("MCP process ownership is unsupported on this platform")
+    }
+
+    #[cfg(unix)]
+    fn spawn_group(command: &mut Command) -> Result<(Child, Self)> {
+        // A dedicated group keeps ordinary launcher descendants together.
+        command.process_group(0);
+        let child = command.spawn()?;
+        let group = child
+            .id()
+            .ok_or_else(|| anyhow::anyhow!("MCP process has no PID"))? as i32;
+        Ok((
+            child,
+            Self {
+                stopped: AtomicBool::new(false),
+                group,
+                command_pid: group,
+            },
+        ))
     }
 
     // Waiting on the immediate child proves nothing about its descendants.
@@ -213,7 +272,7 @@ mod tests {
     async fn graceful_exit_keeps_the_leader_unreaped_until_group_cleanup() {
         let mut command = Command::new("/bin/sh");
         command.args(["-c", "exit 0"]);
-        let (mut child, owner) = ProcessOwner::spawn(&mut command).unwrap();
+        let (mut child, owner) = ProcessOwner::spawn(&mut command, Launch::Kit).unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(3), owner.wait_unreaped())
             .await
             .unwrap()
@@ -234,7 +293,7 @@ mod tests {
     async fn lost_child_ownership_prevents_group_signalling() {
         let mut command = Command::new("/bin/sh");
         command.args(["-c", "exit 0"]);
-        let (mut child, owner) = ProcessOwner::spawn(&mut command).unwrap();
+        let (mut child, owner) = ProcessOwner::spawn(&mut command, Launch::Kit).unwrap();
         child.wait().await.unwrap();
         assert_eq!(
             ProcessOwner::exit_observed(owner.group)

@@ -74,7 +74,7 @@ impl KitEnvironment {
         });
         #[cfg(windows)]
         values.entry("PATHEXT".into()).or_insert_with(|| {
-            std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into())
+            std::env::var("PATHEXT").unwrap_or_else(|_| crate::windows_process::DEFAULT_PATHEXT.into())
         });
         values
     }

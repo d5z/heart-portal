@@ -214,6 +214,34 @@ readiness remains independent of cloud reachability. The client owns rollback.
 
 ## Verifying a paired change
 
+On Windows, Portal passes a private kill-on-close Job Object to `CreateProcessW`
+for each built-in Pi worker, including prewarmed workers and replacements.
+Standalone Portal also owns its Windows RPC probe from launch through
+the greeting, any connected session and shutdown. Closing stdin requests
+cooperative exit. Job ownership covers a forced exit even when Pi ignores EOF.
+This closes the gap between process creation and job assignment when Portal
+is forcibly terminated. A failed assignment fails the launch. Only standard
+I/O handles are inherited. The sandbox still verifies the AppContainer token
+before resuming the primary thread. Host commands and installation preserve
+Windows hidden drive directories inherited from the parent. A kit or a
+sandbox cannot supply these entries.
+
+Run `pnpm run test:subagent-runtime --windows-restart` from the client checkout
+after building Portal. The test uses an isolated profile, the bundled Pi and a
+local model fixture. The delay sweep avoids pre-kill queries that would change
+the race timing. Separate cold runs hold model output until the test has seen
+a request and recorded the live worker. Shutdown and explicit restart run
+both after completion and during a held request. A foreground tool run tracks the
+shell's child by parent PID, PID and creation time after the shell exits.
+The standalone probe uses a bounded RPC stand-in. Sampling targets 2, 10 and
+15 seconds after each exit. The report in
+`test-results/subagent/windows-restart.json` records the running binary's
+SHA-256, checkout revisions and dirty flags, process identities,
+request and delivery counts, and the new task's final state. An interrupted
+send without a receipt must stay unconfirmed and must not be replayed.
+Windows `pnpm run test:all` runs the native suite. `pnpm test` checks PID reuse,
+retained partial output and duplicate callbacks on all platforms.
+
 Run these commands in the Town-Client checkout with this repository at
 `heart-portal/`. Build first so the tests exercise the edited engine and the
 bundled Pi runtime. The macOS runtime tests use a local model fixture.

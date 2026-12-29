@@ -18,6 +18,8 @@ mod sensitive_paths;
 mod macos_sandbox;
 #[cfg(windows)]
 mod windows_sandbox;
+#[cfg(windows)]
+mod windows_process;
 mod heart_callback;
 mod kits;
 #[cfg(target_os = "macos")]

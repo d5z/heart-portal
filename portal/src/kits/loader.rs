@@ -452,12 +452,13 @@ fn find_binary_at_with_extensions(path: &Path, _pathext: Option<&str>) -> Option
     // npm installs both a POSIX shim and a `.cmd` launcher. On Windows,
     // selecting the extensionless file first fails with Win32 error 193.
     #[cfg(windows)]
-    if path.extension().is_none() {
-        for ext in _pathext
-            .unwrap_or(".COM;.EXE;.BAT;.CMD")
-            .split(';')
-            .filter(|ext| !ext.is_empty())
-        {
+    {
+        let pathext = _pathext.unwrap_or(crate::windows_process::DEFAULT_PATHEXT);
+        if path.extension().is_some() {
+            return crate::windows_process::exe_fallback(path, pathext)
+                .or_else(|| path.is_file().then(|| path.to_owned()));
+        }
+        for ext in pathext.split(';').filter(|ext| !ext.is_empty()) {
             let mut candidate = path.as_os_str().to_os_string();
             candidate.push(ext);
             let candidate = PathBuf::from(candidate);
@@ -465,8 +466,9 @@ fn find_binary_at_with_extensions(path: &Path, _pathext: Option<&str>) -> Option
                 return Some(candidate);
             }
         }
-        return None;
+        None
     }
+    #[cfg(not(windows))]
     path.is_file().then(|| path.to_path_buf())
 }
 
@@ -557,6 +559,28 @@ mod tests {
 
         assert_eq!(PathBuf::from(&command[0]), kit_dir.join("bin/server"));
         assert_eq!(command[1], "--stdio");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dotted_windows_kit_program_respects_kit_extensions() {
+        let root = crate::kits::tests::TestKits::new();
+        let dir = &root.0;
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        let exe = dir.join("bin").join("runner.1.exe");
+        std::fs::write(&exe, []).unwrap();
+        let command = vec!["bin/runner.1".to_owned()];
+        for (extensions, expected) in [(".CMD;.EXE", true), (".CMD", false)] {
+            let env = std::collections::HashMap::from([("PATHEXT".into(), extensions.into())]);
+            let resolved = resolve_command_with_environment(dir, &command, &env);
+            assert_eq!(command_binary_exists(&resolved), expected);
+            if expected {
+                assert_eq!(
+                    Path::new(&resolved[0]).canonicalize().unwrap(),
+                    exe.canonicalize().unwrap()
+                );
+            }
+        }
     }
 
     #[cfg(windows)]

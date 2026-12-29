@@ -2,6 +2,7 @@
 //! restricted inherited handles, and a kill-on-close job for the entire tree.
 //! Does not change integrity labels or grant access to Everyone/All App Packages.
 use anyhow::{Context, Result};
+use crate::windows_process;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -415,24 +416,6 @@ fn boundary_paths(root: &Path, protected_paths: &[PathBuf], sid: *mut c_void) ->
     Ok(result)
 }
 
-struct Attributes { storage: Vec<usize>, pointer: LPPROC_THREAD_ATTRIBUTE_LIST }
-impl Attributes {
-    fn new() -> Result<Self> {
-        let mut size = 0;
-        unsafe { InitializeProcThreadAttributeList(null_mut(), 3, 0, &mut size); }
-        anyhow::ensure!(size > 0 && size < 65536, "Invalid process attribute allocation");
-        let mut storage = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
-        let pointer = storage.as_mut_ptr().cast();
-        check(unsafe { InitializeProcThreadAttributeList(pointer, 3, 0, &mut size) }, "Initialize process attributes")?;
-        Ok(Self { storage, pointer })
-    }
-    fn set<T>(&mut self, kind: u32, value: &mut T) -> Result<()> {
-        check(unsafe { UpdateProcThreadAttribute(self.pointer, 0, kind as usize,
-            (value as *mut T).cast(), std::mem::size_of::<T>(), null_mut(), null()) }, "Set sandbox process attribute")
-    }
-}
-impl Drop for Attributes { fn drop(&mut self) { unsafe { DeleteProcThreadAttributeList(self.pointer); } let _ = &self.storage; } }
-
 pub fn run_payload(encoded: &str) -> Result<u32> {
     anyhow::ensure!(encoded.len() < 28000, "Invalid sandbox payload size");
     let request: Request = serde_json::from_slice(&base64::engine::general_purpose::STANDARD.decode(encoded)?)?;
@@ -510,29 +493,17 @@ pub fn run(request: &Request) -> Result<u32> {
         format!("\"{}\" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \". ([ScriptBlock]::Create([Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('{}'))))\"", exe.display(),
             crate::exec_policy::powershell_encoded_command(&script))
     } else { format!("\"{}\" /D /S /C \"{}\"", exe.display(), request.source) };
-    let mut command = wide(source);
     let runtime_capabilities = [Capability::named("registryRead")?, Capability::named("lpacInstrumentation")?, Capability::named("lpacCom")?];
     let mut entries: Vec<_> = runtime_capabilities.iter().map(|capability| SID_AND_ATTRIBUTES { Sid: capability.0, Attributes: 0x4 /* SE_GROUP_ENABLED */ }).collect();
-    let mut capabilities = SECURITY_CAPABILITIES { AppContainerSid: profile.sid, Capabilities: entries.as_mut_ptr(), CapabilityCount: entries.len() as u32, Reserved: 0 };
-    let mut attributes = Attributes::new()?;
-    attributes.set(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &mut capabilities)?;
-    let mut lpac = 1u32; // PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT
-    attributes.set(PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY, &mut lpac)?;
-    let current = unsafe { GetCurrentProcess() };
-    let mut owned = vec![];
-    for kind in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+    let capabilities = SECURITY_CAPABILITIES { AppContainerSid: profile.sid, Capabilities: entries.as_mut_ptr(), CapabilityCount: entries.len() as u32, Reserved: 0 };
+    let duplicate = |kind| -> Result<OwnedHandle> {
+        let current = unsafe { GetCurrentProcess() };
         let original = unsafe { GetStdHandle(kind) };
         let mut copied = null_mut();
-        check(unsafe { DuplicateHandle(current, original, current, &mut copied, 0, 1, DUPLICATE_SAME_ACCESS) }, "Duplicate sandbox stdio")?;
-        owned.push(unsafe { OwnedHandle::from_raw_handle(copied) });
-    }
-    let mut handles = [owned[0].as_raw_handle(), owned[1].as_raw_handle(), owned[2].as_raw_handle()];
-    attributes.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &mut handles)?;
-    let mut startup = STARTUPINFOEXW::default();
-    startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
-    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    startup.StartupInfo.hStdInput = handles[0]; startup.StartupInfo.hStdOutput = handles[1]; startup.StartupInfo.hStdError = handles[2];
-    startup.lpAttributeList = attributes.pointer;
+        check(unsafe { DuplicateHandle(current, original, current, &mut copied, 0, 0, DUPLICATE_SAME_ACCESS) }, "Duplicate sandbox stdio")?;
+        Ok(unsafe { OwnedHandle::from_raw_handle(copied) })
+    };
+    let stdio = [duplicate(STD_INPUT_HANDLE)?, duplicate(STD_OUTPUT_HANDLE)?, duplicate(STD_ERROR_HANDLE)?];
     // No credentials, client capability paths, proxy configuration or host PATH.
     let mut environment = std::collections::BTreeMap::new();
     for (key, value) in task_environment.variables { environment.insert(key.to_uppercase(), value); }
@@ -552,22 +523,12 @@ pub fn run(request: &Request) -> Result<u32> {
         env.extend(wide(format!("{key}={value}")));
     }
     env.push(0);
-    let job_handle = unsafe { CreateJobObjectW(null(), null()) };
-    anyhow::ensure!(!job_handle.is_null(), "Cannot create sandbox job");
-    let job = unsafe { OwnedHandle::from_raw_handle(job_handle) };
-    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
-    limits.BasicLimitInformation.ActiveProcessLimit = 32;
-    check(unsafe { SetInformationJobObject(job.as_raw_handle(), JobObjectExtendedLimitInformation,
-        (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(), std::mem::size_of_val(&limits) as u32) }, "Configure sandbox job")?;
-    let mut info = PROCESS_INFORMATION::default();
-    check(unsafe { CreateProcessW(wide(&exe).as_ptr(), command.as_mut_ptr(), null(), null(), 1,
-        CREATE_NO_WINDOW | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
-        env.as_ptr().cast(), wide(cwd_native).as_ptr(), &startup.StartupInfo, &mut info) }, "Create AppContainer process")?;
-    let process = unsafe { OwnedHandle::from_raw_handle(info.hProcess) };
-    let thread = unsafe { OwnedHandle::from_raw_handle(info.hThread) };
+    let job = windows_process::job(true)?;
+    let windows_process::Process { handle: process, thread, .. } = windows_process::create(
+        &exe, source.encode_utf16().collect(), Some(Path::new(cwd_native)), &env,
+        stdio, &job, Some(&capabilities),
+    ).context("Create AppContainer process")?;
     let initialized = (|| -> Result<()> {
-        check(unsafe { AssignProcessToJobObject(job.as_raw_handle(), process.as_raw_handle()) }, "Assign sandbox job")?;
         let mut token = null_mut();
         check(unsafe { OpenProcessToken(process.as_raw_handle(), TOKEN_QUERY, &mut token) }, "Inspect sandbox token")?;
         let token = unsafe { OwnedHandle::from_raw_handle(token) };

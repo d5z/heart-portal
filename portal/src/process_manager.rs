@@ -353,17 +353,13 @@ impl ProcessManager {
         let notify = Arc::new(Notify::new());
 
         let mut cmd = crate::sandbox::shell_command(config, command, workdir, shell)?;
-        cmd.stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
 
         anyhow::ensure!(!commands.has_changed()? && *commands.borrow(), "Command permission changed before launch");
         if let Some(run) = &host { run.check()?; }
-        let (mut child, process_owner) = crate::mcp::ProcessOwner::spawn_tool(&mut cmd)?;
+        let (mut child, process_owner) = crate::mcp::ProcessOwner::spawn_tool(&mut cmd, true, config, shell)?;
         let process_owner = Arc::new(process_owner);
         let pid = child.id().unwrap_or_else(|| {
             tracing::warn!("Failed to get child process ID");
