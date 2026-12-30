@@ -112,7 +112,7 @@ fn parse_capability(
             })
         )
     };
-    let call: Call = serde_json::from_value(arguments).map_err(|err| {
+    let mut call: Call = serde_json::from_value(arguments).map_err(|err| {
         if computer {
             // The shared Call type also lists capability and id, which this tool rejects.
             invalid(
@@ -173,6 +173,15 @@ fn parse_capability(
             ));
         }
     }
+    if work {
+        // Explicit Work help is read-only. Forward the operation unchanged, without action data.
+        if help_operation.is_some() {
+            return Ok(serde_json::json!({"capability":capability,"operation":call.operation}));
+        }
+        // Flat callers can fill unused optional strings with empty placeholders.
+        call.id = call.id.filter(|id| !id.is_empty());
+        call.input_json = call.input_json.filter(|json| !json.is_empty());
+    }
     let operation = call.operation.as_deref();
     let decode = |field: &str, json: &str| {
         serde_json::from_str(json)
@@ -195,7 +204,7 @@ fn parse_capability(
             ))
         }
     };
-    // Dedicated tools accept empty inputs on help requests. Never discard actual arguments.
+    // Catalogs and other tools still reject nonempty help arguments.
     let catalog = call.operation.as_deref().is_none_or(|op| !op.contains('.'));
     if help_operation.is_some() || catalog {
         if call.id.is_some()
@@ -423,6 +432,8 @@ fn computer_response(text: &str) -> Result<Value> {
 pub struct ExecutionPolicy {
     pub full_access: bool,
     pub allow_exec: bool,
+    #[serde(default)]
+    pub resource_access: bool,
 }
 
 pub trait ClientHandler: Send + Sync {
@@ -583,6 +594,9 @@ impl DesktopClientHandler {
                 .context("Desktop client unavailable")?;
             anyhow::ensure!(bytes.len() < 4096, "Invalid Desktop client registration");
             let registration: serde_json::Value = serde_json::from_slice(&bytes)?;
+            if verb == "task-delegated" && registration["resourceProtocol"] != 1 {
+                return Ok(String::new());
+            }
             if verb == "security-mode" {
                 anyhow::ensure!(registration["permissionProtocol"] == 1, "Desktop execution policy unavailable");
             }
@@ -659,10 +673,15 @@ impl DesktopClientHandler {
             if let Some(error) = value["error"].as_str() {
                 anyhow::bail!("{error}");
             }
-            Ok(value["text"]
-                .as_str()
-                .context("Invalid client response")?
-                .to_string())
+            let text = value["text"].as_str().context("Invalid client response")?;
+            // Negotiate separately: older engines reject unknown execution policy fields.
+            if verb == "security-mode" && registration["resourceProtocol"] == 1 {
+                let mut policy: Value = serde_json::from_str(text)?;
+                anyhow::ensure!(policy.is_object(), "Invalid client policy");
+                policy["resourceAccess"] = true.into();
+                return Ok(policy.to_string());
+            }
+            Ok(text.to_owned())
         })
     }
 }
@@ -673,6 +692,46 @@ mod tests {
     use crate::{config::PortalConfig, tools::ToolHost};
     use serde_json::json;
     use std::sync::Arc;
+
+    #[test]
+    fn work_help_ignores_prefilled_arguments() {
+        let call = json!({
+            "operation": "run.start.help", "id": "", "input_json": "",
+            "input": {
+                "cursor": "", "item_id": "", "limit": 0, "request_id": "",
+                "scope": "scene", "section": "requirements", "task_id": "", "title": ""
+            }
+        });
+        assert_eq!(
+            parse_capability(call, Some("work")).unwrap(),
+            json!({"capability":"work","operation":"run.start.help"})
+        );
+        for args in [
+            json!({"operation":"task.list.help","input":r#"{"limit":2}"#}),
+            json!({"operation":"task.list.help","input":{"limit":2}}),
+            json!({"operation":"task.list.help","input_json":r#"{"limit":2}"#}),
+            json!({"operation":"task.list.help","input":{},"input_json":"{}"}),
+        ] {
+            assert_eq!(
+                parse_capability(args.clone(), Some("work")).unwrap(),
+                json!({"capability":"work","operation":args["operation"]})
+            );
+        }
+    }
+
+    #[test]
+    fn work_omits_empty_optional_strings_without_dropping_action_inputs() {
+        let input = json!({"item_id":"work_example","request_id":"start-1"});
+        let call = json!({"operation":"run.start","id":"","input":input,"input_json":""});
+        let parsed = parse_capability(call, Some("work")).unwrap();
+        assert!(parsed["id"].is_null());
+        assert_eq!(parsed["input"], input);
+        let lookup = json!({"operation":"task.get","id":"work_example","input_json":""});
+        assert_eq!(
+            parse_capability(lookup, Some("work")).unwrap()["id"],
+            "work_example"
+        );
+    }
 
     struct Echo;
     impl ClientHandler for Echo {
@@ -1133,13 +1192,17 @@ mod tests {
             .call("portal_work", json!({"capability":"plugins"}))
             .await
             .is_err());
-        assert!(host
+        let delete_help = host
             .call(
                 "portal_work",
-                json!({"operation":"task.delete.help","id":"work_example"})
+                json!({"operation":"task.delete.help","id":"work_example"}),
             )
             .await
-            .is_err());
+            .unwrap();
+        let call: Value =
+            serde_json::from_str(delete_help["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(call["operation"], "task.delete.help");
+        assert!(call.get("id").is_none() && call.get("input").is_none());
         assert!(host
             .call(
                 "portal_client",
@@ -1164,11 +1227,9 @@ mod tests {
                 .is_err());
         }
         for args in [
-            json!({"operation":"task.list.help","input":r#"{"limit":2}"#}),
             json!({"operation":"task.list","input":"{}","input_json":"{}"}),
-            json!({"operation":"task.list.help","input":{"limit":2}}),
-            json!({"operation":"task.list.help","input_json":r#"{"limit":2}"#}),
-            json!({"operation":"task.list.help","input":{},"input_json":"{}"}),
+            json!({"operation":"run.start.help","capability":"work"}),
+            json!({"operation":"run.start.extra.help","input":{"item_id":"work_example"}}),
             json!({"operation":"task","input":{"limit":2}}),
             json!({"input":{"title":"not an action"}}),
         ] {

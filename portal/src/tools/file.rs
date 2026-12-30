@@ -340,6 +340,45 @@ pub(crate) fn validate_write_components(relative: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Keep the selected root's own name and everything below it. For an
+/// unrelated target only the filesystem prefix is outside the check.
+fn validate_location_components(root: &Path, target: &Path) -> Result<()> {
+    let prefix = root.parent().filter(|_| target.starts_with(root))
+        .unwrap_or_else(|| target.ancestors().last().unwrap());
+    validate_write_components(target.strip_prefix(prefix)?)
+}
+
+/// Desktop resolves the current Being's registered project. Its root only
+/// bounds the component check; it never grants access or changes the cwd.
+pub(crate) async fn registered_project_location(client: &dyn super::client::ClientHandler, target: &Path) -> bool {
+    // A proposed file and its parents may not exist yet. Query a real
+    // directory, then check the entire resolved target including the suffix.
+    let Some(dir) = target.ancestors().find(|path| path.is_dir()) else { return false };
+    let Ok(args) = serde_json::to_string(dir) else { return false };
+    let Ok(response) = client.handle_client_command("workdir-check", &args, None).await else { return false };
+    let Ok(reply) = serde_json::from_str::<Value>(&response) else { return false };
+    let Some(project) = reply["projectRoot"].as_str().filter(|_| reply["allowed"] == true) else { return false };
+    let Ok(root) = Path::new(project).canonicalize() else { return false };
+    dir.starts_with(&root) && validate_location_components(&root, target).is_ok()
+}
+
+/// Main chat and Pi can check an external project selected during a call.
+/// Keep the original protections inside the active workspace or task root.
+pub(crate) async fn validate_desktop_location(
+    config: &PortalConfig, target: &Path, projects: Option<&dyn super::client::ClientHandler>,
+) -> Result<()> {
+    let root = canonical_workspace_root(config)?;
+    let inside = target.starts_with(&root);
+    anyhow::ensure!(!config.security.protected_workdir || !inside, "Protected task directory");
+    let check = validate_location_components(&root, target);
+    if let (Err(_), Some(client)) = (&check, projects) {
+        if !inside && registered_project_location(client, target).await {
+            return Ok(());
+        }
+    }
+    check
+}
+
 pub(crate) fn authorize_write(config: &PortalConfig, path: &Path) -> Result<()> {
     use crate::config::PermissionMode;
     anyhow::ensure!(config.security.permission_mode != PermissionMode::ReadOnly, "Read-only permission mode");
@@ -1170,7 +1209,12 @@ fn move_exclusive(source: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn validate_action(args: &Value) -> Result<()> {
+pub(super) fn prepare_action(args: &mut Value) -> Result<()> {
+    if args["action"] == "mkdir" {
+        args.as_object_mut().unwrap().retain(|key, value| {
+            !matches!(key.as_str(), "destination" | "expected_sha256") || value != ""
+        });
+    }
     let action = args["action"].as_str().context("Missing action")?;
     anyhow::ensure!(
         args.as_object().unwrap().keys().all(|k| matches!(

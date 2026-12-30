@@ -122,6 +122,40 @@ pub fn plan(config: &PortalConfig, name: &str, args: &Value, desktop: bool) -> R
     Ok(plan)
 }
 
+/// An ordinary location may be reused. Exact management and protected-file
+/// decisions stay on the existing single-call path.
+pub(super) async fn location(
+    config: &PortalConfig, plan: &Plan, name: &str, args: &Value,
+    projects: Option<&dyn super::client::ClientHandler>,
+) -> Result<Option<Value>> {
+    let Some(target) = plan.file.as_deref() else { return Ok(None) };
+    let directory = name == "portal_file_manage" && args["action"] == "mkdir";
+    // The legacy replacement plan examines the absolute path. Keep its
+    // revision check, but assess Desktop reuse from the selected root.
+    if plan.impact == Impact::ProtectedReplace && !directory
+        && !(matches!(name, "portal_file_write" | "portal_file_edit") && target.is_file()) {
+        return Ok(None);
+    }
+    if super::file::sensitive_read(config, target)? {
+        return Ok(None);
+    }
+    if let Some(destination) = &plan.destination {
+        // Only exclusive copies can reuse a read and a separate create permission.
+        if name != "portal_file_copy" || super::file::sensitive_read(config, destination)? {
+            return Ok(None);
+        }
+        return Ok(Some(serde_json::json!({"path":target,"level":"read","copyTo":destination})));
+    }
+    let read = plan.impact == Impact::Read;
+    if !read && super::file::validate_desktop_location(config, target, projects).await.is_err() {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::json!({
+        "path":target, "level":if read { "read" } else { "write" },
+        "create":plan.create_only, "directory":directory
+    })))
+}
+
 // Only typed, bounded reads. Shell syntax, tool annotations, help and extra
 // inputs cannot establish a reusable scope.
 pub(super) fn task_read_limit(name: &str, args: &mut Value) -> Result<Option<u64>> {

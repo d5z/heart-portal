@@ -24,6 +24,29 @@ pub(super) fn sandbox_scope(config: &PortalConfig, args: &Value) -> Result<Value
     sandbox_boundary(&root, &directory)
 }
 
+/// Only an authenticated Desktop request can propose a new sandbox root.
+/// Use a canonical working directory, never a path embedded in shell text.
+pub(super) async fn desktop_sandbox(
+    config: &mut PortalConfig, args: &mut Value, projects: Option<&dyn super::client::ClientHandler>,
+) -> Result<Value> {
+    let base = super::file::canonical_workspace_root(config)?;
+    let directory = base.join(args["workdir"].as_str().unwrap_or(".")).canonicalize()?;
+    let root = if directory.starts_with(&base) { base } else { directory.clone() };
+    validate_sandbox_root(config, &root, projects).await?;
+    let boundary = sandbox_boundary(&root, &directory)?;
+    args["workdir"] = serde_json::to_value(directory)?;
+    config.security.workspace_root = root;
+    Ok(boundary)
+}
+
+pub(super) async fn validate_sandbox_root(
+    config: &PortalConfig, root: &std::path::Path, projects: Option<&dyn super::client::ClientHandler>,
+) -> Result<()> {
+    anyhow::ensure!(root.parent().is_some(), "Choose a project directory");
+    anyhow::ensure!(!super::file::sensitive_read(config, root)?, "Protected sandbox directory");
+    super::file::validate_desktop_location(config, root, projects).await
+}
+
 pub(crate) fn sandbox_boundary(root: &std::path::Path, directory: &std::path::Path) -> Result<Value> {
     anyhow::ensure!(directory.is_dir() && directory.starts_with(root), "Sandbox workdir must be inside the workspace");
     Ok(serde_json::json!({
@@ -275,6 +298,7 @@ pub async fn execute(
     process_manager: &Arc<ProcessManager>,
     scene: Option<&str>,
     arguments: Value,
+    explicit_workdir: bool,
     mut commands: tokio::sync::watch::Receiver<bool>,
     mut host: Option<crate::permissions::HostRun>,
 ) -> Result<Value> {
@@ -342,7 +366,7 @@ pub async fn execute(
         }));
     }
 
-    debug!(timeout_secs, explicit_workdir=arguments.get("workdir").is_some(), "Starting command");
+    debug!(timeout_secs, explicit_workdir, "Starting command");
 
     let mut cmd = crate::sandbox::shell_command(config, command, &workdir, shell)?;
 
@@ -410,7 +434,7 @@ pub async fn execute(
         let os_code = stderr.split_once("(os error ").and_then(|(_, tail)| tail.split_once(')'))
             .and_then(|(code, _)| code.parse::<i32>().ok());
         tracing::warn!(?exit_code, timed_out, reason=super::failure_kind(&stderr), ?os_code,
-            elapsed_ms=started.elapsed().as_millis() as u64, explicit_workdir=arguments.get("workdir").is_some(),
+            elapsed_ms=started.elapsed().as_millis() as u64, explicit_workdir,
             "Command failed");
     }
 
@@ -449,6 +473,13 @@ pub async fn execute(
             else if matches!(exit_code, Some(127 | 9009)) { Some("Python/Node 已由 Portal 内置；其他命令需确认项目依赖。内置解释器缺失时修复 Portal 安装，不要反复寻找宿主路径或生成启动器。") }
             else if exit_code != Some(0) && matches!(super::failure_kind(&stderr), "EPERM" | "EACCES") {
                 Some("检查实际工作目录和文件权限。外部项目请将已核实的项目目录绝对路径传给 workdir，命令中的目录参数不会切换沙箱。核对已产生的结果后再决定是否重试。")
+            }
+            else if exit_code != Some(0) && cfg!(windows) && config.security.permission_mode != crate::config::PermissionMode::FullAccess {
+                Some(if explicit_workdir {
+                    "查看 stderr、退出码和已有产物。命令在沙箱中执行，请核对 workdir 是否指向目标项目。命令中的路径不会切换沙箱。"
+                } else {
+                    "查看 stderr、退出码和已有产物。本次沙箱使用默认工作目录。对外部项目，每次都要用 workdir 指定已存在的项目目录绝对路径。创建文件或目录优先使用文件工具。"
+                })
             }
             else if exit_code != Some(0) { Some("查看 stderr 和退出码，修正命令、输入文件或依赖后再试。") } else { None },
         "truncated": truncated,
@@ -681,7 +712,7 @@ mod tests {
         ));
         let task = tokio::spawn(async move {
             let (_switch, commands) = tokio::sync::watch::channel(true);
-            execute(&config, &manager, None, serde_json::json!({"command":"echo ready > ready.txt; (sleep 2; echo leaked > leaked.txt) & wait"}), commands, None).await
+            execute(&config, &manager, None, serde_json::json!({"command":"echo ready > ready.txt; (sleep 2; echo leaked > leaked.txt) & wait"}), false, commands, None).await
         });
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
             while !workspace.join("ready.txt").exists() {
@@ -705,7 +736,7 @@ mod tests {
         let mut config = PortalConfig::default();
         config.security.workspace_root = std::env::temp_dir();
         let (_switch, commands) = tokio::sync::watch::channel(true);
-        let result = execute(&config, &manager, None, serde_json::json!({"command":"printf 'START'; i=0; while [ $i -lt 1000 ]; do printf 'noise'; i=$((i+1)); done; printf 'FINAL ERROR' >&2; exit 7", "max_output_bytes":200}), commands, None).await.unwrap();
+        let result = execute(&config, &manager, None, serde_json::json!({"command":"printf 'START'; i=0; while [ $i -lt 1000 ]; do printf 'noise'; i=$((i+1)); done; printf 'FINAL ERROR' >&2; exit 7", "max_output_bytes":200}), false, commands, None).await.unwrap();
         let output = result["content"][0]["text"].as_str().unwrap();
         assert!(output.starts_with("START"));
         assert!(output.contains("FINAL ERROR"));
@@ -726,7 +757,7 @@ mod tests {
             crate::heart_callback::HeartCallback::new(),
         ));
         let (_switch, commands) = tokio::sync::watch::channel(true);
-        let result = execute(&config, &manager, None, serde_json::json!({"command":"echo started; echo waiting >&2; (sleep 2; echo leaked > leaked.txt) & wait", "timeout_secs":1}), commands, None).await;
+        let result = execute(&config, &manager, None, serde_json::json!({"command":"echo started; echo waiting >&2; (sleep 2; echo leaked > leaked.txt) & wait", "timeout_secs":1}), false, commands, None).await;
         let result = result.unwrap();
         assert_eq!(result["isError"], true);
         assert_eq!(result["failure_code"], "command_timeout");
