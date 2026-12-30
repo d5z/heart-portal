@@ -237,6 +237,7 @@ try {
       });
       if (rejected?.body === body) return rejected.response.clone();
       const headers = new Headers(init.headers);
+      if (loomGateway && profile?.heartEnv) headers.set('X-Env', profile.heartEnv);
       if (original !== body) headers.delete('content-length');
       const response = await send(target, { ...init, body, headers });
       if (response.status !== 413) return response;

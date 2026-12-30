@@ -24,7 +24,7 @@ fn request_distinguishes_omission_reset_and_selection_and_rejects_routes() {
     let result = read(json!({"message":"next","modelSelection":explicit})).unwrap();
     assert_eq!(json!(result), explicit);
     for key in [
-        "api_key", "apiKey", "base_url", "baseUrl", "api", "endpoint",
+        "api_key", "apiKey", "base_url", "baseUrl", "api", "endpoint", "heartEnv",
     ] {
         let mut unsafe_profile = explicit.clone();
         unsafe_profile[key] = json!("untrusted");
@@ -65,6 +65,9 @@ api_key = "test-private-key"
         load(&profile).unwrap().api_key.as_deref(),
         Some("test-private-key")
     );
+    assert!(json!(load(&profile).unwrap().profile)
+        .get("heartEnv")
+        .is_none());
     let task = TaskRecord {
         model_selection: Some(profile.clone()),
         ..Default::default()
@@ -127,6 +130,12 @@ api_key = "loom-key"
         let choice = resolve(&config, "other").unwrap();
         assert_eq!(choice.model.as_deref(), Some("other"));
         assert_eq!(choice.api_key.as_deref(), Some("loom-key"));
+        let expected = if std::env::var("HEART_PORTAL_MODEL_ENV").as_deref() == Ok("cn") {
+            "cn"
+        } else {
+            "pre"
+        };
+        assert_eq!(json!(choice.profile)["heartEnv"], expected);
         assert!(resolve(&config, " ").is_err());
         assert!(resolve(&config, "invalid id").is_err());
         assert!(resolve(&config, &"模".repeat(256)).is_ok());

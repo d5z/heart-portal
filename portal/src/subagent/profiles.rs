@@ -38,13 +38,16 @@ impl RequestedModel {
 pub(super) struct ProfileRoute {
     base_url: Option<String>,
     api: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    heart_env: Option<&'static str>,
 }
 
 impl SubagentCatalog {
     pub(super) fn resolve(self, selection: Option<&ModelSelection>) -> Result<ModelChoice> {
         let unavailable =
             "Selected subagent model is unavailable. Refresh the saved models and select again.";
-        let route = if let Some(selected) = selection.filter(|s| s.provider == "self-hosted") {
+        let gateway = selection.filter(|s| s.provider == "self-hosted");
+        let (route, self_hosted) = if let Some(selected) = gateway {
             // Only a Desktop-managed gateway may accept a different model ID.
             // A custom profile, even the default, must always match exactly.
             let mut route = self
@@ -71,7 +74,7 @@ impl SubagentCatalog {
                 unavailable
             );
             route.model = Some(selected.model.clone());
-            route
+            (route, true)
         } else {
             let id = match selection {
                 Some(model) => &model.provider,
@@ -91,7 +94,7 @@ impl SubagentCatalog {
                     && selection.is_none_or(|selected| selected.model == model_id),
                 unavailable
             );
-            profile.model
+            (profile.model, profile.self_hosted)
         };
         let model = ModelConfigUpdate::default().apply_to(&route)?;
         let provider = model
@@ -109,6 +112,12 @@ impl SubagentCatalog {
             profile: Some(ProfileRoute {
                 base_url: model.base_url,
                 api: model.api,
+                heart_env: self_hosted.then(|| {
+                    match std::env::var("HEART_PORTAL_MODEL_ENV").as_deref() {
+                        Ok("cn") => "cn",
+                        _ => "pre",
+                    }
+                }),
             }),
         })
     }
