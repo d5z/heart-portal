@@ -1,7 +1,7 @@
 //! Desktop names a saved profile or the shared Being gateway. Only the current
 //! worker receives its route and key. Receipts keep just the selection.
 use super::{ModelChoice, ModelConfigUpdate};
-use crate::config::SubagentCatalog;
+use crate::config::{SubagentCatalog, SubagentModelConfig};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
@@ -46,6 +46,11 @@ impl SubagentCatalog {
     pub(super) fn resolve(self, selection: Option<&ModelSelection>) -> Result<ModelChoice> {
         let unavailable =
             "Selected subagent model is unavailable. Refresh the saved models and select again.";
+        let is_gateway = |route: &SubagentModelConfig| {
+            route.provider.as_deref() == Some("portal-custom")
+                && route.api.as_deref() == Some("openai-completions")
+                && route.api_key.as_deref().is_some_and(|key| !key.is_empty())
+        };
         let gateway = selection.filter(|s| s.provider == "self-hosted");
         let (route, self_hosted) = if let Some(selected) = gateway {
             // Only a Desktop-managed gateway may accept a different model ID.
@@ -64,9 +69,7 @@ impl SubagentCatalog {
                 .or(self.self_hosted_gateway)
                 .context(unavailable)?;
             anyhow::ensure!(
-                route.provider.as_deref() == Some("portal-custom")
-                    && route.api.as_deref() == Some("openai-completions")
-                    && route.api_key.as_deref().is_some_and(|key| !key.is_empty())
+                is_gateway(&route)
                     && !selected.model.is_empty()
                     // Match the Desktop catalog’s JavaScript string length limit.
                     && selected.model.encode_utf16().count() <= 256
@@ -90,13 +93,18 @@ impl SubagentCatalog {
                 !profile.id.is_empty()
                     && profile.id.is_ascii()
                     && profiles.next().is_none()
-                    && !model_id.is_empty()
                     && selection.is_none_or(|selected| selected.model == model_id),
                 unavailable
             );
             (profile.model, profile.self_hosted)
         };
-        let model = ModelConfigUpdate::default().apply_to(&route)?;
+        // Only the saved gateway default may ask the server to choose a model.
+        let managed_default = selection.is_none() && self_hosted && is_gateway(&route);
+        anyhow::ensure!(
+            managed_default || route.model.as_deref() != Some(""),
+            unavailable
+        );
+        let model = ModelConfigUpdate::default().apply_to_route(&route, managed_default)?;
         let provider = model
             .provider
             .context("Missing provider in selected model profile")?;
@@ -105,6 +113,7 @@ impl SubagentCatalog {
             "Custom model profiles require provider portal-custom"
         );
         Ok(ModelChoice {
+            managed_default,
             provider: Some(provider),
             model: model.model,
             thinking: model.thinking,

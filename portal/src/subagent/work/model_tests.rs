@@ -94,6 +94,44 @@ api_key = "test-private-key"
 }
 
 #[test]
+fn empty_model_id_is_only_valid_for_the_saved_gateway_default() {
+    let config = r#"
+default_profile = "saved"
+[[profiles]]
+id = "saved"
+self_hosted = true
+provider = "portal-custom"
+model = ""
+base_url = "http://localhost:9876/v1"
+api = "openai-completions"
+api_key = "test-key"
+"#;
+    let catalog = |text: &str| toml::from_str::<crate::config::SubagentCatalog>(text).unwrap();
+    let choice = catalog(config).resolve(None).unwrap();
+    assert!(choice.managed_default);
+    assert_eq!(choice.model.as_deref(), Some(""));
+    assert!(json!(choice.profile)["heartEnv"].is_string());
+    for provider in ["saved", "self-hosted"] {
+        assert!(catalog(config)
+            .resolve(Some(&ModelSelection {
+                provider: provider.into(),
+                model: String::new(),
+            }))
+            .is_err());
+    }
+    for invalid in [
+        config.replace("self_hosted = true", "self_hosted = false"),
+        config.replace("portal-custom", "openai"),
+        config.replace("openai-completions", "openai-responses"),
+        config.replace("test-key", ""),
+        config.replace("model = \"\"", ""),
+        config.replace("model = \"\"", "model = \" \""),
+    ] {
+        assert!(catalog(&invalid).resolve(None).is_err());
+    }
+}
+
+#[test]
 fn gateway_accepts_an_unsaved_id_without_reusing_custom_keys() {
     let custom = r#"[[subagent.profiles]]
 id = "custom"
@@ -220,6 +258,10 @@ async fn parallel_profiles_and_model_changes_use_private_pi_workers() {
             ));
         }
         text.push_str(&format!(
+            "[[subagent.profiles]]\nid='gateway'\nself_hosted=true\n{}",
+            model("gateway")
+        ));
+        text.push_str(&format!(
             "[[subagent.profiles]]\nid='keyless'\nprovider='portal-custom'\nmodel='shared-name'\nbase_url='http://{address}/keyless/v1'\napi='openai-completions'\nthinking='off'\n"
         ));
         for (id, path) in [("google", "google"), ("versioned", "google/v1beta/")] {
@@ -256,6 +298,8 @@ async fn parallel_profiles_and_model_changes_use_private_pi_workers() {
     };
     let mut headers = HeaderMap::new();
     headers.insert("authorization", "Bearer test-capability".parse().unwrap());
+    let mut fallback = headers.clone();
+    fallback.insert("x-work-gateway-default", "1".parse().unwrap());
     let selection = |id: &str| json!({"provider":id,"model":"shared-name"});
     let start = |route: &str| {
         let mut body =
@@ -265,7 +309,7 @@ async fn parallel_profiles_and_model_changes_use_private_pi_workers() {
         }
         create(
             State(state.clone()),
-            headers.clone(),
+            fallback.clone(),
             Json(serde_json::from_value(body).unwrap()),
         )
     };
@@ -282,7 +326,7 @@ async fn parallel_profiles_and_model_changes_use_private_pi_workers() {
         follow_up(
             State(state.clone()),
             Path(id),
-            headers.clone(),
+            fallback.clone(),
             Json(serde_json::from_value(body).unwrap()),
         )
     };
@@ -368,15 +412,70 @@ async fn parallel_profiles_and_model_changes_use_private_pi_workers() {
         let Json(receipt) = start(id).await.unwrap();
         finished(&state.host, &receipt, "done").await;
     }
+    assert_eq!(fs::read_to_string(&path).unwrap(), config_text);
+    let config_text = configure("gateway");
+    let Json(gateway) = start("default").await.unwrap();
+    assert!(gateway.get("modelSelection").is_none());
+    finished(&state.host, &gateway, "done").await;
+    let Json(explicit) = start("self-hosted").await.unwrap();
+    let id = finished(&state.host, &explicit, "done").await;
+    let Json(inherited) = next(id, json!({"message":"keep gateway ID"}))
+        .await
+        .unwrap();
+    assert_eq!(inherited["modelSelection"], selection("self-hosted"));
+    let id = finished(&state.host, &inherited, "done").await;
+    let Json(reset) = next(id, json!({"message":"reset","modelSelection":null}))
+        .await
+        .unwrap();
+    assert!(reset.get("modelSelection").is_none());
+    let id = finished(&state.host, &reset, "done").await;
+    // The catalog is available again. Do not inherit the previous turn's fallback.
+    let Json(restored) = follow_up(
+        State(state.clone()),
+        Path(id),
+        headers.clone(),
+        Json(serde_json::from_value(json!({"message":"restored"})).unwrap()),
+    )
+    .await
+    .unwrap();
+    finished(&state.host, &restored, "done").await;
+    let Json(rejected) = start("reject").await.unwrap();
+    let id = finished(&state.host, &rejected, "failed").await;
+    let Json(retried) = retry(
+        State(state.clone()),
+        Path(id),
+        fallback,
+        json!({"modelSelection":null}).to_string().into(),
+    )
+    .await
+    .unwrap();
+    assert!(retried.get("modelSelection").is_none());
+    finished(&state.host, &retried, "done").await;
     let calls = requests.lock().await;
-    assert_eq!(calls.len(), 11);
+    assert_eq!(
+        calls[11..]
+            .iter()
+            .map(|(route, _, body)| (route.as_str(), body["model"].as_str().unwrap()))
+            .collect::<Vec<_>>(),
+        [
+            ("gateway", ""),
+            ("gateway", "shared-name"),
+            ("gateway", "shared-name"),
+            ("gateway", ""),
+            ("gateway", "shared-name"),
+            ("reject", "shared-name"),
+            ("gateway", ""),
+        ]
+    );
     for (route, key, body) in calls.iter() {
         if route == "keyless" {
             assert_eq!(key, "Bearer portal-keyless");
         } else {
             assert_eq!(key, &format!("Bearer fixture-private-{route}"));
         }
-        assert_eq!(body["model"], "shared-name");
+        if route != "gateway" {
+            assert_eq!(body["model"], "shared-name");
+        }
         assert!(
             !(body.to_string().contains("private-work-left")
                 && body.to_string().contains("private-work-right"))

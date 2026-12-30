@@ -88,9 +88,13 @@ try {
   const skills = loadSkills({ cwd, agentDir, includeDefaults: false, skillPaths }).skills;
   const toolList = definitions.map(tool => `- ${tool.name}: ${tool.promptSnippet || tool.description}`).join('\n');
   const guidelines = definitions.flatMap(tool => tool.promptGuidelines ?? []).join('\n');
-  let model = modelId && (provider ? modelRegistry.find(provider, modelId)
-    : modelRegistry.getAll().find(model => model.id === modelId || `${model.provider}/${model.id}` === modelId));
-  if (modelId && !model) throw new Error(`Configured model ${modelId} was not found`);
+  // An explicit empty ID selects the managed gateway's default model.
+  let model;
+  if (modelId || (modelId === '' && profile?.heartEnv)) {
+    model = provider ? modelRegistry.find(provider, modelId)
+      : modelRegistry.getAll().find(model => model.id === modelId || `${model.provider}/${model.id}` === modelId);
+    if (!model) throw new Error(`Configured model ${modelId} was not found`);
+  }
   // Pi expects the Google API version in the base URL. Match Desktop's probe.
   if (provider === 'portal-custom' && model?.api === 'google-generative-ai') {
     const base = model.baseUrl.replace(/\/+$/, '');

@@ -62,6 +62,25 @@ impl FileStep {
 }
 
 impl Checkpoint {
+    fn restore_choice(
+        &self,
+        mut choice: ModelChoice,
+        config: &SubagentModelConfig,
+    ) -> Result<ModelChoice> {
+        // A per-turn gateway fallback is absent from the saved profile. It must
+        // match the original worker's full route and credential just like a named ID.
+        if choice.managed_default && route_key(&choice, config) != self.route {
+            choice.model = Some(String::new());
+        }
+        anyhow::ensure!(
+            route_key(&choice, config) == self.route
+                && (self.grant_route.is_none()
+                    || grant_route(&self.route, choice.api_key.as_deref()) == self.grant_route),
+            "Model route changed"
+        );
+        Ok(choice)
+    }
+
     fn record_file(&mut self, call_id: &str, tool: &str, step: Option<FileStep>, value: &Value) {
         let failed = value["isError"] == true;
         let read = step
@@ -133,6 +152,68 @@ fn file_grant_route_is_account_bound() {
     assert_ne!(original, grant_route("route", Some("second credential")));
     assert_ne!(original, grant_route("other", Some("first credential")));
     assert!(grant_route("route", None).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn approval_restores_only_the_original_gateway_model_and_grant() {
+    let config = SubagentModelConfig::default();
+    let saved = ModelChoice {
+        managed_default: true,
+        model: Some("named".into()),
+        api_key: Some("test-key".into()),
+        ..Default::default()
+    };
+    let checkpoint = |choice: &ModelChoice| {
+        let route = route_key(choice, &config);
+        Checkpoint {
+            budget: Budget::from_config(&Default::default()),
+            grant_route: grant_route(&route, choice.api_key.as_deref()),
+            route,
+            deferred: false,
+            progress: vec![],
+            results: vec![],
+            volatile: vec![],
+        }
+    };
+    let named = checkpoint(&saved);
+    let fallback = checkpoint(&ModelChoice {
+        model: Some(String::new()),
+        ..saved.clone()
+    });
+    assert_eq!(
+        named.restore_choice(saved.clone(), &config).unwrap().model,
+        saved.model
+    );
+    assert_eq!(
+        fallback
+            .restore_choice(saved.clone(), &config)
+            .unwrap()
+            .model
+            .as_deref(),
+        Some("")
+    );
+    for changed in [
+        ModelChoice {
+            managed_default: false,
+            ..saved.clone()
+        },
+        ModelChoice {
+            api_key: Some("rotated".into()),
+            ..saved.clone()
+        },
+        ModelChoice {
+            thinking: Some("high".into()),
+            ..saved.clone()
+        },
+    ] {
+        assert!(fallback.restore_choice(changed, &config).is_err());
+    }
+    let changed = ModelChoice {
+        model: Some("changed".into()),
+        ..saved
+    };
+    assert!(named.restore_choice(changed, &config).is_err());
 }
 
 #[derive(Clone)]
@@ -1148,14 +1229,10 @@ impl SubagentManager {
         } else {
             None
         };
-        let choice = profile.unwrap_or_else(|| self.model_choice(&req));
-        anyhow::ensure!(
-            route_key(&choice, &self.model()) == checkpoint.route
-                && (checkpoint.grant_route.is_none()
-                    || grant_route(&checkpoint.route, choice.api_key.as_deref())
-                        == checkpoint.grant_route),
-            "Model route changed"
-        );
+        let choice = checkpoint.restore_choice(
+            profile.unwrap_or_else(|| self.model_choice(&req)),
+            &self.model(),
+        )?;
         let (session, _) = self
             .ensure_session(&Transport::Stdio, &key, &cwd, &req)
             .await?;

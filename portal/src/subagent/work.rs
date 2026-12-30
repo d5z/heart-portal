@@ -37,6 +37,7 @@ pub(crate) struct WorkSubmission {
     pub images: Vec<WorkImage>,
     pub defer_callback: bool,
     pub(super) model: RequestedModel,
+    pub(super) gateway_default: bool,
     pub(super) relocation: Option<Relocation>,
 }
 
@@ -354,6 +355,9 @@ fn authorize(state: &WorkState, headers: &HeaderMap) -> std::result::Result<(), 
     if bool::from(supplied.as_bytes().ct_eq(format!("Bearer {}", state.token).as_bytes())) { Ok(()) }
     else { Err((StatusCode::UNAUTHORIZED, Json(json!({"error":"Unauthorized"})))) }
 }
+fn gateway_default(headers: &HeaderMap) -> bool {
+    headers.get("x-work-gateway-default").is_some_and(|value| value == "1")
+}
 fn dispatch_dir(state: &WorkState) -> PathBuf {
     state.host.subagent.config.resolved_state_dir().join("work-dispatches")
 }
@@ -423,7 +427,8 @@ async fn create(State(state): State<WorkState>, headers: HeaderMap, Json(body): 
                 state.host.subagent.handler().permissions()?.chats.delegated(id.to_str().ok()?, &body.scene_id)
             });
             let reply = state.host.call_with_submission("portal_subagent_spawn", json!({"brief":brief, "workdir":body.workdir, "scene_id":body.scene_id, "session":format!("work-{launch}")}), Some(&body.scene_id),
-                WorkSubmission { delegated: false, access, images, defer_callback: body.defer_callback, model: body.model, relocation: None }).await;
+                WorkSubmission { access, images, defer_callback: body.defer_callback, model: body.model,
+                    gateway_default: gateway_default(&headers), ..Default::default() }).await;
             if reply.as_ref().is_ok_and(|result| result["isError"] != true) { staged.keep(); }
             reply
         }
@@ -449,7 +454,8 @@ async fn follow_up(State(state): State<WorkState>, Path(id): Path<String>, heade
     }
     let (message, staged) = FollowUp::with_file_paths(&state, &id, &body.file_receipts, body.message).await.map_err(failure)?;
     let result = state.host.call_with_submission("portal_subagent_control", json!({"action":"continue", "task_id":id, "message":message}), None,
-        WorkSubmission { images, model: body.model, relocation: body.relocation, defer_callback: body.defer_callback, ..Default::default() }).await.map_err(failure)?;
+        WorkSubmission { images, model: body.model, relocation: body.relocation, defer_callback: body.defer_callback,
+            gateway_default: gateway_default(&headers), ..Default::default() }).await.map_err(failure)?;
     if result["isError"] == true { return Err((StatusCode::CONFLICT, Json(result))); }
     staged.keep();
     let receipt: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap_or("")).map_err(failure)?;
@@ -495,7 +501,8 @@ async fn retry(State(state): State<WorkState>, Path(id): Path<String>, headers: 
             .map_err(|_| (StatusCode::BAD_REQUEST, Json(json!({"error":"Invalid Work retry request"}))))?
     };
     let result = state.host.call_with_submission("portal_subagent_control", json!({"action":"retry", "task_id":id}), None,
-        WorkSubmission { model: retry.model, defer_callback: retry.defer_callback, ..Default::default() }).await.map_err(failure)?;
+        WorkSubmission { model: retry.model, defer_callback: retry.defer_callback,
+            gateway_default: gateway_default(&headers), ..Default::default() }).await.map_err(failure)?;
     if result["isError"] == true { return Err((StatusCode::CONFLICT, Json(result))); }
     let receipt: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap_or("")).map_err(failure)?;
     Ok(Json(receipt))

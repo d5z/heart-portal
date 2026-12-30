@@ -393,6 +393,7 @@ impl SpawnReceipt {
 #[derive(Debug, Clone, Default)]
 struct ModelChoice {
     profile: Option<profiles::ProfileRoute>,
+    managed_default: bool,
     provider: Option<String>,
     model: Option<String>,
     thinking: Option<String>,
@@ -420,6 +421,14 @@ impl ModelConfigUpdate {
     /// Merge onto `current`, validating the result as a whole so the being
     /// hears about every problem before anything is written.
     fn apply_to(&self, current: &SubagentModelConfig) -> Result<SubagentModelConfig> {
+        self.apply_to_route(current, false)
+    }
+
+    fn apply_to_route(
+        &self,
+        current: &SubagentModelConfig,
+        gateway_default: bool,
+    ) -> Result<SubagentModelConfig> {
         fn merge(field: &Option<String>, current: &Option<String>) -> Option<String> {
             match field.as_deref().map(str::trim) {
                 None => current.clone(),
@@ -453,7 +462,7 @@ impl ModelConfigUpdate {
             anyhow::ensure!(matches!(url.scheme(), "http" | "https") && url.host_str().is_some()
                 && url.username().is_empty() && url.password().is_none() && url.query().is_none() && url.fragment().is_none(), "Invalid custom model base_url");
             anyhow::ensure!(matches!(next.api.as_deref(), Some("openai-completions" | "openai-responses" | "anthropic-messages" | "google-generative-ai")), "Unsupported custom model API");
-            anyhow::ensure!(next.model.as_deref().is_some_and(|v| !v.is_empty()), "Custom models require a model ID");
+            anyhow::ensure!(next.model.as_deref().is_some_and(|v| gateway_default || !v.is_empty()), "Custom models require a model ID");
         }
         if let Some(level) = next.thinking.as_deref() {
             if !SUBAGENT_THINKING_LEVELS.contains(&level) {
@@ -1026,6 +1035,7 @@ impl SubagentManager {
         let model = self.model();
         ModelChoice {
             profile: None,
+            managed_default: false,
             provider: model.provider,
             model: if self.config.inherit_model { model.model } else { req.model.clone().or(model.model) },
             thinking: req.thinking.clone().or(model.thinking),
@@ -1276,7 +1286,7 @@ impl SubagentManager {
         if let Some(thinking) = req.thinking.as_mut() {
             *thinking = thinking.to_ascii_lowercase();
         }
-        let WorkSubmission { delegated, access, images, defer_callback, model, relocation } = submission;
+        let WorkSubmission { delegated, access, images, defer_callback, model, gateway_default, relocation } = submission;
         let selection = model.resolve(continuation.and_then(|(parent, _)| parent.model_selection.as_ref()));
         let builtin = self.uses_task_bridge() && self.daemon().has_builtin_runner();
         anyhow::ensure!(selection.is_none() || builtin, "Model selection requires the built-in Desktop Pi runner");
@@ -1500,6 +1510,10 @@ impl SubagentManager {
         let run_session = Arc::clone(&session);
         let choice = match profile {
             Some(mut choice) => {
+                // A missing live catalog affects only this worker, never its saved selection.
+                if gateway_default && choice.managed_default {
+                    choice.model = Some(String::new());
+                }
                 choice.thinking = req.thinking.or(choice.thinking);
                 choice
             }
