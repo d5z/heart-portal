@@ -45,6 +45,7 @@ async fn desktop_execution_uses_only_the_current_authenticated_policy() -> Resul
             Box::pin(async move {
                 assert!(task.is_none() || task == Some("sub_test"));
                 Some(crate::tools::client::ExecutionPolicy {
+                    resource_access: false,
                     full_access: self.full.load(Ordering::Relaxed),
                     allow_exec: self.enabled.load(Ordering::Relaxed),
                 })
@@ -91,6 +92,8 @@ async fn desktop_execution_uses_only_the_current_authenticated_policy() -> Resul
         host.approval_task = Some("sub_test".into());
         assert_eq!(mode(&host).await?["command_backend"], "host");
         desktop.restrict.store(true, Ordering::Relaxed);
+        assert_eq!(mode(&host).await?["command_backend"], "host");
+        desktop.full.store(false, Ordering::Relaxed);
         assert_eq!(mode(&host).await?["permission_mode"], "Supervised");
     }
     Ok(())
@@ -196,6 +199,83 @@ async fn unbound_desktop_replacements_require_consent_and_unchanged_file() {
         host.call("portal_file_write", write).await.unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
         assert_eq!(desktop.0.load(std::sync::atomic::Ordering::SeqCst), 4);
+    }
+}
+
+#[tokio::test]
+async fn empty_revision_creates_only_new_files() -> Result<()> {
+    for mode in [PermissionMode::Supervised, PermissionMode::FullAccess] {
+        let (_root, config) = fixture(mode);
+        let approve = Arc::new(Approver(Mutex::default(), true));
+        let host = ToolHost::new(&config).with_client_handler(approve.clone());
+        let cases = [("project/source", Some(true)), ("project/notes", Some(false)), ("project/draft", None)];
+        for (name, flag) in cases {
+            let mut args = json!({"path":name,"content":"first","expected_sha256":""});
+            if let Some(flag) = flag {
+                args["create_only"] = flag.into();
+            }
+            host.call("portal_file_write", args.clone()).await?;
+            let mut overwrite = args;
+            overwrite["content"] = "second".into();
+            assert!(host.call("portal_file_write", overwrite).await.is_err());
+            assert_eq!(std::fs::read_to_string(config.security.workspace_root.join(name))?, "first");
+        }
+        let prompts = approve.0.lock().unwrap();
+        assert_eq!(prompts.len(), if mode == PermissionMode::FullAccess { 0 } else { cases.len() });
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn mkdir_accepts_empty_optional_fields() -> Result<()> {
+    let (_root, config) = fixture(PermissionMode::Supervised);
+    let approve = Arc::new(Approver(Mutex::default(), true));
+    let host = ToolHost::new(&config).with_client_handler(approve.clone());
+    let args = json!({"action":"mkdir","path":"project","destination":"","expected_sha256":"",
+        "operations":[],"request_id":"mkdir_project"});
+    host.call("portal_file_manage", args.clone()).await?;
+    assert_eq!(host.call("portal_file_manage", args).await?["replayed"], true);
+    let changed = json!({"action":"mkdir","path":"project","request_id":"mkdir_project"});
+    assert!(host.call("portal_file_manage", changed).await.unwrap_err().to_string().contains("request_conflict"));
+    let batch = json!({"operations":[
+        {"action":"mkdir","path":"project/src","destination":"","expected_sha256":""}
+    ]});
+    let result = host.call("portal_file_manage", batch).await?;
+    assert_eq!(result["isError"], false);
+    assert!(config.security.workspace_root.join("project/src").is_dir());
+    assert_eq!(approve.0.lock().unwrap().len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn empty_fields_do_not_relax_conflicting_operations() {
+    let (_root, config) = fixture(PermissionMode::FullAccess);
+    let host = ToolHost::new(&config);
+    let existing = config.security.workspace_root.join("existing");
+    std::fs::write(&existing, "original").unwrap();
+    for args in [
+        json!({"action":"mkdir","path":"","operations":[{"action":"mkdir","path":"","destination":"other"}]}),
+        json!({"action":"mkdir","path":"dir","operations":[{"action":"mkdir","path":"other"}]}),
+        json!({"action":"mkdir","path":"dir","destination":"other"}),
+        json!({"action":"mkdir","path":"dir","expected_sha256":"invalid"}),
+        json!({"action":"mkdir","path":"dir","unknown":""}),
+        json!({"action":"move","path":"existing","destination":"other","expected_sha256":""}),
+        json!({"action":"trash","path":"existing","expected_sha256":""}),
+        json!({"operations":[]}),
+    ] {
+        assert!(host.call("portal_file_manage", args).await.is_err());
+    }
+    for args in [
+        json!({"path":"existing","content":"data","expected_sha256":""}),
+        json!({"path":"new","content":"data","expected_sha256":"","create_only":1}),
+        json!({"path":"new","content":"data","expected_sha256":"invalid","create_only":true}),
+        json!({"path":"new","content":"data","expected_sha256":"a".repeat(64)}),
+    ] {
+        assert!(host.call("portal_file_write", args).await.is_err());
+    }
+    assert_eq!(std::fs::read_to_string(existing).unwrap(), "original");
+    for name in ["dir", "other", "new"] {
+        assert!(!config.security.workspace_root.join(name).exists());
     }
 }
 
@@ -1202,7 +1282,7 @@ async fn access_mode_revocation_stops_foreground_and_background_host_commands() 
         let mut input = args.clone();
         input["background"] = json!(background);
         let ready = config.security.workspace_root.join("ready");
-        let execution = crate::tools::exec::execute(&config, &manager, None, input, enabled.subscribe(), Some(guard));
+        let execution = crate::tools::exec::execute(&config, &manager, None, input, false, enabled.subscribe(), Some(guard));
         let revoke = async {
             for _ in 0..200 {
                 if ready.exists() { break; }
@@ -1508,4 +1588,207 @@ async fn dropped_file_call_is_not_replayed_by_a_reconnected_caller() {
     let replay=tokio::time::timeout(std::time::Duration::from_secs(1),call()).await.unwrap().unwrap();
     assert_eq!(replay["status"],"unknown");
     assert!(!config.security.workspace_root.join("notes").exists());
+}
+
+#[tokio::test]
+async fn desktop_scopes_distinguish_creation_secrets_and_real_execution_roots() -> Result<()> {
+    let (temp, mut config) = fixture(PermissionMode::Supervised);
+    let args = json!({"path":"project/new.txt","content":"sample"});
+    let create = plan(&config,"portal_file_write",&args,true)?;
+    assert_eq!(location(&config,&create,"portal_file_write",&args,None).await?.unwrap()["create"],true);
+    let args = json!({"path":"project/.env","content":"secret"});
+    let secret = plan(&config,"portal_file_write",&args,true)?;
+    assert!(location(&config,&secret,"portal_file_write",&args,None).await?.is_none());
+    for (source, ordinary) in [("report.txt", true), (".env", false)] {
+        std::fs::write(config.security.workspace_root.join(source), "input")?;
+        let args = json!({"path":source, "destination":"copy.txt"});
+        let copy = plan(&config, "portal_file_copy", &args, true)?;
+        let scope = location(&config, &copy, "portal_file_copy", &args, None).await?;
+        assert_eq!(scope.is_some(), ordinary);
+        if let Some(scope) = scope {
+            assert_eq!(scope["level"], "read");
+            assert_eq!(scope["copyTo"], json!(copy.destination));
+        }
+    }
+    let external = temp.0.join("project");
+    std::fs::create_dir(&external)?;
+    let mut args = json!({"workdir":external});
+    let boundary = crate::tools::exec::desktop_sandbox(&mut config,&mut args,None).await?;
+    assert_eq!(config.security.workspace_root,external.canonicalize()?);
+    assert_eq!(boundary,crate::tools::exec::sandbox_scope(&config,&args)?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn desktop_file_reuse_respects_the_selected_boundary_and_exact_operations() -> Result<()> {
+    let (temp, mut config) = fixture(PermissionMode::Supervised);
+    let project = temp.0.join(".agents").join("projects").join("checkout");
+    std::fs::create_dir_all(project.join(".git"))?;
+    std::fs::write(project.join("note"), "old")?;
+    std::fs::write(project.join(".git/config"), "old")?;
+    async fn reusable(config: &PortalConfig, name: &str, args: Value) -> Result<bool> {
+        let proposal = plan(config, name, &args, true)?;
+        Ok(location(config, &proposal, name, &args, None).await?.is_some())
+    }
+    for path in ["new", "note"] {
+        assert!(!reusable(&config, "portal_file_write", json!({"path":project.join(path),"content":"next"})).await?);
+    }
+    config.security.workspace_root = project;
+    for path in ["new", "note"] {
+        assert!(reusable(&config, "portal_file_write", json!({"path":path,"content":"next"})).await?);
+    }
+    assert!(reusable(&config, "portal_file_write", json!({"path":"note","append":true,"content":"more"})).await?);
+    assert!(reusable(&config, "portal_file_edit", json!({"path":"note"})).await?);
+    for path in [".env", ".git/config", ".git/other", "mcp.toml"] {
+        assert!(!reusable(&config, "portal_file_write", json!({"path":path,"content":"next"})).await?);
+    }
+    assert!(!reusable(&config, "portal_file_manage", json!({"path":"note","action":"move","destination":"other"})).await?);
+    assert!(!reusable(&config, "portal_file_manage", json!({"path":"note","action":"trash"})).await?);
+    Ok(())
+}
+
+// Exercise main-chat and Pi approval requests, stopping before any execution.
+struct ProjectDesktop {
+    root: PathBuf,
+    approvals: Mutex<Vec<Value>>,
+}
+impl ClientHandler for ProjectDesktop {
+    fn is_desktop(&self) -> bool { true }
+    fn execution_policy<'a>(&'a self, _: Option<&'a str>)
+        -> Pin<Box<dyn Future<Output = Option<crate::tools::client::ExecutionPolicy>> + Send + 'a>> {
+        Box::pin(async { Some(crate::tools::client::ExecutionPolicy {
+            resource_access: true, full_access: false, allow_exec: true,
+        }) })
+    }
+    fn handle_client_command<'a>(&'a self, verb: &'a str, args: &'a str, _: Option<&'a str>)
+        -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
+        Box::pin(async move {
+            match verb {
+                "workdir-check" => {
+                    let dir: PathBuf = serde_json::from_str(args)?;
+                    assert!(dir.is_dir());
+                    Ok(if dir.starts_with(&self.root) {
+                        json!({"allowed":true,"projectRoot":self.root})
+                    } else { json!({"allowed":false}) }.to_string())
+                }
+                "security-approve" => {
+                    self.approvals.lock().unwrap().push(serde_json::from_str(args)?);
+                    Ok("deny".into())
+                }
+                _ => panic!("Unexpected request: {verb}"),
+            }
+        })
+    }
+}
+fn project_host(config: &PortalConfig, root: PathBuf, task: Option<&str>) -> (ToolHost, Arc<ProjectDesktop>) {
+    let desktop = Arc::new(ProjectDesktop { root, approvals: Mutex::default() });
+    let mut host = ToolHost::new(config).with_client_handler(desktop.clone());
+    host.authenticated_relay = task.is_none();
+    host.approval_task = task.map(str::to_owned);
+    (host, desktop)
+}
+
+#[tokio::test]
+async fn project_lookup_checks_uncreated_components_and_the_current_registration() -> Result<()> {
+    let (temp, _) = fixture(PermissionMode::Supervised);
+    let project = temp.0.join(".agents").join("checkout");
+    std::fs::create_dir_all(project.join("build"))?;
+    let root = project.canonicalize()?;
+    let desktop = ProjectDesktop { root: root.clone(), approvals: Mutex::default() };
+    use crate::tools::file::registered_project_location;
+    assert!(registered_project_location(&desktop, &root.join("build")).await);
+    assert!(registered_project_location(&desktop, &root.join("new").join("note")).await);
+    assert!(!registered_project_location(&desktop, &root.join("new").join(".git").join("config")).await);
+    assert!(!registered_project_location(&desktop, &root.parent().unwrap().join("other")).await);
+    Ok(())
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+#[tokio::test]
+async fn registered_external_project_command_keeps_the_requested_scope() -> Result<()> {
+    let (temp, config) = fixture(PermissionMode::Supervised);
+    let root = temp.0.join(".codex/projects/repo");
+    std::fs::create_dir_all(root.join("build"))?;
+    std::fs::create_dir_all(root.join(".git/objects"))?;
+    let root = root.canonicalize()?;
+    for task in [None, Some("sub_test")] {
+        let (host, desktop) = project_host(&config, root.clone(), task);
+        for dir in [root.join("build"), root.join(".git/objects"), root.parent().unwrap().to_owned()] {
+            assert!(host.call("portal_exec", json!({"workdir":dir,"command":"echo hello"})).await.is_err());
+        }
+        let requests = desktop.approvals.lock().unwrap();
+        assert_eq!(requests.len(), 1, "task={task:?}");
+        assert_eq!(requests[0]["taskId"], json!(task));
+        assert_eq!(requests[0]["location"]["level"], "execute");
+        assert_eq!(requests[0]["location"]["path"], json!(root.join("build")));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn registered_external_project_writes_reach_directory_approval() -> Result<()> {
+    let (temp, config) = fixture(PermissionMode::Supervised);
+    let root = temp.0.join(".agents/projects/repo");
+    std::fs::create_dir_all(&root)?;
+    let root = root.canonicalize()?;
+    std::fs::write(root.join("note"), "original")?;
+    for task in [None, Some("sub_test")] {
+        let (host, desktop) = project_host(&config, root.clone(), task);
+        for (path, append, reusable) in [
+            ("new/docs/report", false, true), ("note", false, true), ("note", true, true),
+            (".git/config", false, false), (".env", false, false), ("../other/report", false, false),
+        ] {
+            let args = json!({"path":root.join(path),"content":"next","append":append});
+            assert!(host.call("portal_file_write", args).await.is_err());
+            let request = desktop.approvals.lock().unwrap().pop().unwrap();
+            assert_eq!(request["taskId"], json!(task));
+            assert_eq!(request["location"]["level"] == "write", reusable, "{path}, task={task:?}");
+        }
+        let edit = json!({"path":root.join("note"),"old_text":"original","new_text":"next"});
+        assert!(host.call("portal_file_edit", edit).await.is_err());
+        assert_eq!(desktop.approvals.lock().unwrap().pop().unwrap()["location"]["level"], "write");
+    }
+    assert_eq!(std::fs::read_to_string(root.join("note"))?, "original");
+    Ok(())
+}
+
+#[tokio::test]
+async fn desktop_sandbox_checks_from_the_selected_root_only() -> Result<()> {
+    use crate::tools::exec;
+    let (temp, mut config) = fixture(PermissionMode::Supervised);
+    for ancestor in [".codex", ".agents"] {
+        let project = temp.0.join(ancestor).join("projects").join("checkout");
+        std::fs::create_dir_all(project.join("build"))?;
+        let mut args = json!({"workdir":project});
+        assert!(exec::desktop_sandbox(&mut config, &mut args, None).await.is_err());
+        config.security.workspace_root = project.clone();
+        let mut args = json!({"workdir":"build"});
+        let boundary = exec::desktop_sandbox(&mut config, &mut args, None).await?;
+        assert_eq!(boundary["root"], json!(project.canonicalize()?));
+        let protected = project.join(".git").join("objects");
+        std::fs::create_dir_all(&protected)?;
+        assert!(exec::validate_sandbox_root(&config, &protected.canonicalize()?, None).await.is_err());
+        config.security.workspace_root = protected;
+        config.security.protected_workdir = true;
+        assert!(exec::desktop_sandbox(&mut config, &mut json!({}), None).await.is_err());
+        config.security.protected_workdir = false;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn desktop_workdir_scope_rechecks_identity_and_protected_roots() -> Result<()> {
+    use crate::tools::exec;
+    let (_temp, mut config) = fixture(PermissionMode::Supervised);
+    let project = config.security.workspace_root.join("project");
+    std::fs::create_dir(&project)?;
+    let mut args = json!({"workdir": project});
+    let boundary = exec::desktop_sandbox(&mut config, &mut args, None).await?;
+    assert_ne!(boundary["root"], boundary["directory"]);
+    exec::validate_sandbox_root(&config, &project.canonicalize()?, None).await?;
+    assert!(exec::validate_sandbox_root(&config, &project.canonicalize()?.join(".git"), None).await.is_err());
+    std::fs::rename(&project, project.with_extension("old"))?;
+    std::fs::create_dir(&project)?;
+    assert_ne!(boundary, exec::sandbox_scope(&config, &args)?);
+    Ok(())
 }

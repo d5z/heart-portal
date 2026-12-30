@@ -50,7 +50,8 @@ fn tool_prompt_metadata(name: &str) -> (Option<String>, Vec<String>) {
         "portal_exec" => (
             "Execute shell commands (bundled Python 3 and Node.js are on PATH; supports background=true)",
             &["Use python3 or node directly in portal_exec when computation or verification is needed; use background=true with portal_process for long-running servers or builds.",
-              "For an external project, set workdir to its absolute project directory. A shell cd or command-line directory flag cannot select a sandbox. Build in place instead of staging copies."],
+              crate::tools::EXEC_WORKDIR_HINT,
+              "Build in place instead of staging copies."],
         ),
         "portal_process" => ("List, poll, read logs, write stdin, or kill background shell sessions", &[]),
         "portal_web_fetch" => ("Fetch text or JSON content from a specific URL", &[]),
@@ -438,6 +439,10 @@ mod tests {
         assert!(!extension_source.contains("notes_ping"));
         assert!(request(&bridge, &bridge.token, "notes_ping", json!({})).await.is_none());
         assert!(extension_source.contains(crate::tools::PROJECT_SCOPE_HINT));
+        let tools = ToolHost::new(&config).list_tools().await;
+        let exec = tools.iter().find(|tool| tool.name == "portal_exec").unwrap();
+        assert!(exec.description.contains(crate::tools::EXEC_WORKDIR_HINT));
+        assert!(extension_source.contains(crate::tools::EXEC_WORKDIR_HINT));
         assert!(extension_source.contains("portal_screenshot"), "restricted child should receive the built-in screenshot tool");
         let args = json!({"path":"notes.txt", "content":"child"});
         assert!(request(&bridge,"forged","portal_file_write", args.clone()).await.is_none());

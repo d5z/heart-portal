@@ -533,6 +533,8 @@ pub struct SecurityConfig {
     pub permission_mode: PermissionMode,
     /// Invocation-local capability issued by ToolHost, never deserialized from a tool/config.
     pub(crate) approved_file: Option<PathBuf>,
+    /// A task cwd can be below a protected directory. Rebasing must not hide it.
+    pub(crate) protected_workdir: bool,
     /// Local administrator opt-in for host paths/PID in portal_status.
     pub expose_host_details: bool,
     pub exec_allowlist: Vec<String>,
@@ -578,6 +580,7 @@ impl Default for SecurityConfig {
         Self {
             permission_mode: PermissionMode::default(),
             approved_file: None,
+            protected_workdir: false,
             expose_host_details: false,
             exec_allowlist: vec![],
             workspace_root: default_workspace_root(),
@@ -623,6 +626,7 @@ impl PortalConfig {
         let security = SecurityConfig {
             permission_mode: raw.security.as_ref().map(|s| s.permission_mode).unwrap_or_default(),
             approved_file: None,
+            protected_workdir: false,
             expose_host_details: raw.security.as_ref().is_some_and(|s| s.expose_host_details),
             exec_allowlist: raw
                 .security

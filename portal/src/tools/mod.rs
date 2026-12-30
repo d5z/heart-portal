@@ -97,6 +97,7 @@ pub(crate) fn failure_kind(message: &str) -> &'static str {
 }
 
 pub(crate) const PROJECT_SCOPE_HINT: &str = "For a project task, set path or workdir to the specified project directory or a subdirectory. Keep discovery, builds and checks there. Expand scope only for an explicit request or a specific required dependency. Do not scan parent or sibling folders for examples or old reports.";
+pub(crate) const EXEC_WORKDIR_HINT: &str = "For an external project, pass its existing absolute directory as workdir on every command, even after approval. Prefer file tools for writes and directory creation. If the project directory is missing, create it first with portal_file_manage (mkdir).";
 
 /// Tool metadata for tools/list response
 #[derive(Debug, Clone, PartialEq)]
@@ -451,7 +452,8 @@ impl ToolHost {
             tools.push(ToolInfo {
                 name: "portal_work".into(),
                 description: concat!(
-                    "Manage Desktop Work. Use {} for groups, operation=task for its index, task.create.help for inputSchema and toolExample. Pass all arguments together in input. ",
+                    "Manage Desktop Work. Use {} for groups, operation=task for its index. For help pass only operation (e.g. task.create.help) to get inputSchema and toolExample. ",
+                    "For actions pass only the relevant arguments together in input. Omit unused fields and empty placeholders. ",
                     "goal.create input {title,request_id} creates a goal. Use goal.create.help for optional fields. ",
                     "task.list input {\"scope\":\"scene\"} for conversation progress, task.attention for decisions. ",
                     "task.get input {item_id} for a summary. task.create input {title,goal,executor,request_id} saves a to-do. ",
@@ -509,7 +511,7 @@ impl ToolHost {
                         },
                         "workdir": {
                             "type": "string",
-                            "description": "Working directory. For a project outside the default workspace pass its absolute directory here. A directory option or cd inside command text does not select the sandbox."
+                            "description": "Existing working directory for this call. A path or cd in the command does not select the sandbox."
                         },
                         "timeout_secs": {
                             "type": "integer",
@@ -588,11 +590,11 @@ impl ToolHost {
             });
             tools.push(ToolInfo {
                 name: "portal_file_manage".into(),
-                description: "Move or rename one regular file without replacing the destination, create one directory, or send a file to Desktop system trash. Use operations for up to 16 independently approved steps, stopping at the first failure. Use action=status and request_id to check a recent file write in this Portal session. Unknown means verify on disk before retrying.".into(),
+                description: "Move or rename one regular file without replacing the destination, create one directory, or send a file to Desktop system trash. For mkdir, supply action and path. Omit unused fields. For a batch, use operations instead of a top-level action and path. Up to 16 steps are approved independently, stopping at the first failure. Use action=status and request_id to check a recent file write in this Portal session. Unknown means verify on disk before retrying.".into(),
                 input_schema: {
                     let mut fields = manage_fields.clone();
                     fields["action"]["enum"] = serde_json::json!(["move","mkdir","trash","status"]);
-                    fields["operations"] = serde_json::json!({"type":"array","minItems":1,"maxItems":16,
+                    fields["operations"] = serde_json::json!({"type":"array","maxItems":16,
                         "items":{"type":"object","properties":manage_fields,"required":["action","path"],"additionalProperties":false}});
                     serde_json::json!({"type":"object","properties":fields,"additionalProperties":false})
                 },
@@ -636,8 +638,8 @@ impl ToolHost {
                 input_schema: serde_json::json!({
                     "type": "object",
                     "properties": {
-                        "create_only": {"type":"boolean","description":"Require a new file. Never overwrite or append to an existing name. Use for new deliverables. Cannot combine with expected_sha256."},
-                        "expected_sha256": {"type":"string","description":"Optional sha256 from the latest file read or save; reject overwriting a changed file."},
+                        "create_only": {"type":"boolean","description":"Set true for new files. Omit expected_sha256 when creating a file."},
+                        "expected_sha256": {"type":"string","description":"For an existing file, use the SHA-256 from its latest read or save to reject conflicting changes. Omit if unused."},
                         "path": {
                             "type": "string",
                             "description": "Absolute or workspace-relative file path; outside/protected writes require approval in restricted modes"
@@ -646,7 +648,6 @@ impl ToolHost {
                             "type": "string",
                             "description": "File content. Use real newlines — they pass through correctly. No need for \\n or base64 workarounds for text files."
                         },
-                        "create_only": {"type":"boolean","description":"Require an absent destination. Use for new files."},
                         "append": {
                             "type": "boolean",
                             "description": "If true, append to file instead of overwriting (default: false)"
@@ -851,6 +852,10 @@ impl ToolHost {
             tool.input_schema["properties"]["request_id"] = serde_json::json!({"type":"string","pattern":"^[A-Za-z0-9_-]{1,80}$","description":"Unique per write. Reuse only with identical arguments in this session. Query portal_file_manage status after disconnect."});
         }
         for tool in &mut tools {
+            if tool.name == "portal_exec" {
+                tool.description.push(' ');
+                tool.description.push_str(EXEC_WORKDIR_HINT);
+            }
             if matches!(tool.name.as_str(), "portal_file_list" | "portal_search" | "portal_exec") {
                 tool.description.push(' ');
                 tool.description.push_str(PROJECT_SCOPE_HINT);
@@ -954,30 +959,31 @@ impl ToolHost {
         }
         anyhow::ensure!(self.config.tools.file, "File tools are disabled");
         let execute = async {
+            // Receipts keep the original arguments. Only normalize the execution copy.
+            let mut arguments = arguments.clone();
             if tool_name == "portal_file_manage" {
-                if let Some(batch) = arguments.get("operations") {
-                    let batch = batch
-                        .as_array()
+                if arguments["action"] == "mkdir" && arguments["operations"].as_array().is_some_and(Vec::is_empty) {
+                    arguments.as_object_mut().unwrap().remove("operations");
+                }
+                if let Some(mut operations) = arguments.as_object_mut().and_then(|args| args.remove("operations")) {
+                    let batch = operations
+                        .as_array_mut()
                         .filter(|rows| (1..=16).contains(&rows.len()))
                         .context("Expected 1–16 operations")?;
                     anyhow::ensure!(
-                        arguments
-                            .as_object()
-                            .unwrap()
-                            .keys()
-                            .all(|key| matches!(key.as_str(), "operations" | "request_id")),
+                        arguments.as_object().unwrap().keys().all(|key| key == "request_id"),
                         "Pass operations or a single action"
                     );
-                    for row in batch {
-                        file::validate_action(row)?;
+                    for row in batch.iter_mut() {
+                        file::prepare_action(row)?;
                         anyhow::ensure!(
                             row.get("request_id").is_none(),
                             "Set request_id on the batch only"
                         );
                     }
                     let mut rows = vec![];
-                    for row in batch {
-                        match Box::pin(self.call_with_submission(tool_name, row.clone(), scene_id, Default::default())).await
+                    for row in batch.iter_mut() {
+                        match Box::pin(self.call_with_submission(tool_name, row.take(), scene_id, Default::default())).await
                         {
                             Ok(value) => rows.push(value["receipt"].clone()),
                             Err(error) => {
@@ -992,9 +998,16 @@ impl ToolHost {
                         serde_json::json!({"receipt":receipt,"isError":failed,"content":[{"type":"text","text":receipt.to_string()}]}),
                     );
                 }
-                file::validate_action(&arguments)?;
+                file::prepare_action(&mut arguments)?;
             }
-            Box::pin(self.call_with_submission(tool_name, arguments.clone(), scene_id, Default::default())).await
+            // An empty revision can only mean a new file. Never turn it into an unchecked overwrite.
+            if tool_name == "portal_file_write" && arguments["expected_sha256"] == ""
+                && arguments.get("create_only").is_none_or(|flag| value_as_bool(flag).is_some())
+            {
+                arguments.as_object_mut().unwrap().remove("expected_sha256");
+                arguments["create_only"] = true.into();
+            }
+            Box::pin(self.call_with_submission(tool_name, arguments, scene_id, Default::default())).await
         };
         if arguments.get("request_id").is_none() {
             return execute.await;
@@ -1135,6 +1148,7 @@ impl ToolHost {
             invocation_config.security.permission_mode = crate::config::PermissionMode::Supervised;
         }
         let mut plan = security::plan(&invocation_config, tool_name, &arguments, self.client_handler.is_desktop())?;
+        let mut desktop_resources = false;
         // Desktop's single-call protocol has no scoped Store. Only the live client
         // can authorize full access, never the launch flag or a one-shot approval.
         // Validate the normal plan first, including shell aliases and execution scope.
@@ -1142,8 +1156,10 @@ impl ToolHost {
             && (submits_command || tool_name == "portal_status" || plan.file.is_some())
             && invocation_config.security.permission_mode == crate::config::PermissionMode::Supervised
         {
-            if !restrict_task && (self.authenticated_relay || self.approval_task.is_some()) {
+            // Only the live Desktop policy may override a saved Pi preference.
+            if self.authenticated_relay || self.approval_task.is_some() {
                 if let Some(policy) = self.client_handler.execution_policy(self.approval_task.as_deref()).await {
+                    desktop_resources = policy.resource_access;
                     invocation_config.tools.exec &= policy.allow_exec;
                     anyhow::ensure!(!submits_command || invocation_config.tools.exec, "Execution tools are disabled");
                     if policy.full_access && plan.decision != security::Decision::Deny {
@@ -1293,6 +1309,9 @@ impl ToolHost {
         }
         let reviewed_destination = destination.as_deref()
             .map(|path| file::ReviewedTarget::capture(path, true)).transpose()?;
+        // Sandbox selection can fill in workdir even when the caller omitted it.
+        let explicit_workdir = tool_name == "portal_exec"
+            && arguments["workdir"].as_str().is_some_and(|dir| !dir.trim().is_empty());
         let mut arguments = arguments;
         if let Some(operation) = &local {
             self.verify_installation(operation.kit.then_some(operation.app.as_str()), &operation.permit).await?;
@@ -1409,6 +1428,17 @@ impl ToolHost {
         let mount = sandbox_store.map(|s|
             s.check_sandbox(&invocation_config.security.workspace_root)).transpose()?;
         let mut mount_revision = mount.map(|(revision, _)| revision);
+        // The live resource policy above already authenticates the relay or Pi task.
+        let projects = (desktop_resources
+            && invocation_config.security.permission_mode == crate::config::PermissionMode::Supervised)
+            .then_some(self.client_handler.as_ref());
+        let desktop_sandbox = if desktop_resources && tool_name == "portal_exec"
+            && cfg!(any(windows, target_os = "macos"))
+            && invocation_config.security.permission_mode == crate::config::PermissionMode::Supervised
+            && plan.decision == security::Decision::Ask
+            && arguments["command"].as_str().and_then(client::parse_command).is_none() {
+            Some(exec::desktop_sandbox(&mut invocation_config, &mut arguments, projects).await?)
+        } else { None };
         let sandbox_args = offline_directory.as_ref().unwrap_or(&arguments);
         let mut sandbox = if (offline_directory.is_some() || tool_name == "portal_exec")
             && cfg!(any(windows, target_os = "macos")) && self.client_handler.is_desktop()
@@ -1471,6 +1501,14 @@ impl ToolHost {
             _ => None,
         };
         let mut sandbox_grant = None;
+        let location = if let Some(boundary) = &desktop_sandbox {
+            Some(serde_json::json!({"path":boundary["root"],"level":"execute","directory":true,
+                "workdir":boundary["directory"]}))
+        } else if desktop_resources && !matches!(plan.decision, security::Decision::Deny) {
+            security::location(&invocation_config, &plan, tool_name, &arguments, projects).await?
+        } else { None };
+        let mut committed = None;
+        let mut workdir_only = false;
         let mut guarded_arguments = None;
         let mut approved_mode = None;
         let decision = &plan.decision;
@@ -1480,7 +1518,7 @@ impl ToolHost {
             security::Decision::Allow => {},
             security::Decision::Deny => anyhow::bail!("Tool denied by permission mode; change permissions in Desktop settings if intended"),
             security::Decision::Ask | security::Decision::Confirm => {
-                let resource = !replacement && (sandbox.is_some() || task_sandbox.is_some()
+                let resource = location.is_some() || !replacement && (sandbox.is_some() || task_sandbox.is_some()
                     || file_choice.as_ref().is_some_and(|(_, entry, _, _)| entry.rule.is_some()));
                 let preview = if matches!(tool_name, "portal_file_write" | "portal_file_edit")
                     || (tool_name == "portal_file_manage" && arguments["action"] == "move") {
@@ -1489,6 +1527,7 @@ impl ToolHost {
                     preview
                 } else { arguments.clone() };
                 let request = serde_json::json!({"tool": tool_name, "taskId":self.approval_task, "arguments": approval_arguments(tool_name, &preview, resource),
+                    "location": location,
                     "resourceRevision": mount_revision.or(scoped_revision),
                     "sandbox": if self.chat.is_some() {sandbox.as_ref()} else {None},
                     "taskSandbox": &task_sandbox, "submission": sandbox.as_ref().and_then(|_| self.chat.as_ref().map(|chat| &chat.id)),
@@ -1559,6 +1598,12 @@ impl ToolHost {
                     prompt.await
                 };
                 match approved {
+                    Ok(answer) if desktop_sandbox.is_some() && answer == "allow-workdir" => {
+                        workdir_only = true;
+                    }
+                    Ok(answer) if location.is_some() && answer.starts_with("allow-once:") => {
+                        committed = Some(answer["allow-once:".len()..].to_string());
+                    }
                     Ok(answer) if answer == "allow-once" => info!(tool = tool_name, allowed = true, outcome = "allowed", "tool approval resolved"),
                     Ok(answer) if file_choice.is_some() && answer == "allow-always" => remember_file = true,
                     Ok(answer) if answer == "allow-folder" && upgrade.is_some() => {
@@ -1656,6 +1701,16 @@ impl ToolHost {
                 }
             }
         }
+        if let Some(boundary) = desktop_sandbox {
+            anyhow::ensure!(exec::sandbox_scope(&invocation_config, &arguments)? == boundary,
+                "Sandbox directory changed during approval");
+            if workdir_only {
+                // Keep the verified directory identity. Desktop cannot supply a new path.
+                let directory = std::path::Path::new(boundary["directory"].as_str().context("Missing workdir")?);
+                exec::validate_sandbox_root(&invocation_config, directory, None).await?;
+                invocation_config.security.workspace_root = directory.to_owned();
+            }
+        }
         if submits_command {
             anyhow::ensure!(!commands.has_changed()?, "Command permission changed before execution");
         }
@@ -1751,12 +1806,12 @@ impl ToolHost {
             chat: self.chat.as_ref(),
         };
         // Built-in tools
-        match tool_name {
+        let result = match tool_name {
             "portal_file_manage" => file::manage(&invocation_config, arguments).await,
             "portal_file_copy" => file::copy(&invocation_config, arguments, destination.as_deref(), reviewed_destination.as_ref(), &commit).await,
             "portal_exec" => {
                 if let Some(run) = &mut host_run { run.submission = process_task.map(str::to_owned); }
-                exec::execute(&invocation_config, &self.process_manager, scene_id, arguments, commands, host_run).await
+                exec::execute(&invocation_config, &self.process_manager, scene_id, arguments, explicit_workdir, commands, host_run).await
             }
             "portal_process" if submits_command => tokio::select! {
                 biased;
@@ -1802,6 +1857,7 @@ impl ToolHost {
             name if subagent::is_subagent_tool(name) => {
                 let mut submission = submission;
                 if name == "portal_subagent_spawn" {
+                    submission.delegated = self.authenticated_relay && scene_id.is_some() && self.approval_task.is_none();
                     if let Some(chat) = &self.chat {
                         submission.access = Some(chat.access.delegated());
                     }
@@ -1873,7 +1929,17 @@ impl ToolHost {
                 }))
             }
             _ => anyhow::bail!("Unknown tool: {}", tool_name),
+        };
+        // An atomic save changes the file identity. Never turn a successful
+        // write into a retry if the client closed before observing the receipt.
+        if result.is_ok() {
+            if let Some(receipt) = committed {
+                if self.client_handler.handle_client_command("file-committed", &receipt, scene_id).await.is_err() {
+                    warn!("Desktop did not acknowledge file identity update");
+                }
+            }
         }
+        result
     }
 
     /// Request a restart; the connection handler schedules it after flushing

@@ -1276,7 +1276,7 @@ impl SubagentManager {
         if let Some(thinking) = req.thinking.as_mut() {
             *thinking = thinking.to_ascii_lowercase();
         }
-        let WorkSubmission { access, images, defer_callback, model, relocation } = submission;
+        let WorkSubmission { delegated, access, images, defer_callback, model, relocation } = submission;
         let selection = model.resolve(continuation.and_then(|(parent, _)| parent.model_selection.as_ref()));
         let builtin = self.uses_task_bridge() && self.daemon().has_builtin_runner();
         anyhow::ensure!(selection.is_none() || builtin, "Model selection requires the built-in Desktop Pi runner");
@@ -1327,6 +1327,10 @@ impl SubagentManager {
         }
         let parent = continuation.map(|(row,_)|row);
         let handler = self.handler();
+        if delegated && builtin && req.scene_id.is_some() && handler.is_desktop() {
+            // Missing delegation never grants access. The task can still request its own scope.
+            let _ = handler.handle_client_command("task-delegated", &task_id, req.scene_id.as_deref()).await;
+        }
         let permissions = handler.permissions();
         let moved_directory = relocation.as_ref().map(|choice|choice.object.clone())
             .or_else(||parent.and_then(|row|row.moved_directory.clone()));
@@ -1932,6 +1936,13 @@ impl SubagentManager {
 
         let daemon = self.daemon();
         let mut config = self.portal_config.clone();
+        // A task cwd is not necessarily a selected project. Only ask Desktop
+        // for the registered boundary when the original path is protected.
+        if handler.is_desktop() && handler.permissions().is_none()
+            && crate::tools::file::validate_desktop_location(&config, &task.workdir, None).await.is_err() {
+            config.security.protected_workdir =
+                !crate::tools::file::registered_project_location(handler.as_ref(), &task.workdir).await;
+        }
         // Task tools use the selected project as their filesystem and execution root.
         config.security.workspace_root = task.workdir.clone();
         let scene = task.scene_id.clone();
