@@ -6,6 +6,7 @@
 //! server-side grace lives in `hearth::portal_relay`.
 
 use std::future::Future;
+use std::io::Read;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -18,6 +19,52 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use tracing::{info, warn, Instrument};
 
 use crate::tools::ToolHost;
+
+#[derive(Clone)]
+pub(crate) enum RelayAuth {
+    Loom(String),
+    Header(reqwest::header::HeaderValue),
+}
+
+pub(crate) struct Connection {
+    pub host: String,
+    pub being_id: String,
+    pub auth: RelayAuth,
+}
+
+impl Connection {
+    pub fn loom(link: &str) -> Result<Self> {
+        let (host, being_id, token) = parse_loom_link(link)?;
+        Ok(Self { host, being_id, auth: RelayAuth::Loom(token) })
+    }
+
+    /// Desktop sends the credential once, separately from the public instance directory.
+    pub fn desktop(endpoint: &str, input: impl Read) -> Result<Self> {
+        // Match the original spelling so URL normalization cannot hide other paths or authorities.
+        let (host, path) = endpoint.strip_prefix("https://")
+            .and_then(|rest| rest.split_once('/'))
+            .context("Invalid desktop relay endpoint")?;
+        let being_id = path.strip_suffix('/').unwrap_or(path);
+        anyhow::ensure!(
+            matches!(host, "echo.beings.town" | "api.beings.global")
+                && !being_id.is_empty()
+                && being_id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')),
+            "Invalid desktop relay endpoint"
+        );
+
+        // Read through EOF, including one extra byte to detect oversized or multiline input.
+        let mut bytes = Vec::new();
+        input.take(2050).read_to_end(&mut bytes)?;
+        let secret = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+        anyhow::ensure!(
+            (1..=2048).contains(&secret.len()) && secret.iter().all(u8::is_ascii_graphic),
+            "Invalid desktop relay credential"
+        );
+        let mut header = reqwest::header::HeaderValue::from_bytes(secret)?;
+        header.set_sensitive(true);
+        Ok(Self { host: host.into(), being_id: being_id.into(), auth: RelayAuth::Header(header) })
+    }
+}
 
 /// Portal → relay JSON handshake ping interval (D-077).
 /// Reduced from 30s to 15s in v0.7.1 to shrink the no-activity window
@@ -115,7 +162,7 @@ pub fn parse_loom_link(s: &str) -> Result<(String, String, String)> {
 /// Derive WebSocket relay URL from Loom host.
 /// `echo.beings.town` → `wss://echo.beings.town/_relay`
 /// `localhost:3100` (http) → `ws://localhost:3100/_relay`  (for local testing)
-fn derive_relay_url(_loom_link: &str, host: &str) -> String {
+fn derive_relay_url(host: &str) -> String {
     let scheme = if is_loopback_host(host) { "ws" } else { "wss" };
     format!("{scheme}://{host}/_relay")
 }
@@ -133,22 +180,18 @@ pub(crate) fn is_loopback_host(host: &str) -> bool {
 
 /// Run connect mode with automatic reconnect (exponential backoff, 2s..30s + jitter).
 pub async fn connect_and_serve(
-    loom_link: &str,
+    connection: &Connection,
     tool_host: &ToolHost,
     portal_name: &str,
     shutdown: impl Future<Output = ()>,
 ) {
     tokio::pin!(shutdown);
-    let (host, being_id, token) = match parse_loom_link(loom_link) {
-        Ok(x) => x,
-        Err(e) => {
-            tool_host.set_connection_state(crate::tools::status::ConnectionState::Invalid);
-            crate::connection_status::publish("invalid");
-            warn!("invalid Loom link: {e:#}");
-            return;
-        }
+    let Connection { host, being_id, auth } = connection;
+    let token = match auth {
+        RelayAuth::Loom(token) => token.as_str(),
+        RelayAuth::Header(header) => header.to_str().expect("validated visible ASCII"),
     };
-    let relay_url = derive_relay_url(loom_link, &host);
+    let relay_url = derive_relay_url(host);
     info!(
         pid = std::process::id(), version = crate::protocol::PORTAL_VERSION,
         "Portal connect mode: relay {} (being_id={}, portal_name={}, host={})",
@@ -163,7 +206,7 @@ pub async fn connect_and_serve(
         crate::connection_status::publish("connecting");
         let session_start = Instant::now();
         let mut rejected = false;
-        match run_one_session(&relay_url, &being_id, &token, tool_host, portal_name, &mut shutdown)
+        match run_one_session(&relay_url, being_id, token, tool_host, portal_name, &mut shutdown)
             .instrument(tracing::info_span!("relay_session", attempt, pid = std::process::id())).await {
             Ok(SessionEnd::Shutdown) => return,
             Ok(SessionEnd::Reconnect) => {
@@ -566,6 +609,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn desktop_requires_a_trusted_instance_directory() {
+        for endpoint in [
+            "https://echo.beings.town/Ab9",
+            "https://api.beings.global/Ab9/",
+        ] {
+            let connection = Connection::desktop(endpoint, &b"fixture+/#?&=~\n"[..]).unwrap();
+            assert_eq!(connection.being_id, "Ab9");
+            assert_eq!(derive_relay_url(&connection.host), format!("wss://{}/_relay", connection.host));
+            let RelayAuth::Header(value) = connection.auth else { panic!("expected relay header") };
+            assert!(value.is_sensitive());
+            assert_eq!(value, "fixture+/#?&=~");
+        }
+        for endpoint in [
+            "http://echo.beings.town/Ab9",
+            "https://localhost/Ab9",
+            "https://echo.beings.town.invalid/Ab9",
+            "https://echo.beings.town:444/Ab9",
+            "https://user@echo.beings.town/Ab9",
+            "https://echo.beings.town@invalid.test/Ab9",
+            "https://echo.beings.town/",
+            "https://echo.beings.town/Ab9//",
+            "https://echo.beings.town/other/../Ab9",
+            "https://echo.beings.town/Ab9%2Fother",
+            "https://echo.beings.town/Ab9/?token=fixture",
+            "https://echo.beings.town/Ab9?",
+            "https://echo.beings.town/Ab9#fragment",
+        ] {
+            let error = Connection::desktop(endpoint, &b"fixture\n"[..]).err().unwrap();
+            assert_eq!(error.to_string(), "Invalid desktop relay endpoint");
+        }
+    }
+
+    #[test]
+    fn desktop_reads_one_bounded_visible_ascii_credential() {
+        let parse = |input: &[u8]| Connection::desktop("https://echo.beings.town/a_0-9", input);
+        assert!(parse(b"!").is_ok());
+        assert!(parse(format!("{}\n", "~".repeat(2048)).as_bytes()).is_ok());
+        for input in [
+            b"".as_slice(), b"\n", b"fixture\nextra", b"fixture\n\n", b"fixture\r\n",
+            b"fixture data", b"fixture\0", b"fixture\x7f", b"fixture\xff", &[b'a'; 2049],
+        ] {
+            let error = parse(input).err().unwrap();
+            assert_eq!(error.to_string(), "Invalid desktop relay credential");
+        }
+    }
+
+    #[test]
     fn rejection_reason_is_bounded_and_does_not_echo_credentials() {
         let response: HandshakeResponse = serde_json::from_value(serde_json::json!({
             "ok": false, "code": "invalid_token",
@@ -600,6 +690,43 @@ mod tests {
         let hello: serde_json::Value = serde_json::from_str(&hello).unwrap();
         assert_eq!(hello["loom_token"], "fixture-secret");
         ws
+    }
+
+    #[tokio::test]
+    async fn desktop_reuses_the_stdin_credential_only_in_each_first_frame() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut relay = Connection::desktop("https://echo.beings.town/Ab9", &b"fixture+/#?&=~\n"[..]).unwrap();
+        // Substitute a loopback peer only after production endpoint validation.
+        relay.host = listener.local_addr().unwrap().to_string();
+        let root = crate::kits::tests::TestKits::new();
+        let host = relay_host(&root);
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let server = async {
+            for attempt in 0..2 {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_hdr_async(socket,
+                    |request: &tokio_tungstenite::tungstenite::handshake::server::Request, response| {
+                        assert_eq!(request.uri(), "/_relay");
+                        assert!(!request.headers().contains_key("X-Relay-Secret"));
+                        Ok(response)
+                    }).await.unwrap();
+                let hello = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                assert_eq!(serde_json::from_str::<serde_json::Value>(&hello).unwrap(),
+                    relay_handshake_json("Ab9", "fixture+/#?&=~", "test"));
+                if attempt == 0 {
+                    ws.send(Message::Text(r#"{"ok":false}"#.into())).await.unwrap();
+                    expect_close(&mut ws, CloseCode::Library(4000), "error:handshake_rejected").await;
+                } else {
+                    ws.send(Message::Text(r#"{"ok":true}"#.into())).await.unwrap();
+                    assert!(ws.next().await.unwrap().unwrap().is_ping());
+                    stop.send(()).unwrap();
+                    expect_close(&mut ws, CloseCode::Normal, "shutdown").await;
+                    break;
+                }
+            }
+        };
+        let client = connect_and_serve(&relay, &host, "test", async { stopped.await.unwrap() });
+        tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(client, server) }).await.unwrap();
     }
 
     async fn expect_close(ws: &mut WebSocketStream<tokio::net::TcpStream>, code: CloseCode, reason: &str) {
@@ -694,7 +821,8 @@ mod tests {
                 stop.send(()).unwrap();
                 expect_close(&mut ws, CloseCode::Normal, "shutdown").await;
             };
-            let client = connect_and_serve(&link, &host, "test", async { stopped.await.unwrap() });
+            let connection = Connection::loom(&link).unwrap();
+            let client = connect_and_serve(&connection, &host, "test", async { stopped.await.unwrap() });
             tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(client, server) })
                 .await
                 .unwrap();
@@ -828,20 +956,20 @@ mod tests {
 
     #[test]
     fn derive_relay_url_https() {
-        let url = derive_relay_url("https://echo.beings.town/alice/?token=t", "echo.beings.town");
+        let url = derive_relay_url("echo.beings.town");
         assert_eq!(url, "wss://echo.beings.town/_relay");
     }
 
     #[test]
     fn derive_relay_url_localhost() {
-        let url = derive_relay_url("http://localhost:3100/alice/?token=t", "localhost:3100");
+        let url = derive_relay_url("localhost:3100");
         assert_eq!(url, "ws://localhost:3100/_relay");
     }
 
     #[test]
     fn localhost_prefix_does_not_disable_tls_for_remote_hosts() {
         for host in ["localhost.example.com:443", "127.example.com", "127.0.0.1.example.com"] {
-            assert_eq!(derive_relay_url("", host), format!("wss://{host}/_relay"));
+            assert_eq!(derive_relay_url(host), format!("wss://{host}/_relay"));
         }
         assert!(is_loopback_host("127.0.0.1:3100"));
         assert!(is_loopback_host("[::1]:3100"));

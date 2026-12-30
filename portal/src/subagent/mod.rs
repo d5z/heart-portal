@@ -679,7 +679,7 @@ impl SubagentManager {
     /// A public capability snapshot from the running engine, never credentials.
     pub fn publish_desktop_status(&self) {
         let (Some(file), Ok(nonce)) = (std::env::var_os("HEART_PORTAL_READY_FILE"), std::env::var("HEART_PORTAL_READY_NONCE")) else { return; };
-        let configured = !self.needs_setup();
+        let configured = self.config.enabled && !self.needs_setup();
         let status = json!({"pid": std::process::id(), "nonce": nonce,
             "enabled": self.config.enabled, "configured": configured,
             "ready": self.is_available() && configured,
@@ -1283,6 +1283,8 @@ impl SubagentManager {
     }
 
     async fn spawn_run(self: &Arc<Self>, mut req: SpawnRequest, continuation: Option<(&TaskRecord, &str)>, submission: WorkSubmission, resume_native: bool, retry_run: bool, launch: Option<(String, String)>) -> Result<SpawnReceipt> {
+        // Check the running policy before reloading inherited credentials from disk.
+        self.ensure_available()?;
         if let Some(thinking) = req.thinking.as_mut() {
             *thinking = thinking.to_ascii_lowercase();
         }
@@ -1299,7 +1301,6 @@ impl SubagentManager {
             self.desktop_model(builtin, selection.as_ref()).await?
         } else { None };
         if profile.is_some() { drop(inherited); }
-        self.ensure_available()?;
         if self.shutting_down.load(Ordering::SeqCst) {
             anyhow::bail!("Portal is shutting down");
         }
@@ -2825,7 +2826,7 @@ impl SubagentManager {
         }
 
         let daemon = self.daemon().health().await;
-        let model = self.model();
+        let model = if self.config.enabled { self.model() } else { SubagentModelConfig::default() };
         let runtime = match crate::task_environment::bundled_runtime() {
             Ok(Some(runtime)) => json!({
                 "bundled": true,
@@ -2903,7 +2904,7 @@ impl SubagentManager {
                 "thinking": model.thinking,
                 // Masked: enough to recognise, never enough to use.
                 "api_key": model.masked_api_key(),
-                "configured": !self.needs_setup(),
+                "configured": self.config.enabled && !self.needs_setup(),
                 "models_available": *self.models_available.lock().await,
             },
             "callback_configured": self.callback.is_configured(),
@@ -3996,6 +3997,34 @@ exit /b 0
     }
 
     #[tokio::test]
+    async fn disabled_tasks_keep_history_without_reloading_an_inherited_key() {
+        let ws = temp_workspace("disabled-history");
+        let mut config = PortalConfig::default();
+        config.security.workspace_root = ws.clone();
+        config.subagent.state_dir = Some(ws.join("state").display().to_string());
+        config.subagent.command = Some(test_shell_command());
+        config.subagent.enabled = false;
+        config.subagent.inherit_model = true;
+        config.config_path = Some(write_config(&ws, "[subagent.model]\nprovider='openai'\nmodel='old-model'\napi_key='fixture-key'\n"));
+        let manager = SubagentManager::new(&config, HeartCallback::new());
+        {
+            let mut ledger = manager.ledger.lock().await;
+            ledger.start_task("sub_saved", "session", "history", ws.to_str().unwrap(), None);
+            ledger.finish_task("sub_saved", LedgerTaskStatus::Done, 1, 1, None);
+        }
+        let history = manager.status(Some("sub_saved"), None, None).await.unwrap();
+        assert_eq!(history["brief"], "history");
+        let error = manager.spawn(SpawnRequest {
+            brief: "new task".into(), session: "session".into(), workdir: None,
+            budget: manager.default_budget(), model: None, thinking: None, scene_id: None,
+        }).await.unwrap_err();
+        assert!(error.to_string().contains("disabled"));
+        assert_eq!(manager.model_config(), SubagentModelConfig::default());
+        assert!(manager.daemon().config().api_key.is_none());
+        let _ = std::fs::remove_dir_all(ws);
+    }
+
+    #[tokio::test]
     async fn spawn_validates_the_brief_before_touching_pi() {
         let ws = temp_workspace("brief");
         let m = manager_for(&ws, |c| c.command = Some(test_shell_command()));
@@ -4263,7 +4292,7 @@ exit /b 0
                 file,
             });
             m.set_approval_handler(handler.clone());
-            m.callback.configure(address.clone(), "fixture".into(), "test".into(), Some(handler));
+            m.callback.configure(address.clone(), crate::relay_client::RelayAuth::Loom("fixture".into()), "test".into(), Some(handler));
             m
         };
         let owner = "a".repeat(64);

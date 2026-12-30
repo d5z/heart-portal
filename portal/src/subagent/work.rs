@@ -949,7 +949,7 @@ mod tests {
             endpoint: format!("http://{address}"),
         };
         let host = ToolHost::new(&PortalConfig::default()).with_client_handler(std::sync::Arc::new(handler));
-        host.set_callback_config(format!("http://{address}/api/callback"), "fixture-token".into(), "Test Portal".into());
+        host.set_callback_config(format!("http://{address}/api/callback"), crate::relay_client::RelayAuth::Loom("fixture-token".into()), "Test Portal".into());
         let state = WorkState { host, token: "private-work-capability".into(), uploads: Default::default() };
         let body = |executor: &str| NativeResult {
             task_id: format!("agent_{executor}_session"), event_id: format!("agent_{executor}_session:turn"),

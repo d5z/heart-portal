@@ -525,7 +525,7 @@ fn ok(value: &Value) -> Result<Value> {
     }))
 }
 
-fn err(message: &str) -> Value {
+pub(super) fn err(message: &str) -> Value {
     json!({
         "content": [{ "type": "text", "text": message }],
         "isError": true

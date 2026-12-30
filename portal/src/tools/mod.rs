@@ -233,9 +233,9 @@ impl ToolHost {
     /// Enable async callbacks for every manager at once (`--connect` mode).
     /// Replaces the old direct `process_manager.set_callback_config` call.
     ///
-    pub fn set_callback_config(&self, url: String, token: String, portal_name: String) {
+    pub fn set_callback_config(&self, url: String, auth: crate::relay_client::RelayAuth, portal_name: String) {
         let desktop = self.client_handler.is_desktop().then(|| self.client_handler.clone());
-        self.callback.configure(url, token, portal_name, desktop);
+        self.callback.configure(url, auth, portal_name, desktop);
     }
 
     pub(crate) async fn deliver_work_result(&self, id: String, mut result: Value, summary: String) -> Result<crate::heart_callback::Receipt> {
@@ -1854,6 +1854,11 @@ impl ToolHost {
                 Ok(result)
             },
             "portal_oauth_authorize" => oauth::authorize(arguments).await,
+            // Stale MCP clients can call unlisted tools. Keep the explicit local
+            // installer and read-only task history available when Pi is disabled.
+            "portal_subagent_setup" if !self.config.subagent.enabled => {
+                Ok(subagent::err("Sub-agent execution disabled"))
+            }
             name if subagent::is_subagent_tool(name) => {
                 let mut submission = submission;
                 if name == "portal_subagent_spawn" {
@@ -2306,16 +2311,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(ws);
     }
 
-    #[test]
-    fn subagent_tools_are_hidden_when_disabled() {
+    #[tokio::test]
+    async fn subagent_tools_are_hidden_when_disabled() {
         let ws = temp_workspace("disabled");
         let mut config = config_with_subagent(&ws, Some(test_shell_command()));
         config.subagent.enabled = false;
+        config.subagent.model.provider = Some("openai".into());
+        config.subagent.model.model = Some("old-model".into());
+        config.subagent.model.api_key = Some("fixture-model-key".into());
+        let path = ws.join("portal.toml");
+        let saved = "[subagent]\nenabled = false\n";
+        std::fs::write(&path, saved).unwrap();
+        config.config_path = Some(path.clone());
         let host = ToolHost::new(&config);
         assert!(!host.subagent.is_available());
         assert!(!tool_names(&host)
             .iter()
             .any(|n| n.starts_with("portal_subagent_")));
+        // A cached tools/list must not let setup report readiness or mutate the saved model.
+        for args in [serde_json::json!({}), serde_json::json!({"model": "replacement"})] {
+            let response = host.call("portal_subagent_setup", args).await.unwrap();
+            assert_eq!(response["isError"], true);
+            assert!(response["content"][0]["text"].as_str().unwrap().contains("disabled"));
+        }
+        assert_eq!(std::fs::read_to_string(path).unwrap(), saved);
+        let response = host.call("portal_subagent_status", serde_json::json!({})).await.unwrap();
+        let status: Value = serde_json::from_str(response["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(status["auth"]["configured"], false);
+        for field in ["provider", "model", "api_key"] {
+            assert!(status["auth"][field].is_null());
+        }
         let _ = std::fs::remove_dir_all(ws);
     }
 

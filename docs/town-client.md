@@ -203,6 +203,23 @@ and an explicit `--config`. This launch stays in the client-owned installation
 instead of moving to the standalone installation. These environment markers are
 lifecycle coordination, not an authorization boundary.
 
+Portal advertises `relayHeaderProtocol: 1` through `--desktop-protocols`.
+For a foreground Home connection using `relay_header`, the managed supervisor
+also sets `HEART_PORTAL_RELAY_STDIN=1`. It supplies the HTTPS instance directory
+in `PORTAL_CONNECT_LINK`, writes one credential of 1–2048 visible ASCII characters
+to stdin, and closes the pipe. A single final LF is optional. The directory must
+be `https://echo.beings.town/<being>` or `https://api.beings.global/<being>`
+with an optional trailing slash. Only ASCII letters, digits, underscores and
+hyphens are allowed in the Being ID. Portal rejects a simultaneous `--connect`
+and does not fall back to a saved link.
+
+Portal reuses the credential in memory across reconnects. The first WebSocket
+frame carries it in `loom_token`. HTTP callbacks use `X-Relay-Secret` and never
+follow redirects. This mode disables Pi and clears the in-memory model for the
+running process. The user's TOML remains unchanged. With Pi disabled, MCP setup
+calls are refused and status omits saved model details. Task history remains
+readable. Regular Loom launches retain their existing link and callback protocol.
+
 The client stops and disables its OS supervisor, verifies the old engine exited,
 then replaces the application and starts the bundled engine with the same config.
 Portal's standalone upgrade command rejects client-managed launches. Standalone

@@ -234,7 +234,7 @@ async fn run() -> Result<()> {
     let runtime_started = std::time::Instant::now();
     let cli = Cli::parse();
     if cli.desktop_protocols {
-        let mut protocols = serde_json::json!({"capabilityProtocol": 2, "computerProtocol": 1, "permissionProtocol": 1});
+        let mut protocols = serde_json::json!({"capabilityProtocol": 2, "computerProtocol": 1, "permissionProtocol": 1, "relayHeaderProtocol": 1});
         if cfg!(target_os = "macos") {
             protocols["nativeComputerProtocol"] = 1.into();
         }
@@ -248,6 +248,17 @@ async fn run() -> Result<()> {
             include_str!("../../NOTICE")
         );
         return Ok(());
+    }
+    let relay_stdin = std::env::var("HEART_PORTAL_RELAY_STDIN").as_deref() == Ok("1");
+    if relay_stdin {
+        anyhow::ensure!(
+            std::env::var("HEART_PORTAL_CLIENT_MANAGED").as_deref() == Ok("1")
+                && std::env::var("HEART_PORTAL_SUPERVISED").as_deref() == Ok("1")
+                && cli.command.is_none() && cli.connect.is_none() && !cli.legacy_upgrade
+                && !cli.install_user_runtime && cli.export_windows_launcher.is_none()
+                && cli.export_windows_runtime.is_none(),
+            "Relay stdin requires a supervised desktop launch"
+        );
     }
     #[cfg(any(windows, target_os = "macos"))]
     let runtime_overrides = cli.runtime_overrides();
@@ -462,8 +473,7 @@ async fn run() -> Result<()> {
 
     logging::init()?;
 
-    // Supervisors can provide the Loom link through the environment so the
-    // credential is not exposed in the OS process command line.
+    // A managed relay directory has no credential and must come from the supervisor.
     let mut connect_link = cli.connect.or_else(|| {
         std::env::var("PORTAL_CONNECT_LINK")
             .ok()
@@ -512,12 +522,20 @@ async fn run() -> Result<()> {
             warning.code, warning.field, warning.message
         );
     }
-    connect_link = connect_link.or_else(|| config.connect_link.clone());
-    let instance_identity = match connect_link.as_deref() {
-        Some(link) => {
-            let (host, being_id, _) = relay_client::parse_loom_link(link)?;
-            format!("{}/{being_id}", host.to_ascii_lowercase())
-        }
+    let connection = if relay_stdin {
+        let endpoint = connect_link.as_deref().context("Missing desktop relay endpoint")?;
+        let relay = relay_client::Connection::desktop(endpoint, std::io::stdin().lock())?;
+        // A relay credential grants no model access. Leave the saved Loom configuration
+        // intact for its owner and keep Pi disabled for this process.
+        config.subagent.enabled = false;
+        config.subagent.model = Default::default();
+        Some(relay)
+    } else {
+        connect_link = connect_link.or_else(|| config.connect_link.clone());
+        connect_link.as_deref().map(relay_client::Connection::loom).transpose()?
+    };
+    let instance_identity = match &connection {
+        Some(relay) => format!("{}/{}", relay.host.to_ascii_lowercase(), relay.being_id),
         None => format!("standalone/{}:{}", config.bind_host, config.bind_port),
     };
     config.subagent.scope_state_dir(&instance_identity, &location.path)?;
@@ -695,18 +713,13 @@ async fn run() -> Result<()> {
         }
     });
 
-    if let Some(ref loom) = connect_link {
+    if let (Some(link), Some(relay)) = (connect_link.as_deref(), connection) {
         let relay_portal_name = effective_name;
 
         // Async callback: finished background sessions POST back to the being's
         // Heart, which writes the inbox and triggers breathe_callback.
-        match relay_client::parse_loom_link(loom) {
-            Ok((host, being_id, token)) => {
-                let url = callback_url(loom, &host, &being_id);
-                tool_host.set_callback_config(url, token, relay_portal_name.clone());
-            }
-            Err(e) => warn!("async callback disabled (invalid Loom link): {e:#}"),
-        }
+        let url = callback_url(link, &relay.host, &relay.being_id);
+        tool_host.set_callback_config(url, relay.auth.clone(), relay_portal_name.clone());
         // Reconcile only the previous run's tasks, before the relay can accept a spawn.
         tool_host.subagent.reconcile().await;
 
@@ -724,7 +737,7 @@ async fn run() -> Result<()> {
                 _ = tool_host.wait_for_restart() => info!("Portal restarting after a controlled tool request"),
             }
         };
-        relay_client::connect_and_serve(loom, &tool_host, &relay_portal_name, shutdown).await;
+        relay_client::connect_and_serve(&relay, &tool_host, &relay_portal_name, shutdown).await;
         warmup.shutdown().await;
         tool_host.kill_all_managed_processes().await;
         return Ok(());

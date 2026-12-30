@@ -6,6 +6,7 @@
 //! `portal_exec`) and [`SubagentManager`](crate::subagent::SubagentManager)
 //! share the envelope. Managed Work records each attempt before transmission.
 
+use crate::relay_client::RelayAuth;
 use crate::tools::text::OutputEncoding;
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
@@ -39,7 +40,7 @@ pub(crate) fn sbs_handoff(scene: Option<&str>, lookup: &str) -> String {
 #[derive(Clone)]
 pub struct CallbackConfig {
     pub url: String,
-    pub token: String,
+    auth: RelayAuth,
     pub portal_name: String,
     pub client: reqwest::Client,
     desktop: Option<Arc<dyn crate::tools::client::ClientHandler>>,
@@ -66,18 +67,18 @@ impl HeartCallback {
     /// Called from `--connect` mode before the relay handshake. Without it,
     /// tasks finish silently.
     pub fn set(&self, url: String, token: String, portal_name: String) {
-        self.configure(url, token, portal_name, None);
+        self.configure(url, RelayAuth::Loom(token), portal_name, None);
     }
 
     pub(crate) fn configure(
         &self,
         url: String,
-        token: String,
+        auth: RelayAuth,
         portal_name: String,
         desktop: Option<Arc<dyn crate::tools::client::ClientHandler>>,
     ) {
         let builder = reqwest::Client::builder();
-        let builder = if desktop.is_some() {
+        let builder = if desktop.is_some() || matches!(auth, RelayAuth::Header(_)) {
             builder.redirect(reqwest::redirect::Policy::none()).retry(reqwest::retry::never())
         } else {
             builder
@@ -98,7 +99,7 @@ impl HeartCallback {
             Ok(mut guard) => {
                 *guard = Some(CallbackConfig {
                     url,
-                    token,
+                    auth,
                     portal_name,
                     desktop,
                     client,
@@ -221,9 +222,11 @@ impl CallbackConfig {
     }
 
     pub(crate) async fn post(&self, body: Vec<u8>) -> reqwest::Result<reqwest::Response> {
-        // The existing Heart protocol authenticates this route via its query.
-        self.client
-            .post(format!("{}?token={}", self.url, self.token))
+        let request = match &self.auth {
+            RelayAuth::Loom(token) => self.client.post(format!("{}?token={token}", self.url)),
+            RelayAuth::Header(secret) => self.client.post(&self.url).header("X-Relay-Secret", secret),
+        };
+        request
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body)
             .send()
@@ -438,10 +441,44 @@ mod tests {
     async fn oversized_metadata_is_rejected_before_http_delivery() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let cfg = CallbackConfig { url: format!("http://{}/api/callback", listener.local_addr().unwrap()),
-            token: "test".into(), portal_name: "p".into(), desktop: None, client: reqwest::Client::new() };
+            auth: RelayAuth::Loom("test".into()), portal_name: "p".into(), desktop: None, client: reqwest::Client::new() };
         let payload = fit_payload(|_| serde_json::json!({"metadata": "x".repeat(CALLBACK_PAYLOAD_MAX_BYTES)}));
         assert_eq!(deliver_callback(cfg, "test".into(), payload).await, Receipt::Rejected);
         assert!(time::timeout(Duration::from_millis(50), listener.accept()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn desktop_callback_keeps_the_secret_out_of_urls_and_refuses_redirects() {
+        use axum::{body::Bytes, http::{HeaderMap, StatusCode, Uri}, routing::post, Router};
+        let (tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new().route("/Ab9/api/callback", post(move |uri: Uri, headers: HeaderMap, body: Bytes| async move {
+            tx.send((uri, headers, body)).unwrap();
+            (StatusCode::TEMPORARY_REDIRECT, [("Location", "/other")])
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/Ab9/api/callback", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let callback = HeartCallback::new();
+        let relay = crate::relay_client::Connection::desktop(
+            "https://echo.beings.town/Ab9/", &b"fixture+/#?&=~\n"[..],
+        ).unwrap();
+        // Even without the optional desktop command channel the header must stay on this request.
+        callback.configure(endpoint.clone(), relay.auth, "test".into(), None);
+        let config = callback.config().unwrap();
+        let response = config.post(b"{}".to_vec()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+        let (uri, headers, body) = requests.recv().await.unwrap();
+        assert_eq!(uri, "/Ab9/api/callback");
+        assert_eq!(headers["X-Relay-Secret"], "fixture+/#?&=~");
+        assert_eq!(headers["Content-Type"], "application/json");
+        assert_eq!(body, "{}");
+
+        callback.set(endpoint, "legacy".into(), "test".into());
+        callback.config().unwrap().post(b"{}".to_vec()).await.unwrap();
+        let (uri, headers, _) = requests.recv().await.unwrap();
+        assert_eq!(uri, "/Ab9/api/callback?token=legacy");
+        assert!(!headers.contains_key("X-Relay-Secret"));
+        server.abort();
     }
 
     #[tokio::test]
@@ -465,7 +502,7 @@ mod tests {
             ("busy", Receipt::Unknown),
             ("denied", Receipt::Rejected),
         ] {
-            callback.configure(format!("{endpoint}/{path}"), "fixture".into(), "test".into(), Some(handler.clone()));
+            callback.configure(format!("{endpoint}/{path}"), RelayAuth::Loom("fixture".into()), "test".into(), Some(handler.clone()));
             let config = callback.config().unwrap();
             let receipt = config.submit(path.into(), serde_json::json!({"task_id":path}), false).await;
             assert_eq!(receipt, expected, "{path}");
