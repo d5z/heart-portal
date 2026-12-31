@@ -45,6 +45,37 @@ fn insensitive(name: &str) -> String {
     }).collect()
 }
 
+fn escape_path(path: &str) -> String {
+    path.chars().map(|c| {
+        if r".[]{}()^$*+?|\".contains(c) { format!("\\{c}") } else { c.to_string() }
+    }).collect()
+}
+
+// Restrict the resolved Desktop profile in the OS, not the command text.
+// This rule also applies to Python, Node and background shell descendants.
+fn protect_town(command: &mut Command, policy: &mut String, profile: &Path) -> Result<()> {
+    let profile = profile.canonicalize().context("Resolve Desktop profile")?;
+    let root = escape_path(profile.to_str().context("Desktop profile must be UTF-8")?);
+    let prefix = insensitive("town-credential");
+    let json = insensitive(".json");
+    let tmp = insensitive(".tmp");
+    command.arg("-D").arg(format!("TOWN_PAIRING=^{root}/{prefix}[^/]*{json}({tmp})?(/|$)"));
+    policy.push_str(r#"(deny file-read-data file-write* (regex (param "TOWN_PAIRING")))"#);
+    policy.push('\n');
+    Ok(())
+}
+
+pub fn host_shell(program: &str) -> Result<Command> {
+    let Some(profile) = crate::sensitive_paths::desktop_profile() else {
+        return Ok(Command::new(program));
+    };
+    let mut command = Command::new("/usr/bin/sandbox-exec");
+    let mut policy = String::from("(version 1)\n(allow default)\n");
+    protect_town(&mut command, &mut policy, &profile)?;
+    command.args(["-p", &policy, program]);
+    Ok(command)
+}
+
 pub fn shell_command(config: &PortalConfig, source: &str, workdir: &str) -> Result<Command> {
     let root = config.security.workspace_root.canonicalize().context("Resolve sandbox workspace")?;
     let cwd = Path::new(workdir).canonicalize().context("Resolve sandbox workdir")?;
@@ -62,6 +93,9 @@ pub fn shell_command(config: &PortalConfig, source: &str, workdir: &str) -> Resu
     let environment = crate::task_environment::prepare(config, &cwd)?;
     let mut policy = POLICY.to_owned();
     let mut command = Command::new("/usr/bin/sandbox-exec");
+    if let Some(profile) = crate::sensitive_paths::desktop_profile() {
+        protect_town(&mut command, &mut policy, &profile)?;
+    }
     let root_text = root.to_str().context("Sandbox workspace must be UTF-8")?;
     command.arg("-D").arg(format!("WORKSPACE={root_text}"));
     if let Some(runtime) = &environment.runtime {
@@ -71,9 +105,7 @@ pub fn shell_command(config: &PortalConfig, source: &str, workdir: &str) -> Resu
     }
     // Match reserved components relative to the selected workspace. A checkout
     // underneath ~/.codex/worktrees must still be writable. Pass regexes as data.
-    let escaped_root: String = root_text.chars().map(|c| {
-        if r".[]{}()^$*+?|\".contains(c) { format!("\\{c}") } else { c.to_string() }
-    }).collect();
+    let escaped_root = escape_path(root_text);
     for (index, (operation, names)) in [
         ("file-write*", &[".git", ".codex", ".agents", "portal.toml", "desktop-portal.toml", "mcp.toml"][..]),
         ("file-read* file-write*", crate::sensitive_paths::SECRET_NAMES),

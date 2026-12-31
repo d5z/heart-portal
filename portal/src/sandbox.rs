@@ -10,6 +10,9 @@ pub fn shell_command(config: &PortalConfig, source: &str, workdir: &str, shell: 
     let directory = if path.is_absolute() { path.to_owned() } else { config.security.workspace_root.join(path) };
     let workdir = directory.to_str().ok_or_else(|| anyhow::anyhow!("Working directory must be UTF-8"))?;
     if config.security.permission_mode == PermissionMode::FullAccess {
+        #[cfg(target_os = "macos")]
+        let mut command = crate::macos_sandbox::host_shell(shell.program())?;
+        #[cfg(not(target_os = "macos"))]
         let mut command = Command::new(shell.program());
         configure_shell_command(&mut command, source, config, workdir, shell);
         if let Some(runtime) = crate::task_environment::bundled_runtime()? {

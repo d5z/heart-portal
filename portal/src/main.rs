@@ -237,7 +237,7 @@ async fn run() -> Result<()> {
         let mut protocols = serde_json::json!({
             "capabilityProtocol": 2, "computerProtocol": 1, "permissionProtocol": 1,
             "relayHeaderProtocol": 1, "instanceRelayProtocol": 2, "kitDirectoryProtocol": 1,
-            "relaySubagentProtocol": 1, "workspaceDefaultProtocol": 1,
+            "relaySubagentProtocol": 1, "workspaceDefaultProtocol": 1, "townCredentialProtocol": 1,
         });
         if cfg!(target_os = "macos") {
             protocols["nativeComputerProtocol"] = 1.into();

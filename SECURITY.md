@@ -51,6 +51,7 @@ max_file_size = 10485760  # 10MB (default)
 
 - **Supervised** allows ordinary workspace reads. Outside reads, directory listings and searches require per-call consent, as do sensitive reads and all file mutations. Missing approval fails closed. Paths are resolved again after consent. Recursive searches skip nested links and protected files.
 - **Read-only** rejects outside access and mutations. **Full access** permits host access subject to OS permissions.
+- Desktop reserves its legacy Town pairing files in the active profile. File tools cannot change them, including with full access. On macOS, foreground and background shell commands and their descendants also run with a Seatbelt rule protecting those files. This restriction does not cover independent processes outside Portal.
 - For Desktop tools, approval covers only this invocation. A listed tool or a provided scene ID cannot grant more access.
 
 #### Exec Sandbox

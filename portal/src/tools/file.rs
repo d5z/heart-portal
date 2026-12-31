@@ -319,7 +319,9 @@ pub(crate) fn approval_target(config: &PortalConfig, path: &str, create: bool) -
     let mut probe = config.clone();
     probe.security.permission_mode = crate::config::PermissionMode::FullAccess;
     probe.security.approved_file = None;
-    if create { resolve_write_path(&probe, path) } else { resolve_existing_path(&probe, path) }
+    let target = if create { resolve_write_path(&probe, path)? } else { resolve_existing_path(&probe, path)? };
+    crate::sensitive_paths::check_town_pairing(&target)?;
+    Ok(target)
 }
 
 pub(crate) fn sensitive_read(config: &PortalConfig, path: &Path) -> Result<bool> {
@@ -381,6 +383,7 @@ pub(crate) async fn validate_desktop_location(
 
 pub(crate) fn authorize_write(config: &PortalConfig, path: &Path) -> Result<()> {
     use crate::config::PermissionMode;
+    crate::sensitive_paths::check_town_pairing(path)?;
     anyhow::ensure!(config.security.permission_mode != PermissionMode::ReadOnly, "Read-only permission mode");
     if config.security.approved_file.as_deref() == Some(path) {
         // A single-file consent must not replace Desktop's policy, including
