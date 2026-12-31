@@ -5,6 +5,16 @@ const MODEL_IMAGE_LIMIT = 256 * 1024;
 const MODEL_IMAGE_TOTAL = 512 * 1024;
 const TOOL_IMAGE_LABEL = 'Attached image(s) from tool result:';
 
+// Keep the model ID in Pi sessions and receipts. Only the wire format changes.
+export function gatewayRequestBody(body, heartEnv) {
+  if (!heartEnv) return body;
+  const payload = JSON.parse(body);
+  if (heartEnv === 'cn') payload.model = 'default';
+  else if (heartEnv === 'pre' && payload.model === '') delete payload.model;
+  else return body;
+  return JSON.stringify(payload);
+}
+
 function jsonBytes(value) {
   return Buffer.byteLength(JSON.stringify(value));
 }

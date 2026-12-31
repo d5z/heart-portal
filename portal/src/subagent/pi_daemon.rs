@@ -943,12 +943,15 @@ impl PiDaemon {
             .ok()
             .and_then(Result::ok)
             .unwrap_or_default();
-        let stderr_tail = time::timeout(STDIO_KILL_GRACE, stderr_reader)
+        let mut stderr_tail = time::timeout(STDIO_KILL_GRACE, stderr_reader)
             .await
             .ok()
             .and_then(Result::ok)
             .unwrap_or_default();
         if !stderr_tail.is_empty() {
+            if let Some(key) = task.api_key.as_deref().filter(|key| !key.is_empty()) {
+                stderr_tail = stderr_tail.replace(key, "[redacted]");
+            }
             append_log(&self.log_path(), &stderr_tail);
         }
 
@@ -2323,7 +2326,7 @@ JSON
         let pi = root.join("broken-pi");
         std::fs::write(
             &pi,
-            "#!/bin/sh\necho 'pi: no provider configured' >&2\nexit 2\n",
+            "#!/bin/sh\necho 'pi: no provider configured for fixture-secret' >&2\nexit 2\n",
         )
         .unwrap();
         std::fs::set_permissions(&pi, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -2339,7 +2342,7 @@ JSON
                 workdir: root.clone(),
                 provider: None,
                 model: None,
-                api_key: None,
+                api_key: Some("fixture-secret".into()),
                 thinking: None,
                 deadline: Some(time::Instant::now() + Duration::from_secs(10)),
                 transcript: None, activity_file: None,
@@ -2350,6 +2353,8 @@ JSON
         assert_eq!(run.exit_code, Some(2));
         let error = run.error().unwrap();
         assert!(error.contains("no provider configured"), "{error}");
+        assert!(!error.contains("fixture-secret"));
+        assert!(!read_log_tail(&d.log_path(), 4096).unwrap().contains("fixture-secret"));
         assert!(
             read_log_tail(&d.log_path(), 4096)
                 .unwrap_or_default()

@@ -1,7 +1,8 @@
 //! Desktop names a saved profile or the shared Being gateway. Only the current
 //! worker receives its route and key. Receipts keep just the selection.
 use super::{ModelChoice, ModelConfigUpdate};
-use crate::config::{SubagentCatalog, SubagentModelConfig};
+use crate::config::{SubagentCatalog, SubagentConfig, SubagentModelConfig};
+use crate::relay_client::{Connection, RelayAuth};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
@@ -42,8 +43,98 @@ pub(super) struct ProfileRoute {
     heart_env: Option<&'static str>,
 }
 
+/// Only the built-in Pi worker may receive this process's Being credential.
+/// The opaque Heart directory identifies the catalog, not the gateway route.
+pub(crate) struct RelayModels {
+    endpoint: String,
+    gateway: String,
+    env: &'static str,
+    auth: reqwest::header::HeaderValue,
+}
+
+impl RelayModels {
+    pub(crate) fn prepare(
+        relay: &Connection,
+        config: &mut SubagentConfig,
+        catalog: SubagentCatalog,
+        requested: bool,
+        env: Option<&str>,
+    ) -> Option<Self> {
+        // Never initialize a daemon or a tool host with a saved gateway key.
+        config.model = Default::default();
+        config.enabled &= requested;
+        if !config.enabled {
+            return None;
+        }
+        let binding = match (
+            relay.host.as_str(),
+            env,
+            &relay.auth,
+            &relay.client_endpoint,
+        ) {
+            ("api.beings.global", Some("cn"), RelayAuth::Header(auth), Some(endpoint))
+            | ("echo.beings.town", Some("pre"), RelayAuth::Header(auth), Some(endpoint))
+                if relay.being_id.len() <= 128 =>
+            {
+                Self {
+                    endpoint: endpoint.clone(),
+                    gateway: format!("https://101.132.86.87/llm/{}/v1", relay.being_id),
+                    env: if relay.host == "api.beings.global" {
+                        "cn"
+                    } else {
+                        "pre"
+                    },
+                    auth: auth.clone(),
+                }
+            }
+            _ => {
+                config.enabled = false;
+                return None;
+            }
+        };
+        let Ok(default) = binding.resolve(config, catalog, None) else {
+            config.enabled = false;
+            return None;
+        };
+        // Status only needs the public selection. Every task resolves its own
+        // profile from disk, including after a live edit or an approval wait.
+        config.model.provider = default.provider;
+        config.model.model = default.model;
+        config.model.thinking = default.thinking;
+        config.eager = false;
+        config.auto_install = false;
+        Some(binding)
+    }
+
+    pub(super) fn resolve(
+        &self,
+        config: &SubagentConfig,
+        catalog: SubagentCatalog,
+        selection: Option<&ModelSelection>,
+    ) -> Result<ModelChoice> {
+        anyhow::ensure!(
+            config.enabled
+                && config.inherit_model
+                && config.command.is_none()
+                && catalog.inherited_from.as_ref() == Some(&self.endpoint)
+                && catalog.validated_at.is_some_and(|stamp| stamp > 0)
+                && catalog.default_profile.is_some(),
+            "No verified Desktop model catalog for this Relay connection"
+        );
+        catalog.resolve_with(selection, Some(self))
+    }
+}
+
 impl SubagentCatalog {
     pub(super) fn resolve(self, selection: Option<&ModelSelection>) -> Result<ModelChoice> {
+        self.resolve_with(selection, None)
+    }
+
+    fn resolve_with(
+        self,
+        selection: Option<&ModelSelection>,
+        relay: Option<&RelayModels>,
+    ) -> Result<ModelChoice> {
         let unavailable =
             "Selected subagent model is unavailable. Refresh the saved models and select again.";
         let is_gateway = |route: &SubagentModelConfig| {
@@ -52,7 +143,7 @@ impl SubagentCatalog {
                 && route.api_key.as_deref().is_some_and(|key| !key.is_empty())
         };
         let gateway = selection.filter(|s| s.provider == "self-hosted");
-        let (route, self_hosted) = if let Some(selected) = gateway {
+        let (mut route, self_hosted) = if let Some(selected) = gateway {
             // Only a Desktop-managed gateway may accept a different model ID.
             // A custom profile, even the default, must always match exactly.
             let mut route = self
@@ -69,8 +160,7 @@ impl SubagentCatalog {
                 .or(self.self_hosted_gateway)
                 .context(unavailable)?;
             anyhow::ensure!(
-                is_gateway(&route)
-                    && !selected.model.is_empty()
+                !selected.model.is_empty()
                     // Match the Desktop catalog’s JavaScript string length limit.
                     && selected.model.encode_utf16().count() <= 256
                     && !selected.model.chars().any(char::is_control),
@@ -98,6 +188,16 @@ impl SubagentCatalog {
             );
             (profile.model, profile.self_hosted)
         };
+        if let Some(binding) = relay.filter(|_| self_hosted) {
+            anyhow::ensure!(
+                route.base_url.as_ref() == Some(&binding.gateway)
+                    && route.provider.as_deref() == Some("portal-custom")
+                    && route.api.as_deref() == Some("openai-completions"),
+                unavailable
+            );
+            route.api_key = Some(binding.auth.to_str()?.to_owned());
+        }
+        anyhow::ensure!(gateway.is_none() || is_gateway(&route), unavailable);
         // Only the saved gateway default may ask the server to choose a model.
         let managed_default = selection.is_none() && self_hosted && is_gateway(&route);
         anyhow::ensure!(
@@ -121,11 +221,12 @@ impl SubagentCatalog {
             profile: Some(ProfileRoute {
                 base_url: model.base_url,
                 api: model.api,
-                heart_env: self_hosted.then(|| {
-                    match std::env::var("HEART_PORTAL_MODEL_ENV").as_deref() {
+                heart_env: self_hosted.then(|| match relay {
+                    Some(binding) => binding.env,
+                    None => match std::env::var("HEART_PORTAL_MODEL_ENV").as_deref() {
                         Ok("cn") => "cn",
                         _ => "pre",
-                    }
+                    },
                 }),
             }),
         })

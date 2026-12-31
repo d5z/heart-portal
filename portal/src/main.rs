@@ -236,7 +236,8 @@ async fn run() -> Result<()> {
     if cli.desktop_protocols {
         let mut protocols = serde_json::json!({
             "capabilityProtocol": 2, "computerProtocol": 1, "permissionProtocol": 1,
-            "relayHeaderProtocol": 1, "instanceRelayProtocol": 2,
+            "relayHeaderProtocol": 1, "instanceRelayProtocol": 2, "kitDirectoryProtocol": 1,
+            "relaySubagentProtocol": 1, "workspaceDefaultProtocol": 1,
         });
         if cfg!(target_os = "macos") {
             protocols["nativeComputerProtocol"] = 1.into();
@@ -500,14 +501,14 @@ async fn run() -> Result<()> {
         paths::initialize_config(&location)?;
     }
     let config_loaded = PathBuf::from(&config_path).try_exists()?;
-    let mut config = if config_loaded {
-        PortalConfig::load(&config_path)?
+    let (mut config, catalog) = if config_loaded {
+        PortalConfig::load_with_catalog(&config_path)?
     } else {
         info!("No config file at {}, using defaults", config_path);
         let mut defaults = PortalConfig::default();
         defaults.bind_host = "127.0.0.1".into();
         defaults.security.workspace_root = paths::data_dir()?.join("workspace");
-        defaults
+        (defaults, Default::default())
     };
     if let Some(enabled) = cli.exec_enabled {
         config.tools.exec = enabled;
@@ -525,6 +526,7 @@ async fn run() -> Result<()> {
             warning.code, warning.field, warning.message
         );
     }
+    let mut relay_models = None;
     let connection = if relay_stdin {
         let endpoint = connect_link.as_deref().context("Missing desktop relay endpoint")?;
         let relay = relay_client::Connection::desktop(
@@ -533,12 +535,14 @@ async fn run() -> Result<()> {
             std::env::var_os("HEART_PORTAL_RELAY_ENDPOINT").as_deref(),
             std::io::stdin().lock(),
         )?;
-        // A relay credential grants no model access. Leave the saved Loom configuration
-        // intact for its owner and keep Pi disabled for this process.
-        config.subagent.enabled = false;
-        config.subagent.model = Default::default();
+        relay_models = subagent::RelayModels::prepare(
+            &relay, &mut config.subagent, catalog,
+            std::env::var("HEART_PORTAL_RELAY_SUBAGENT").as_deref() == Ok("1"),
+            std::env::var("HEART_PORTAL_MODEL_ENV").ok().as_deref(),
+        );
         Some(relay)
     } else {
+        drop(catalog);
         connect_link = connect_link.or_else(|| config.connect_link.clone());
         connect_link.as_deref().map(relay_client::Connection::loom).transpose()?
     };
@@ -653,6 +657,11 @@ async fn run() -> Result<()> {
         runtime_started,
     );
     let mut tool_host = ToolHost::new_with_runtime(&config, runtime);
+    if let Some(models) = relay_models {
+        std::sync::Arc::get_mut(&mut tool_host.subagent)
+            .context("Relay models must be bound before sharing the task manager")?
+            .relay_models = Some(models);
+    }
     tool_host.subagent.publish_desktop_status();
     if let (Ok(file), Some(endpoint)) = (
         std::env::var("HEART_PORTAL_CLIENT_FILE"),

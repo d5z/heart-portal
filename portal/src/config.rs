@@ -87,6 +87,8 @@ struct RawSubagent {
 
 #[derive(Debug, Deserialize, Default)]
 pub(crate) struct SubagentCatalog {
+    pub inherited_from: Option<String>,
+    pub validated_at: Option<u64>,
     pub self_hosted_gateway: Option<SubagentModelConfig>,
     pub default_profile: Option<String>,
     #[serde(default)]
@@ -610,10 +612,12 @@ impl PortalConfig {
             )
         };
 
-        // Resolve workspace: flat `workspace` > security.workspace_root > default
+        // A service may restart after the user edits an imported TOML. Its
+        // registration provides a fallback, never a snapshot of that file.
         let workspace = raw
             .workspace
             .or_else(|| raw.security.as_ref().and_then(|s| s.workspace_root.clone()))
+            .or_else(|| desktop_default_directory("HEART_PORTAL_DEFAULT_WORKSPACE").map(PathBuf::from))
             .unwrap_or_else(default_workspace_root);
         anyhow::ensure!(
             !workspace.as_os_str().is_empty(),
@@ -771,8 +775,17 @@ fn default_true() -> bool {
     true
 }
 
+fn desktop_default_directory(key: &str) -> Option<String> {
+    if std::env::var("HEART_PORTAL_CLIENT_MANAGED").as_deref() != Ok("1") {
+        return None;
+    }
+    let directory = std::env::var(key).ok()?;
+    std::path::Path::new(&directory).is_absolute().then_some(directory)
+}
+
 fn default_kits_dir() -> String {
-    "~/.heart-portal/kits/".to_string()
+    desktop_default_directory("HEART_PORTAL_DEFAULT_KITS_DIR")
+        .unwrap_or_else(|| "~/.heart-portal/kits/".to_string())
 }
 
 fn default_max_concurrent() -> usize { 3 }

@@ -103,9 +103,11 @@ try {
   const loomGateway = provider === 'portal-custom' && model?.api === 'openai-completions' &&
     /^https:\/\/101\.132\.86\.87\/llm\/[\w-]{1,128}\/v1\/?$/.test(model.baseUrl);
   const loomFlash = loomGateway && model.id === 'glm5.3flash';
-  // Pi otherwise promotes the system prompt to developer on a reasoning model.
-  // This self-hosted chat template returned printed tool calls with that role.
-  if (loomFlash) model = { ...model, compat: { ...model.compat, supportsDeveloperRole: false } };
+  // Keep the gateway's system role even when Pi sees a reasoning model under
+  // the CN alias "default". The developer role can produce tool calls as text.
+  if (loomFlash || (loomGateway && profile?.heartEnv === 'cn')) {
+    model = { ...model, compat: { ...model.compat, supportsDeveloperRole: false } };
+  }
   let requireNativeTool = false;
   let trimToolImages = false;
   const containsToolImage = message => message.role === 'toolResult' && message.content.some(part => part.type === 'image');
@@ -222,12 +224,13 @@ try {
     (typeof entry.message.content === 'string' ? entry.message.content : entry.message.content[0]?.text)?.startsWith(`# Task ${retry} (session `));
   if (provider === 'portal-custom' && model?.api === 'openai-completions') {
     const endpoint = model.baseUrl.replace(/\/$/, '') + '/chat/completions';
+    const heartEnv = loomGateway && profile?.heartEnv;
     const send = globalThis.fetch;
     let rejected;
     let codec = imageTools;
     globalThis.fetch = async (target, init) => {
       if (String(target) !== endpoint || typeof init?.body !== 'string') return send(target, init);
-      const original = init.body;
+      const original = gatewayRequestBody(init.body, heartEnv);
       const body = await fitModelRequest(original, async (image, options) => {
         codec ??= await import(new URL('./utils/image-resize.js', cli));
         return codec.resizeImage(image, options);
@@ -241,9 +244,9 @@ try {
       });
       if (rejected?.body === body) return rejected.response.clone();
       const headers = new Headers(init.headers);
-      if (loomGateway && profile?.heartEnv) headers.set('X-Env', profile.heartEnv);
-      if (original !== body) headers.delete('content-length');
-      const response = await send(target, { ...init, body, headers });
+      if (heartEnv) headers.set('X-Env', heartEnv);
+      if (init.body !== body) headers.delete('content-length');
+      const response = await send(target, { ...init, body, headers, ...(heartEnv && { redirect: 'error' }) });
       if (response.status !== 413) return response;
       // Tell the HTTP SDK to stop retrying a rejected body. Keep the upstream
       // status and response body so the actual provider error remains visible.

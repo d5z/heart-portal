@@ -16,7 +16,7 @@ Town-Client passes its saved mode in `--permission-mode`. For Desktop connection
 
 For managed installations, one local approval covers starting a permitted Kit if needed and calling the displayed operation. The prompt uses the installed manifest and normalized arguments. A registered custom tool uses the owning MCP server and its live tool definition. The engine rechecks the installation and the enabled choice before dispatch. A decision neither changes the application switch nor persists a grant. Registration of unknown custom tools still requires explicit reload. The approval metadata stays on the desktop command channel.
 
-The desktop registration at `HEART_PORTAL_CLIENT_FILE` carries scene commands and approval requests. The permissions store partitions rules by `HEART_PORTAL_PERMISSION_SUBJECT`. The managed workspace is supplied by `HEART_PORTAL_WORKSPACE` so changing the desktop preference leaves imported TOML intact. Existing directories get no implicit grants. The desktop creates an empty dedicated folder in its own user profile. The engine verifies the one-time enrollment, records its filesystem identity and initial edit rule together, and checks that identity on reuse. Revocation and read-only settings survive restarts. A missing or replaced folder cannot inherit access.
+The desktop registration at `HEART_PORTAL_CLIENT_FILE` carries scene commands and approval requests. The permissions store partitions rules by `HEART_PORTAL_PERMISSION_SUBJECT`. Desktop supplies `HEART_PORTAL_DEFAULT_WORKSPACE` as a fallback when the TOML omits both `workspace` and `security.workspace_root`. It clears the inherited `HEART_PORTAL_WORKSPACE` override so an imported configuration remains authoritative across service restarts. Existing directories get no implicit grants. The desktop creates an empty dedicated folder in its own user profile. The engine verifies the one-time enrollment, records its filesystem identity and initial edit rule together, and checks that identity on reuse. Revocation and read-only settings survive restarts. A missing or replaced folder cannot inherit access.
 
 On managed desktops, chat and the built-in Subagent share the device catalog. Each published tool has one permission. The platform and current settings determine the available tools, descriptions and parameters. The engine rechecks the request and active policy before consent. Explicit tool and desktop action identifiers in the source can only narrow the request. A blocked, declined, failed or unverified operation stops subsequent device attempts in that submission or task run. Old mixed tool names are reserved for internal communication.
 
@@ -203,8 +203,14 @@ and an explicit `--config`. This launch stays in the client-owned installation
 instead of moving to the standalone installation. These environment markers are
 lifecycle coordination, not an authorization boundary.
 
-Portal advertises `relayHeaderProtocol: 1` and `instanceRelayProtocol: 2`
+Portal advertises `relayHeaderProtocol: 1`, `instanceRelayProtocol: 2`,
+`kitDirectoryProtocol: 1`, `workspaceDefaultProtocol: 1` and `relaySubagentProtocol: 1`
 through `--desktop-protocols`.
+For managed launches, Desktop supplies an absolute default Kit path through
+`HEART_PORTAL_DEFAULT_KITS_DIR`. Explicit `kits_dir` entries take precedence.
+CN uses `~/.heart-portal-cn/kits`, while PRE and standalone Portal keep
+`~/.heart-portal/kits`. No existing Kit configuration is copied or rewritten.
+
 For a foreground Home connection using `relay_header`, the managed supervisor
 also sets `HEART_PORTAL_RELAY_STDIN=1`. It supplies the HTTPS instance directory
 in `PORTAL_CONNECT_LINK`, writes one credential of 1–2048 visible ASCII characters
@@ -232,10 +238,27 @@ both CN variables for those environments.
 Portal reuses the credential in memory across reconnects. The first WebSocket
 frame carries it in `loom_token`. The WebSocket upgrade request carries no
 authentication header. HTTP callbacks use `X-Relay-Secret` and never
-follow redirects. This mode disables Pi and clears the in-memory model for the
-running process. The user's TOML remains unchanged. With Pi disabled, MCP setup
-calls are refused and status omits saved model details. Task history remains
-readable. Regular Loom launches retain their existing link and callback protocol.
+follow redirects. Regular Loom launches retain their existing link and callback
+protocol.
+
+Desktop opts into Pi for the current Relay login with
+`HEART_PORTAL_RELAY_SUBAGENT=1`. The selected `HEART_PORTAL_MODEL_ENV` must
+match the Heart host, `cn` for CN and `pre` for PRE. Portal requires an enabled,
+verified Desktop catalog for the exact instance directory and the built-in Pi
+runner. Older clients and missing or mismatched catalogs keep Pi disabled.
+Local tools, task history and the Relay connection remain available.
+
+Each task and approval resumption reloads the selected profile. Managed profiles
+use the current login's credential only at the trusted gateway
+`https://101.132.86.87/llm/<heart_id>/v1`. Portal ignores saved gateway keys
+and passes the current credential through the worker's private stdin. The
+credential stays out of command arguments, environment variables, saved model
+settings, status and receipts. The gateway receives `X-Env` and a Bearer token.
+CN sends `model: "default"`, while PRE sends the selected ID and omits `model`
+for the automatic default. Sessions retain their original model IDs. Custom
+profiles use their own configured credentials and model IDs without `X-Env`.
+Run `cargo test --locked relay_model_tests` and
+`node --test scripts/tests/pi-gateway.test.mjs` to check the binding and wire format.
 
 The client stops and disables its OS supervisor, verifies the old engine exited,
 then replaces the application and starts the bundled engine with the same config.

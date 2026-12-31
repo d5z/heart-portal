@@ -24,6 +24,8 @@ mod activity;
 pub mod pi_client;
 pub mod pi_daemon;
 mod profiles;
+#[cfg(test)]
+mod relay_model_tests;
 pub mod protocol;
 pub mod transcript;
 mod tool_bridge;
@@ -49,6 +51,7 @@ use crate::heart_callback::{
 };
 
 use ledger::{Ledger, LedgerCallbackState, LedgerTaskStatus, RecordedLaunch, TaskRecord};
+pub(crate) use profiles::RelayModels;
 use pi_client::{PiClient, DEFAULT_REQUEST_TIMEOUT};
 use pi_daemon::{
     BuiltinRun, PiDaemon, PiDaemonConfig, Provision, StdioRun, StdioTask, TaskInput, Transport, TransportMode,
@@ -515,6 +518,8 @@ struct TaskOutcome {
 // ── manager ─────────────────────────────────────────────────────────
 
 pub struct SubagentManager {
+    /// The managed login belongs to this process, never to cloned tool configurations.
+    pub(crate) relay_models: Option<RelayModels>,
     portal_config: PortalConfig,
     approval_handler: StdMutex<Arc<dyn crate::tools::client::ClientHandler>>,
     /// Everything but `[subagent.model]`, which lives in `model` because the
@@ -630,6 +635,7 @@ impl SubagentManager {
         let running = Arc::new(Semaphore::new(sub.max_concurrent));
 
         Arc::new(Self {
+            relay_models: None,
             portal_config: config.clone(),
             approval_handler: StdMutex::new(Arc::new(crate::tools::client::NoClientHandler)),
             model: StdMutex::new(sub.model.clone()),
@@ -1165,6 +1171,10 @@ impl SubagentManager {
         let path = self.config_path.as_ref().context("Desktop model configuration is missing")?;
         let (loaded, catalog) = crate::config::PortalConfig::load_with_catalog(path.to_str().context("Invalid config path")?)
             .map_err(|_| anyhow::anyhow!("Cannot read Desktop model configuration; refresh model settings"))?;
+        if let Some(relay) = &self.relay_models {
+            anyhow::ensure!(builtin, "Relay models require the built-in Desktop Pi runner");
+            return relay.resolve(&loaded.subagent, catalog, selection).map(Some);
+        }
         // An implicit default follows the current catalog at each admission.
         // Only an explicit selection is recorded for the next turn.
         if selection.is_some() || (builtin && catalog.default_profile.is_some()) {
@@ -3410,7 +3420,7 @@ fn head(s: &str, max: usize) -> String {
 mod tests {
     use super::*;
 
-    fn temp_workspace(tag: &str) -> PathBuf {
+    pub(super) fn temp_workspace(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("portal-sub-{tag}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(dir.join("proj")).unwrap();
         dir
@@ -3566,7 +3576,7 @@ exit /b 0
         std::fs::remove_dir_all(workspace).unwrap();
     }
 
-    fn write_config(workspace: &Path, body: &str) -> PathBuf {
+    pub(super) fn write_config(workspace: &Path, body: &str) -> PathBuf {
         let path = workspace.join("portal.toml");
         std::fs::write(&path, body).unwrap();
         path
