@@ -234,7 +234,10 @@ async fn run() -> Result<()> {
     let runtime_started = std::time::Instant::now();
     let cli = Cli::parse();
     if cli.desktop_protocols {
-        let mut protocols = serde_json::json!({"capabilityProtocol": 2, "computerProtocol": 1, "permissionProtocol": 1, "relayHeaderProtocol": 1});
+        let mut protocols = serde_json::json!({
+            "capabilityProtocol": 2, "computerProtocol": 1, "permissionProtocol": 1,
+            "relayHeaderProtocol": 1, "instanceRelayProtocol": 2,
+        });
         if cfg!(target_os = "macos") {
             protocols["nativeComputerProtocol"] = 1.into();
         }
@@ -524,7 +527,12 @@ async fn run() -> Result<()> {
     }
     let connection = if relay_stdin {
         let endpoint = connect_link.as_deref().context("Missing desktop relay endpoint")?;
-        let relay = relay_client::Connection::desktop(endpoint, std::io::stdin().lock())?;
+        let relay = relay_client::Connection::desktop(
+            endpoint,
+            std::env::var_os("HEART_PORTAL_HEART_ID").as_deref(),
+            std::env::var_os("HEART_PORTAL_RELAY_ENDPOINT").as_deref(),
+            std::io::stdin().lock(),
+        )?;
         // A relay credential grants no model access. Leave the saved Loom configuration
         // intact for its owner and keep Pi disabled for this process.
         config.subagent.enabled = false;
@@ -646,28 +654,24 @@ async fn run() -> Result<()> {
     );
     let mut tool_host = ToolHost::new_with_runtime(&config, runtime);
     tool_host.subagent.publish_desktop_status();
-    if let (Ok(file), Some(link)) = (
+    if let (Ok(file), Some(endpoint)) = (
         std::env::var("HEART_PORTAL_CLIENT_FILE"),
-        connect_link.as_deref(),
+        connection.as_ref().and_then(|relay| relay.client_endpoint.as_ref()),
     ) {
-        if let Ok(mut endpoint) = url::Url::parse(link) {
-            endpoint.set_query(None);
-            endpoint.set_fragment(None);
-            tool_host = tool_host.with_client_handler(std::sync::Arc::new(
-                tools::client::DesktopClientHandler {
-                    permissions: if std::env::var("HEART_PORTAL_CLIENT_MANAGED").as_deref() == Ok("1") {
-                        std::env::var("HEART_PORTAL_PERMISSION_SUBJECT").ok()
-                            .map(|subject| {
-                                let mut store = permissions::Store::open(std::path::Path::new(&file), subject)?;
-                                store.device_place = effective_name.clone();
-                                store.bind_workspace(&config.security.workspace_root)
-                            }).transpose()?
-                    } else { None },
-                    file: file.into(),
-                    endpoint: endpoint.as_str().trim_end_matches('/').to_string(),
-                },
-            ));
-        }
+        tool_host = tool_host.with_client_handler(std::sync::Arc::new(
+            tools::client::DesktopClientHandler {
+                permissions: if std::env::var("HEART_PORTAL_CLIENT_MANAGED").as_deref() == Ok("1") {
+                    std::env::var("HEART_PORTAL_PERMISSION_SUBJECT").ok()
+                        .map(|subject| {
+                            let mut store = permissions::Store::open(std::path::Path::new(&file), subject)?;
+                            store.device_place = effective_name.clone();
+                            store.bind_workspace(&config.security.workspace_root)
+                        }).transpose()?
+                } else { None },
+                file: file.into(),
+                endpoint: endpoint.clone(),
+            },
+        ));
     }
 
     let refresh_kits = tool_host.initialize_local_tools().await;
@@ -713,13 +717,12 @@ async fn run() -> Result<()> {
         }
     });
 
-    if let (Some(link), Some(relay)) = (connect_link.as_deref(), connection) {
+    if let Some(relay) = connection {
         let relay_portal_name = effective_name;
 
         // Async callback: finished background sessions POST back to the being's
         // Heart, which writes the inbox and triggers breathe_callback.
-        let url = callback_url(link, &relay.host, &relay.being_id);
-        tool_host.set_callback_config(url, relay.auth.clone(), relay_portal_name.clone());
+        tool_host.set_callback_config(relay.callback_url.clone(), relay.auth.clone(), relay_portal_name.clone());
         // Reconcile only the previous run's tasks, before the relay can accept a spawn.
         tool_host.subagent.reconcile().await;
 

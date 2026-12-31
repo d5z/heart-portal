@@ -72,11 +72,14 @@ Portal through that connection; use the host's local `heart-portal status` comma
 on Windows/macOS, or the configured service manager on Linux, for supervisor
 diagnostics in that situation.
 
-`handshake_rejected` means the WebSocket connected but the relay returned
-`ok: false` to the Portal handshake. It does not by itself prove an expired
-credential. The engine still retries with backoff so server-side recovery can
-restore the connection. The runtime log includes a bounded, redacted reason
-when the server provides one; no raw handshake or response is recorded.
+When the relay returns `ok: false` with the exact code `rejected`, Portal
+publishes `handshake_rejected` and waits for shutdown. This keeps the supervisor
+from immediately restarting Portal with the same credential. The codes
+`being_not_running`, `being_frozen` and `relay_slots_exhausted` publish
+`retrying` and use exponential backoff from 2 to 30 seconds with jitter.
+Unrecognized or absent codes retain the legacy `handshake_rejected` status
+and retry with backoff. Runtime logs include only a bounded, redacted reason
+when the server provides one.
 
 `config.snapshot` is `loaded-at-startup`: Portal does not reread `portal.toml`
 during a query. `config.reload_requires_restart` applies to Portal configuration.

@@ -203,18 +203,35 @@ and an explicit `--config`. This launch stays in the client-owned installation
 instead of moving to the standalone installation. These environment markers are
 lifecycle coordination, not an authorization boundary.
 
-Portal advertises `relayHeaderProtocol: 1` through `--desktop-protocols`.
+Portal advertises `relayHeaderProtocol: 1` and `instanceRelayProtocol: 2`
+through `--desktop-protocols`.
 For a foreground Home connection using `relay_header`, the managed supervisor
 also sets `HEART_PORTAL_RELAY_STDIN=1`. It supplies the HTTPS instance directory
 in `PORTAL_CONNECT_LINK`, writes one credential of 1–2048 visible ASCII characters
-to stdin, and closes the pipe. A single final LF is optional. The directory must
-be `https://echo.beings.town/<being>` or `https://api.beings.global/<being>`
-with an optional trailing slash. Only ASCII letters, digits, underscores and
-hyphens are allowed in the Being ID. Portal rejects a simultaneous `--connect`
-and does not fall back to a saved link.
+to stdin, and closes the pipe. A single final LF is optional. Portal rejects
+a simultaneous `--connect` and does not fall back to a saved link.
+
+For CN, Desktop passes Home's opaque `heart.endpoint` under
+`https://api.beings.global/`. Portal preserves the entire directory, including
+path case, percent escapes and the trailing slash, for Desktop commands. It
+appends `api/callback` to that directory for HTTP callbacks. Directory segments
+may contain unreserved characters and percent-encoded UTF-8. Portal rejects
+empty segments, dot segments, encoded delimiters and control characters.
+
+Desktop supplies the independent, case-sensitive `heart_being_id` through
+`HEART_PORTAL_HEART_ID`. Portal uses this ID for the instance lock, WebSocket
+handshake and CN relay URL `wss://api.beings.global/<heart_id>/_relay`.
+If Desktop supplies `HEART_PORTAL_RELAY_ENDPOINT`, Portal checks for an exact
+match before reading stdin. The ID contains only ASCII letters, digits,
+underscores and hyphens.
+
+PRE and DEV continue to use `https://echo.beings.town/<being>` with an
+optional trailing slash and `wss://echo.beings.town/_relay`. Desktop omits
+both CN variables for those environments.
 
 Portal reuses the credential in memory across reconnects. The first WebSocket
-frame carries it in `loom_token`. HTTP callbacks use `X-Relay-Secret` and never
+frame carries it in `loom_token`. The WebSocket upgrade request carries no
+authentication header. HTTP callbacks use `X-Relay-Secret` and never
 follow redirects. This mode disables Pi and clears the in-memory model for the
 running process. The user's TOML remains unchanged. With Pi disabled, MCP setup
 calls are refused and status omits saved model details. Task history remains

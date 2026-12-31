@@ -37,6 +37,7 @@ rand = "0.9"
 hostname = "0.4"
 socket2 = "0.5"
 url = "2"
+percent-encoding = "2"
 clap = { version = "4", features = ["derive"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 

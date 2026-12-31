@@ -460,7 +460,7 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let callback = HeartCallback::new();
         let relay = crate::relay_client::Connection::desktop(
-            "https://echo.beings.town/Ab9/", &b"fixture+/#?&=~\n"[..],
+            "https://echo.beings.town/Ab9/", None, None, &b"fixture+/#?&=~\n"[..],
         ).unwrap();
         // Even without the optional desktop command channel the header must stay on this request.
         callback.configure(endpoint.clone(), relay.auth, "test".into(), None);
